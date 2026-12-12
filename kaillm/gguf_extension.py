@@ -31,7 +31,9 @@ import sysconfig
 import tempfile
 import time
 
-EXTENSION = "_C_gguf.abi3.so"
+from ._platform import IS_WINDOWS, cache_root, extension_name, find_nvcc
+
+EXTENSION = extension_name("_C_gguf")
 STAMP = "_C_gguf.build.json"
 REQUIRED_OPS = ("ggml_iq_codes", "ggml_moe_a8_vec")
 SOURCES = ("vllm_gguf_plugin/csrc/torch_bindings.cpp", "vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu")
@@ -65,15 +67,22 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 setup(name="c_gguf", ext_modules=[CUDAExtension(
     name="vllm_gguf_plugin._C_gguf",
     sources={sources!r},
-    include_dirs=["vllm_gguf_plugin/csrc", "vllm_gguf_plugin/csrc/gguf"], py_limited_api=True,
-    extra_compile_args={{"cxx": ["-O3", "-std=c++17"],
+    include_dirs=["vllm_gguf_plugin/csrc", "vllm_gguf_plugin/csrc/gguf"], py_limited_api=(sys.platform != "win32"),
+    extra_compile_args={{"cxx": ["/O2", "/std:c++17"] if sys.platform == "win32" else ["-O3", "-std=c++17"],
                         "nvcc": ["-O3", "-std=c++17", "--use_fast_math", "-DUSE_CUDA"]}})],
     cmdclass={{"build_ext": BuildExtension}})
 """
 
 VERIFY = """\
 import json
+import os
 import sys
+
+if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+    for key in ("CUDA_HOME", "CUDA_PATH"):
+        val = os.environ.get(key)
+        if val and os.path.isdir(os.path.join(val, "bin")):
+            os.add_dll_directory(os.path.join(val, "bin"))
 
 sys.path.insert(0, sys.argv[1])
 import torch
@@ -113,10 +122,17 @@ def csrc_sha256(payload=None):
 
 
 def venv_cuda_home(purelib=None):
-    """The CUDA 13 toolkit of the installed nvidia wheels, or None when its nvcc is missing."""
+    """The CUDA 13 toolkit of the installed nvidia wheels (or system CUDA on Windows), or None when nvcc is missing."""
+    exe = "nvcc.exe" if IS_WINDOWS else "nvcc"
     home = Path(purelib or sysconfig.get_paths()["purelib"]) / "nvidia/cu13"
-    nvcc = home / "bin/nvcc"
-    return home if nvcc.is_file() and os.access(nvcc, os.X_OK) else None
+    nvcc = home / "bin" / exe
+    if nvcc.is_file() and (IS_WINDOWS or os.access(nvcc, os.X_OK)):
+        return home
+    if IS_WINDOWS:
+        found = find_nvcc()
+        if found:
+            return Path(found).resolve().parents[1]
+    return None
 
 
 def gpu_capability(device="0"):
@@ -300,41 +316,54 @@ def build(*, payload=None, log=None, force=False, device="0", capability=None, o
 
         compiler = check_host_compiler(environment, cuda_home=str(cuda_home))
         if compiler is not None:
-            if compiler["status"] == "needs_compatible_gcc":
+            if compiler["status"] in ("needs_compatible_gcc", "needs_msvc"):
                 raise BuildError(compiler["message"])
             environment.update(compiler["environment"])
-        nvcc = cuda_home / "bin/nvcc"
+        nvcc = cuda_home / "bin" / ("nvcc.exe" if IS_WINDOWS else "nvcc")
         environment.update({
             "CUDA_HOME": str(cuda_home),
             "PATH": os.pathsep.join((str(cuda_home / "bin"), str(Path(sys.executable).parent),
                                      environment.get("PATH", os.defpath))),
-            "LD_LIBRARY_PATH": os.pathsep.join(filter(None, (str(cuda_home / "lib"),
-                                                               environment.get("LD_LIBRARY_PATH")))),
             "TORCH_CUDA_ARCH_LIST": capability,
             "MAX_JOBS": environment.get("MAX_JOBS") or str(max(1, min(4, os.cpu_count() or 1))),
         })
-        cxx = environment.get("CXX") or "c++"
+        if IS_WINDOWS:
+            environment.setdefault("CUDA_PATH", str(cuda_home))
+        else:
+            environment["LD_LIBRARY_PATH"] = os.pathsep.join(
+                filter(None, (str(cuda_home / "lib"), environment.get("LD_LIBRARY_PATH")))
+            )
+        cxx = environment.get("CXX") or ("cl.exe" if IS_WINDOWS else "c++")
         nvcc_version = [line for line in tool_version([str(nvcc), "--version"], environment) or ["?"]
                         if "release" in line] or ["?"]
-        cxx_version = tool_version([*shlex.split(cxx), "--version"], environment) or ["?"]
+        cxx_version = (
+            tool_version([cxx], environment) or ["MSVC"]
+            if IS_WINDOWS
+            else (tool_version([*shlex.split(cxx), "--version"], environment) or ["?"])
+        )
         record(f"  nvcc: {nvcc} ({nvcc_version[-1]}); host C++: {cxx} ({cxx_version[0]}); torch {torch_version}")
         # nvcc's header choice runs in this process's environment: the same host compiler as the build
         for key in ("NVCC_CCBIN", "CC", "CXX", "CUDAHOSTCXX"):
             if key in environment:
                 os.environ[key] = environment[key]
-        try:
-            selection = load_cuda_toolchain(payload).select_cuda_headers(str(nvcc), str(cuda_home))
-        except Exception as error:  # noqa: BLE001 - the probe's own diagnostics name the log
-            raise BuildError(f"CUDA header probe failed: {error}") from error
-        include = selection["include_directory"]
-        strategy = selection["identity"]["strategy"]
-        if strategy != "stock":
-            environment["NVCC_PREPEND_FLAGS"] = " ".join(
-                filter(None, (environment.get("NVCC_PREPEND_FLAGS", ""), "-I" + shlex.quote(include))))
+        if IS_WINDOWS:
+            include = str(cuda_home / "include")
+            strategy = "stock"
+            drop = []
+        else:
+            try:
+                selection = load_cuda_toolchain(payload).select_cuda_headers(str(nvcc), str(cuda_home))
+            except Exception as error:  # noqa: BLE001 - the probe's own diagnostics name the log
+                raise BuildError(f"CUDA header probe failed: {error}") from error
+            include = selection["include_directory"]
+            strategy = selection["identity"]["strategy"]
+            if strategy != "stock":
+                environment["NVCC_PREPEND_FLAGS"] = " ".join(
+                    filter(None, (environment.get("NVCC_PREPEND_FLAGS", ""), "-I" + shlex.quote(include))))
+            drop = rejected_flags(cxx, config_flags(), environment)
         record(f"  CUDA headers: {strategy} ({include})")
-        drop = rejected_flags(cxx, config_flags(), environment)
         record("  host-compiler flags dropped from Python's build configuration: " + (" ".join(drop) or "none"))
-        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "kaillm"
+        cache = cache_root() / "kaillm"
         cache.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="gguf-extension-", dir=cache) as temporary:
             work = Path(temporary)

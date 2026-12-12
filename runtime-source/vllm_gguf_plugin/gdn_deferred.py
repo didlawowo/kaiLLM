@@ -24,6 +24,7 @@ slots took 80 of 110 KV-cache blocks.
 from __future__ import annotations
 
 import ctypes
+from .native.platform_compat import load_shared_library
 import json
 import os
 import sys
@@ -51,7 +52,7 @@ def _cuda_lib(device):
             arch = device_architecture(torch.cuda.get_device_capability(device))
             identity = build_cuda_library(CUDA_SOURCE, CUDA_CONTRACT, "kai_gdn_deferred", architecture=arch)
             bind_library_architecture(json.dumps(identity, sort_keys=True), arch)
-            lib = ctypes.CDLL(identity["library"])
+            lib = load_shared_library(identity["library"])
             p, i, f, l = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_long
             lib.kai_gdn_deferred.argtypes = [p, l, p, l, p, l, p, p, p, l, p, i, p, p, p, l, p, f, i, p, p, p, p, p,
                                              p, p, i, i, i, f, i, i, p]

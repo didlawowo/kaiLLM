@@ -12,6 +12,7 @@ uniform decode, and an independent opt-in workspace updates KV incrementally.
 
 import argparse
 import ctypes
+from ...native.platform_compat import load_shared_library
 import json
 import os
 import shlex
@@ -67,7 +68,7 @@ def build():
 
 @lru_cache(maxsize=1)
 def _library():
-    library = ctypes.CDLL(str(_path()))
+    library = load_shared_library(str(_path()))
     library.current_attention_error.restype = ctypes.c_char_p
     library.current_attention_run.argtypes = (
         [ctypes.c_void_p] * 6

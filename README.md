@@ -188,6 +188,8 @@ bash install.sh
 ~/.local/bin/kaillm doctor
 ```
 
+**Native Windows (x86-64, experimental):** See [docs/windows.md](docs/windows.md) for prerequisites (CUDA 13 Toolkit, Visual Studio Build Tools, native Windows vLLM wheel) and PowerShell installation via `powershell -ExecutionPolicy Bypass -File .\install.ps1`.
+
 The installer prepares an isolated Python 3.12 environment for the checked-out
 source. The first server start may take several minutes to prepare kernels
 and CUDA graphs. The launcher lives at `~/.local/bin/kaillm`.

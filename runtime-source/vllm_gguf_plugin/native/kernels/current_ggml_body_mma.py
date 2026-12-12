@@ -18,6 +18,7 @@ Build: PYTHONPATH=benchmarks python -m kernels.current_ggml_body_mma --build
 
 import argparse
 import ctypes
+from ...native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -251,7 +252,7 @@ def build():
 
 @lru_cache(maxsize=1)
 def _library():
-    lib = ctypes.CDLL(str(_library_path()))
+    lib = load_shared_library(str(_library_path()))
     lib.current_direct_error.restype = ctypes.c_char_p
     lib.current_direct_prepare.argtypes = [ctypes.c_int]
     lib.current_direct_prepare.restype = ctypes.c_int

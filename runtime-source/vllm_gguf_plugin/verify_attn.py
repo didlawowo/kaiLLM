@@ -9,6 +9,7 @@ One CTA per (KV head, context slice) holds every query row of the KV head's GQA 
 from __future__ import annotations
 
 import ctypes
+from .native.platform_compat import load_shared_library
 import json
 import os
 import sys
@@ -37,7 +38,7 @@ def _lib(device):
             arch = device_architecture(torch.cuda.get_device_capability(device))
             identity = build_cuda_library(SOURCE, CONTRACT, "kai_verify_attn", architecture=arch)
             bind_library_architecture(json.dumps(identity, sort_keys=True), arch)
-            lib = ctypes.CDLL(identity["library"])
+            lib = load_shared_library(identity["library"])
             p, i, f, l = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_long
             lib.kai_verify_attn.argtypes = [p, l, l, p, l, l, l, p, l, l, l, p, i, p, p, i, i, i, f, p, l, l, p, p,
                                             p, i, p]

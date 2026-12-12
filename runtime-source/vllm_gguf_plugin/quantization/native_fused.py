@@ -23,6 +23,7 @@ KAILLM_FUSED_MMVQ: "0" disabled, "1" single pass (default), "2" two passes.
 """
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import os
 from functools import lru_cache
 
@@ -51,7 +52,7 @@ def mode():
 
 @lru_cache(maxsize=4)
 def _lib(path):
-    lib = ctypes.CDLL(path)
+    lib = load_shared_library(path)
     if not hasattr(lib, "kai_fused_mmvq"):
         return None
     i64, ptr = ctypes.c_int64, ctypes.c_void_p

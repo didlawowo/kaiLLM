@@ -7,6 +7,7 @@ repair authoritative. Authenticate the optional binary before graph capture.
 
 import ast
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -182,7 +183,7 @@ def prepare(device, bits, original_key, residual_key):
     identity = metadata(os.environ[LIBRARY_ENV], os.environ[METADATA_ENV])
     key = (residual_key, index)
     if key not in _BINDINGS:
-        native = ctypes.CDLL(identity["library"])
+        native = load_shared_library(identity["library"])
         call = native.yaqa_register_mma_residual_folded_raw_run
         call.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 8 + [ctypes.c_void_p]
         call.restype = ctypes.c_int

@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 
+from ._platform import IS_WINDOWS, find_msvc_cl, find_nvcc
+
 
 HOST_OVERRIDES = ("NVCC_CCBIN", "CC", "CXX", "CUDAHOSTCXX", "PYTORCH_NVCC")
 NVCC_FLAG_ENV = ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS")
@@ -29,6 +31,8 @@ def _probe(command, environment):
 
 
 def _nvcc(environment, cuda_home):
+    if IS_WINDOWS:
+        return find_nvcc(environment, cuda_home)
     home = cuda_home or environment.get("CUDA_HOME")
     if home is None:
         # Match the frozen launcher before falling back to a toolkit on PATH.
@@ -64,10 +68,35 @@ def _has_overrides(environment):
 
 
 def check_host_compiler(environment, *, cuda_home=None):
-    """Return a diagnostic and process-local settings for CUDA 13.0 and GCC 16+."""
+    """Return a diagnostic and process-local settings for CUDA host compilers (GCC on Linux, MSVC on Windows)."""
     nvcc = _nvcc(environment, cuda_home)
     if nvcc is None:
         return None
+    if IS_WINDOWS:
+        cl = find_msvc_cl(environment)
+        if cl is not None:
+            cl_dir = str(Path(cl).parent)
+            path_val = environment.get("PATH", "")
+            env_out = {}
+            if cl_dir.lower() not in path_val.lower():
+                env_out["PATH"] = cl_dir + os.pathsep + path_val
+            env_out.setdefault("NVCC_CCBIN", cl)
+            return {
+                "nvcc": nvcc,
+                "msvc_cl": cl,
+                "status": "selected",
+                "message": f"Using MSVC host compiler at {cl} for Windows CUDA JIT builds.",
+                "environment": env_out,
+            }
+        return {
+            "nvcc": nvcc,
+            "status": "needs_msvc",
+            "message": (
+                "MSVC C++ compiler (cl.exe) was not found. Install Visual Studio 2022/2026 Build Tools "
+                "with the 'Desktop development with C++' workload, or launch from an x64 Native Tools Command Prompt."
+            ),
+            "environment": {},
+        }
     version = _probe([nvcc, "--version"], environment)
     if not re.search(r"\brelease\s+13\.0(?:\s|,|$)", version):
         return None

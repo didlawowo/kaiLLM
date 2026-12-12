@@ -69,15 +69,11 @@ def _is_pin_memory_available() -> bool:
     return bool(is_pin_memory_available())
 
 
-def _clear_cuda_last_error(api=None) -> None:
-    """Clear any sticky CUDA runtime error left by a failed cudart call.
+from ..native.platform_compat import IS_WINDOWS, host_memory_bytes, load_cudart_handles
 
-    `torch.cuda.cudart()` does not expose `cudaGetLastError()`, and pip-packaged
-    `libcudart.so.*` wheels are commonly opened with `RTLD_LOCAL`. Scan
-    `/proc/self/maps` for every loaded `libcudart` shared object (plus `CDLL(None)`)
-    and drain `cudaGetLastError()` on each so subsequent PyTorch CUDA ops do not
-    inherit a stale error from a rejected `cudaHostRegister` call.
-    """
+
+def _clear_cuda_last_error(api=None) -> None:
+    """Clear any sticky CUDA runtime error left by a failed cudart call."""
     if api is not None:
         fn = getattr(api, "cudaGetLastError", None)
         if callable(fn):
@@ -85,31 +81,7 @@ def _clear_cuda_last_error(api=None) -> None:
                 fn()
             except Exception:
                 pass
-    seen: set[str] = set()
-    handles: list[ctypes.CDLL] = []
-    try:
-        with open("/proc/self/maps", "r", encoding="utf-8") as f:
-            for line in f:
-                if "libcudart" not in line:
-                    continue
-                parts = line.strip().split(None, 5)
-                if len(parts) < 6:
-                    continue
-                lib_path = parts[5].strip()
-                if lib_path.endswith(" (deleted)") or lib_path in seen:
-                    continue
-                seen.add(lib_path)
-                try:
-                    handles.append(ctypes.CDLL(lib_path))
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    try:
-        handles.append(ctypes.CDLL(None))
-    except OSError:
-        pass
-    for handle in handles:
+    for handle in load_cudart_handles():
         fn = getattr(handle, "cudaGetLastError", None)
         if fn is not None:
             try:
@@ -120,24 +92,11 @@ def _clear_cuda_last_error(api=None) -> None:
 
 
 def _host_mem_available_bytes() -> int | None:
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        return None
-    return None
+    return host_memory_bytes()[0]
 
 
 def _host_mem_total_bytes() -> int | None:
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        return None
+    return host_memory_bytes()[1]
     return None
 
 

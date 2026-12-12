@@ -2,6 +2,7 @@
 """Optional SM86/SM120 QTIP1 coalesced GEMV and identical row-batched oracle."""
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import json
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def load_cuda_k1(device):
     key = json.dumps(identity, sort_keys=True)
     bind_library_architecture(key, architecture)
     if key not in _LIBRARIES:
-        library = ctypes.CDLL(identity["library"])
+        library = load_shared_library(identity["library"])
         launch = library.yaqa_k1_gemv
         launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
         launch.restype = ctypes.c_int

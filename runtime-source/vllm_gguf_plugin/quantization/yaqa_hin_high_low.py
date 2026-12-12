@@ -7,6 +7,7 @@ never reads tensor contents. RawF32 remains the original unsafe-repair input.
 """
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -112,7 +113,7 @@ def prepare_body_layer(layer):
     identity = metadata(os.environ[LIBRARY_ENV], os.environ[METADATA_ENV])
     key = json.dumps({**identity, "device_index": device.index}, sort_keys=True)
     if key not in _BINDINGS:
-        native = ctypes.CDLL(identity["library"])
+        native = load_shared_library(identity["library"])
         call = native.power_hadamard_high_low_run
         call.argtypes = (
             [ctypes.c_void_p] * 7

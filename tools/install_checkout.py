@@ -4,7 +4,6 @@
 
 import argparse
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -13,8 +12,12 @@ import platform
 import re
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from kaillm._platform import IS_WINDOWS, exclusive_file_lock
 
 from install_release import install as install_release, release_metadata
 
@@ -79,12 +82,18 @@ def checkout_files(project):
 @contextmanager
 def install_lock(base):
     # Keep the file in place so concurrent installers always lock the same inode.
+    lock_path = base / ".kaillm-checkout.lock"
+    if IS_WINDOWS:
+        with lock_path.open("a+") as lock:
+            with exclusive_file_lock(lock):
+                yield
+        return
     flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(base / ".kaillm-checkout.lock", flags, 0o600), "r+") as lock:
+    with os.fdopen(os.open(lock_path, flags, 0o600), "r+") as lock:
         if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
             raise ValueError("Invalid checkout installation lock")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        with exclusive_file_lock(lock):
+            yield
 
 
 def owns_prefix(prefix, marker, revision):
