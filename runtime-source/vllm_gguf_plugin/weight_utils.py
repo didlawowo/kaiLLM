@@ -6,6 +6,7 @@ import itertools
 import logging
 import mmap
 import os
+import sys
 from collections.abc import Generator
 from pathlib import Path
 

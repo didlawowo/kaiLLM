@@ -589,7 +589,7 @@
     "vllm_gguf_plugin/triton/gemm/standard_quant/q8_1.py": "84dcf565d25c1190b6d8984810118a66049ac57d54aaf04920f0e1025b946885",
     "vllm_gguf_plugin/triton/gemm/utils.py": "6ee2b74c572dafc1511d006e5a08cebae06138f6a2b51aa59939edd88ebf051f",
     "vllm_gguf_plugin/verify_attn.py": "4cea3fa59ee1468dcb79c4670ed82917f374ea34d0fff000400c6a5a15ea058d",
-    "vllm_gguf_plugin/weight_utils.py": "3c7af8a3e6bb3e92c80a32e08bfacb0c5046e94fe53acc8340550cbad4b10dea",
+    "vllm_gguf_plugin/weight_utils.py": "ca18aec27d9b5875c776d478495e45eca3f9020db0e5ebada2c0f42bb90a919c",
     "vllm_gguf_plugin/weights_adapter/__init__.py": "b4084b3eee8ab3ec33ff801ceed9c59f426598d9538d39a143bb1f7e201d1df6",
     "vllm_gguf_plugin/weights_adapter/base.py": "544c46a36e4d4839993d232e6052c7496764ac0f91c408227614f0f464ffb3bc",
     "vllm_gguf_plugin/weights_adapter/default.py": "6f9b9f02a0888c103b53dea431d0c912244a0efaff668d49422fa160f1eaf7b1",
