@@ -78,6 +78,14 @@ def _fused_moe_gguf(
             and _iq_cuda.can_run_gguf_moe_cuda(qweight_type, k1)
             and _iq_cuda.can_run_gguf_moe_cuda(qweight_type2, k2)
         ):
+            if activation_enum == MoEActivation.SILU:
+                fused_out = _iq_cuda.run_iq_moe_pair_fused(
+                    x, w1, w2, topk_ids, topk_weights,
+                    qweight_type, qweight_type2, k2, w2.shape[1],
+                )
+                if fused_out is not None:
+                    out_hidden_states.copy_(fused_out)
+                    return out_hidden_states
             num_tokens, _ = x.shape
             top_k = topk_ids.shape[1]
             out = _iq_cuda.run_iq_moe_cuda(x, w1, topk_ids, qweight_type, n1, k1, True).to(x.dtype)

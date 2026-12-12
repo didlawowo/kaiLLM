@@ -38,6 +38,10 @@ from .moe_triton import (
     quantize_fp8_rowwise,
     quantize_i8_blk128,
     quantize_i8_rowwise,
+    swiglu_and_quant_fp8_blk128,
+    swiglu_and_quant_fp8_row,
+    swiglu_and_quant_i8_blk128,
+    swiglu_and_quant_i8_row,
 )
 
 _KERN_DIR = Path(__file__).parents[1] / "native/kernels"
@@ -932,3 +936,205 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
                 scalar_scale=1.0, bm=bm, out=out, offs=offs, e_start=e_start,
             )
     return out
+
+
+def _decode_weight_chunk(
+    w: torch.Tensor,
+    qt: int,
+    offs: torch.Tensor,
+    w_chunk: torch.Tensor,
+    e_start: int,
+    e_count: int,
+    rows: int,
+    cols: int,
+    pre_scale: float,
+    suffix: str,
+    use_i8: bool,
+    row_inv: torch.Tensor | None,
+    tables: dict | None,
+    dev: torch.device,
+    stream: int,
+) -> None:
+    if qt in _SIMPLE_NAMES:
+        lib = _simple_lib(dev, qt)
+        fn = getattr(lib, f"{_SIMPLE_NAMES[qt]}_{suffix}")
+        if use_i8:
+            rc = fn(w.data_ptr(), offs.data_ptr(), row_inv.data_ptr(), w_chunk.data_ptr(),
+                    e_start, e_count, rows, cols, pre_scale, stream)
+        else:
+            rc = fn(w.data_ptr(), offs.data_ptr(), w_chunk.data_ptr(),
+                    e_start, e_count, rows, cols, pre_scale, stream)
+    elif qt == 20:
+        fn = getattr(library_iq_ext(dev), f"iq4_nl_{suffix}")
+        if use_i8:
+            rc = fn(w.data_ptr(), offs.data_ptr(), row_inv.data_ptr(), w_chunk.data_ptr(),
+                    e_start, e_count, rows, cols, pre_scale, stream)
+        else:
+            rc = fn(w.data_ptr(), offs.data_ptr(), w_chunk.data_ptr(),
+                    e_start, e_count, rows, cols, pre_scale, stream)
+    elif qt in _IQ256_INFO:
+        nm, gkey, skey = _IQ256_INFO[qt]
+        sptr = tables[skey].data_ptr() if skey else 0
+        fn = getattr(library_iq_ext(dev), f"{nm}_{suffix}")
+        if use_i8:
+            rc = fn(w.data_ptr(), tables[gkey].data_ptr(), sptr, offs.data_ptr(), row_inv.data_ptr(),
+                    w_chunk.data_ptr(), e_start, e_count, rows, cols, pre_scale, stream)
+        else:
+            rc = fn(w.data_ptr(), tables[gkey].data_ptr(), sptr, offs.data_ptr(), w_chunk.data_ptr(),
+                    e_start, e_count, rows, cols, pre_scale, stream)
+    else:
+        raise ValueError(f"Unsupported GGUF MoE quant type {qt}")
+    if rc != 0:
+        raise RuntimeError(f"gguf_{suffix}({qt}) failed: cuda error {rc}")
+
+
+def run_iq_moe_pair_fused(
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    qt13: int,
+    qt2: int,
+    inter: int,
+    hidden: int,
+) -> torch.Tensor | None:
+    """Track B Wave 2: Fused zero-staging MoE prefill pair (w13 -> SwiGLU+quant -> w2 + weighted atomic_add).
+
+    Eliminates ~85 GB of intermediate HBM traffic per 8k prefill across 40 layers:
+      1. Single `sort_tokens_by_expert` shared across w13 and w2.
+      2. w13 writes in sorted expert order (`scatter_y=False`) -> zero random scatter writes.
+      3. Single-pass Triton `swiglu_and_quant_*` reads sorted FP32 directly into INT8/FP8 (no BF16 staging!).
+      4. w2 reads sorted INT8/FP8 sequentially (`x_is_sorted=True`) and multiplies by `topk_weights`
+         with L2-resident FP32 `atomic_add` directly into `[T, hidden]` (eliminates 512 MB `y` + 512 MB
+         weighted product + `moe_sum`!).
+    Returns FP32 `[T, hidden]` if active, or `None` to fall back to standard two-stage path.
+    """
+    if os.environ.get("KAILLM_ACT_QUANT_MOE_FUSED_PAIR", "1") == "0":
+        return None
+    aq_moe_mode = os.environ.get("KAILLM_ACT_QUANT_MOE", "").strip().lower()
+    if aq_moe_mode not in ("i8_row", "i8_hybrid", "i8_blk128", "fp8_row", "fp8_hybrid", "fp8_blk128"):
+        return None
+    T, k = ids.shape
+    R = T * k
+    aq_min_r = int(os.environ.get("KAILLM_ACT_QUANT_MOE_MIN_R", "384"))
+    decode_max_r = min(512, aq_min_r - 1)
+    if R < aq_min_r or R <= decode_max_r:
+        return None
+
+    dev = x.device
+    cap = torch.cuda.get_device_capability(dev)
+    if cap < (8, 0):
+        return None
+    qt13_i, qt2_i = int(qt13), int(qt2)
+    if not (can_run_gguf_moe_cuda(qt13_i, hidden) and can_run_gguf_moe_cuda(qt2_i, inter)):
+        return None
+
+    E = w13.shape[0]
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    # Resolve effective mode (auto-degrade FP8 -> INT8 on Ampere sm_80/86)
+    use_fp8 = aq_moe_mode.startswith("fp8_") and cap >= (8, 9)
+    use_i8 = not use_fp8
+    w13_blk128 = aq_moe_mode.endswith("_blk128")
+    w2_blk128 = aq_moe_mode.endswith("_blk128") or aq_moe_mode.endswith("_hybrid")
+
+    bm = 64 if R >= 8192 else (16 if R < 1024 else 32)
+    ids32 = ids.reshape(-1).to(torch.int32).contiguous()
+    perm, offs = sort_tokens_by_expert(ids32, E)
+    perm32 = perm.to(torch.int32)
+    w32 = topk_weights.reshape(-1)
+    if w32.dtype != torch.float32 or not w32.is_contiguous():
+        w32 = w32.float().contiguous()
+
+    # Stage 1: w13 in sorted expert order (scatter_y=False -> h_sorted [R, 2*inter] FP32)
+    rows13 = 2 * inter
+    e_chunk13 = default_expert_chunk(dev, E, rows=rows13, cols=hidden, use_fp8=True)
+    h_sorted = torch.empty((R, rows13), dtype=torch.float32, device=dev)
+    tables13 = get_iq_table_tensors(dev) if qt13_i in _IQ256_INFO else None
+
+    if use_fp8:
+        pre13 = _cached_fp8_prescale(w13, qt13_i, rows13, hidden)
+        x_q, x_sc = quantize_fp8_blk128(x) if w13_blk128 else quantize_fp8_rowwise(x)
+        w13_buf = get_fp8_workspace(dev, e_chunk13, rows13, hidden)
+        suf13 = "decode_fp8_chunk"
+        rinv13 = None
+    else:
+        pre13 = 1.0
+        rinv13 = _cached_i8_row_scales(w13, qt13_i, rows13, hidden)
+        x_q, x_sc = quantize_i8_blk128(x) if w13_blk128 else quantize_i8_rowwise(x)
+        w13_buf = get_i8_workspace(dev, e_chunk13, rows13, hidden)
+        suf13 = "decode_i8_chunk"
+
+    for e_start in range(0, E, e_chunk13):
+        e_count = min(e_chunk13, E - e_start)
+        w_chunk = w13_buf[:e_count]
+        t0, t1, te = build_expert_tiles_chunk_gpu(offs, R, e_start, e_count, bm)
+        _decode_weight_chunk(
+            w13, qt13_i, offs, w_chunk, e_start, e_count, rows13, hidden,
+            pre13, suf13, use_i8, rinv13, tables13, dev, stream,
+        )
+        if use_fp8:
+            fn = grouped_moe_triton_fp8_blk128 if w13_blk128 else grouped_moe_triton_fp8
+            fn(
+                x, w_chunk, perm32, t0, t1, te,
+                top_k=k, shared_x=True, x_is_sorted=False, scatter_y=False,
+                scalar_scale=1.0 / pre13, bm=bm, out=h_sorted, x_fp8=x_q, x_scale=x_sc,
+            )
+        else:
+            fn = grouped_moe_triton_i8_blk128 if w13_blk128 else grouped_moe_triton_i8
+            fn(
+                x, w_chunk, rinv13[e_start:e_start + e_count], perm32, t0, t1, te,
+                top_k=k, shared_x=True, x_is_sorted=False, scatter_y=False,
+                scalar_scale=1.0, bm=bm, out=h_sorted, x_i8=x_q, x_scale=x_sc,
+            )
+    del x_q, x_sc
+
+    # Stage 2: Single-pass fused SwiGLU + quantize directly on sorted h_sorted!
+    if use_fp8:
+        h_q, h_sc = swiglu_and_quant_fp8_blk128(h_sorted) if w2_blk128 else swiglu_and_quant_fp8_row(h_sorted)
+    else:
+        h_q, h_sc = swiglu_and_quant_i8_blk128(h_sorted) if w2_blk128 else swiglu_and_quant_i8_row(h_sorted)
+    del h_sorted
+
+    # Stage 3: w2 reading sorted h_q sequentially + fused weighted FP32 atomic_add into [T, hidden]!
+    e_chunk2 = default_expert_chunk(dev, E, rows=hidden, cols=inter, use_fp8=True)
+    out_f32 = torch.zeros((T, hidden), dtype=torch.float32, device=dev)
+    tables2 = get_iq_table_tensors(dev) if qt2_i in _IQ256_INFO else None
+
+    if use_fp8:
+        pre2 = _cached_fp8_prescale(w2, qt2_i, hidden, inter)
+        w2_buf = get_fp8_workspace(dev, e_chunk2, hidden, inter)
+        suf2 = "decode_fp8_chunk"
+        rinv2 = None
+    else:
+        pre2 = 1.0
+        rinv2 = _cached_i8_row_scales(w2, qt2_i, hidden, inter)
+        w2_buf = get_i8_workspace(dev, e_chunk2, hidden, inter)
+        suf2 = "decode_i8_chunk"
+
+    for e_start in range(0, E, e_chunk2):
+        e_count = min(e_chunk2, E - e_start)
+        w_chunk = w2_buf[:e_count]
+        t0, t1, te = build_expert_tiles_chunk_gpu(offs, R, e_start, e_count, bm)
+        _decode_weight_chunk(
+            w2, qt2_i, offs, w_chunk, e_start, e_count, hidden, inter,
+            pre2, suf2, use_i8, rinv2, tables2, dev, stream,
+        )
+        if use_fp8:
+            fn = grouped_moe_triton_fp8_blk128 if w2_blk128 else grouped_moe_triton_fp8
+            fn(
+                h_q, w_chunk, perm32, t0, t1, te,
+                top_k=k, shared_x=False, x_is_sorted=True, scatter_y=False,
+                scalar_scale=1.0 / pre2, bm=bm, out=out_f32, x_fp8=h_q, x_scale=h_sc,
+                topk_weights=w32, atomic_reduce=True,
+            )
+        else:
+            fn = grouped_moe_triton_i8_blk128 if w2_blk128 else grouped_moe_triton_i8
+            fn(
+                h_q, w_chunk, rinv2[e_start:e_start + e_count], perm32, t0, t1, te,
+                top_k=k, shared_x=False, x_is_sorted=True, scatter_y=False,
+                scalar_scale=1.0, bm=bm, out=out_f32, x_i8=h_q, x_scale=h_sc,
+                topk_weights=w32, atomic_reduce=True,
+            )
+    del h_q, h_sc
+    return out_f32

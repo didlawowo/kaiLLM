@@ -70,7 +70,7 @@ def _qwen4_itq_gemv(
     if v2_heavy is None:
         v2_heavy = sum(1 for v in st.V_host if v == 2) * 2 >= len(st.V_host)
         st._qwen4_v2_heavy = v2_heavy
-    if v2_heavy and R >= 256 and st.E <= 256:
+    if (v2_heavy or os.environ.get("KAILLM_ITQ_V4_BM8", "0") == "1") and R >= 256 and st.E <= 256:
         perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, st.E, 8)
         _check(
             flib.itq_moe_gemv_grouped_bm8(
@@ -100,8 +100,9 @@ def _qwen4_itq_prefill(
     ids: torch.Tensor,
     shared: bool,
     mode: str,
+    aligned: tuple[torch.Tensor, torch.Tensor, int] | None = None,
 ) -> torch.Tensor:
-    """L2-aware chunked prefill (e_chunk=32 on >=64 MiB L2 GPUs, 16 on smaller GPUs)."""
+    """L2-aware chunked prefill (zero torch.where allocs for int8_row/fp8_row + shared moe_align)."""
     from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
     from ..inkling.itq_moe_prefill import (
         moe_dense_bf16_fast,
@@ -115,16 +116,31 @@ def _qwen4_itq_prefill(
     stream = torch.cuda.current_stream(dev).cuda_stream
     T, k = ids.shape
     R = T * k
-    route = (ids if shared else ids.reshape(-1, 1)).to(torch.int32)
-    block_m = 64 if R > 4096 else (16 if R <= 512 else 32)
-    sorted_ids, expert_ids, _ = moe_align_block_size(route, block_m, st.E)
+    if aligned is not None:
+        sorted_ids, expert_ids, block_m = aligned
+    else:
+        route = (ids if shared else ids.reshape(-1, 1)).to(torch.int32)
+        block_m = 64 if R > 4096 else (16 if R <= 512 else 32)
+        sorted_ids, expert_ids, _ = moe_align_block_size(route, block_m, st.E)
     l2_mb = blackwell.l2_cache_bytes(dev) / (1024 ** 2)
-    default_chunk = "32" if l2_mb >= 40.0 else "16"
+    default_chunk = "64" if l2_mb >= 90.0 else ("32" if l2_mb >= 40.0 else "16")
     e_chunk = int(os.environ.get("KAILLM_ITQ_PREFILL_E_CHUNK", default_chunk))
     out = torch.empty((R, st.m), device=dev, dtype=torch.float32)
     for e0 in range(0, st.E, e_chunk):
         e1 = min(st.E, e0 + e_chunk)
         w8_c = st._decode_chunk_i8(dev, stream, e0, e1)
+        if mode == "int8_row":
+            moe_dense_i8_row(
+                q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, expert_ids,
+                st.m, k if shared else 1, R, block_m=block_m, out=out, e_start=e0,
+            )
+            continue
+        if mode == "fp8_row":
+            moe_dense_fp8_row(
+                q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, expert_ids,
+                st.m, k if shared else 1, R, block_m=block_m, out=out, e_start=e0,
+            )
+            continue
         eids_c = torch.where(
             (expert_ids >= e0) & (expert_ids < e1),
             expert_ids - e0,
@@ -135,18 +151,8 @@ def _qwen4_itq_prefill(
                 q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, eids_c,
                 st.m, k if shared else 1, R, block_m=block_m, out=out,
             )
-        elif mode == "int8_row":
-            moe_dense_i8_row(
-                q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, eids_c,
-                st.m, k if shared else 1, R, block_m=block_m, out=out,
-            )
         elif mode == "fp8_128":
             moe_dense_fp8_blk128(
-                q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, eids_c,
-                st.m, k if shared else 1, R, block_m=block_m, out=out,
-            )
-        elif mode == "fp8_row":
-            moe_dense_fp8_row(
                 q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, eids_c,
                 st.m, k if shared else 1, R, block_m=block_m, out=out,
             )
@@ -155,6 +161,43 @@ def _qwen4_itq_prefill(
                 q_or_xr, w8_c, st.wscale[e0:e1], sorted_ids, eids_c,
                 st.m, k if shared else 1, R, block_m=block_m, out=out,
             )
+    return out
+
+
+def _qwen4_itq_prefill_combine(
+    st: ITQExpertStage,
+    q_or_xr: torch.Tensor,
+    xs: torch.Tensor,
+    ids: torch.Tensor,
+    w32: torch.Tensor,
+    mode: str,
+    aligned: tuple[torch.Tensor, torch.Tensor, int],
+) -> torch.Tensor:
+    """Zero-staging down-stage: fused INT8/FP8 TC GEMM + in-register FWHT256 + sv + pos + atomic_add."""
+    from ..inkling.itq_moe_prefill import (
+        moe_dense_fp8_row_fwht256_combine,
+        moe_dense_i8_row_fwht256_combine,
+    )
+
+    dev = q_or_xr.device
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    T, k = ids.shape
+    R = T * k
+    sorted_ids, expert_ids, block_m = aligned
+    l2_mb = blackwell.l2_cache_bytes(dev) / (1024 ** 2)
+    default_chunk = "64" if l2_mb >= 90.0 else ("32" if l2_mb >= 40.0 else "16")
+    e_chunk = int(os.environ.get("KAILLM_ITQ_PREFILL_E_CHUNK", default_chunk))
+    out = torch.zeros((T, st.m), device=dev, dtype=torch.float32)
+    fn = moe_dense_i8_row_fwht256_combine if mode == "int8_row" else moe_dense_fp8_row_fwht256_combine
+    w32_flat = w32.reshape(-1)
+    for e0 in range(0, st.E, e_chunk):
+        e1 = min(st.E, e0 + e_chunk)
+        w8_c = st._decode_chunk_i8(dev, stream, e0, e1)
+        pos_c = None if st.pos is None else st.pos[e0:e1]
+        fn(
+            q_or_xr, xs, w8_c, st.wscale[e0:e1], st.sv, pos_c, w32_flat,
+            sorted_ids, expert_ids, st.m, k, R, out=out, block_m=block_m, e_start=e0,
+        )
     return out
 
 
@@ -236,7 +279,12 @@ def run_fused_qwen4_itq_pair(
         y_dn = _qwen4_itq_gemv(dn, xq_dn, xs_dn, R, ids32, R, 1, dev, stream)
         del xq_dn, xs_dn
     else:
+        from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
+
         mode = _default_prefill_mode(dev)
+        block_m = 64 if R > 4096 else (16 if R <= 512 else 32)
+        sorted_ids, expert_ids, _ = moe_align_block_size(ids.to(torch.int32), block_m, gu.E)
+        aligned = (sorted_ids, expert_ids, block_m)
         xin = x.contiguous()
         bf16 = 1 if xin.dtype == torch.bfloat16 else 0
         if xin.dtype not in (torch.bfloat16, torch.float32):
@@ -253,7 +301,7 @@ def run_fused_qwen4_itq_pair(
                 ),
                 "prep_blk128_i8",
             )
-            y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, "int8_128")
+            y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, "int8_128", aligned=aligned)
             del xq_gu, xs_gu
             xq_dn = torch.empty((R, dn.n), dtype=torch.int8, device=dev)
             xs_dn = torch.empty((R, dn.n // 128), dtype=torch.float32, device=dev)
@@ -265,7 +313,7 @@ def run_fused_qwen4_itq_pair(
                 "qwen4_post_swiglu_prep_i8",
             )
             del y_gu
-            y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, "int8_128")
+            y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, "int8_128", aligned=aligned)
             del xq_dn, xs_dn
         elif mode == "int8_row":
             from ..inkling.moe_triton import quantize_i8_rowwise
@@ -280,7 +328,7 @@ def run_fused_qwen4_itq_pair(
             )
             xq_gu, xs_gu = quantize_i8_rowwise(xr_gu)
             del xr_gu
-            y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, "int8_row")
+            y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, "int8_row", aligned=aligned)
             del xq_gu, xs_gu
             # Fused single-pass FWHT256 + SwiGLU + FWHT256 + per-row INT8 (zero 64 MiB BF16 staging!)
             xq_dn = torch.empty((R, dn.n), dtype=torch.int8, device=dev)
@@ -293,7 +341,11 @@ def run_fused_qwen4_itq_pair(
                 "qwen4_post_swiglu_prep_i8row",
             )
             del y_gu
-            y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, "int8_row")
+            if os.environ.get("KAILLM_ITQ_FUSED_COMBINE", "0") == "1" and dn.block_out == 256 and dn.m % 256 == 0:
+                out = _qwen4_itq_prefill_combine(dn, xq_dn, xs_dn, ids, w32, "int8_row", aligned)
+                del xq_dn, xs_dn
+                return out
+            y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, "int8_row", aligned=aligned)
             del xq_dn, xs_dn
         elif mode in ("fp8_128", "fp8_row"):
             from ..inkling.moe_triton import quantize_fp8_blk128, quantize_fp8_rowwise
@@ -309,7 +361,7 @@ def run_fused_qwen4_itq_pair(
             )
             xq_gu, xs_gu = qfn(xr_gu)
             del xr_gu
-            y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, mode)
+            y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, mode, aligned=aligned)
             del xq_gu, xs_gu
             xr_dn = torch.empty((R, dn.n), dtype=torch.bfloat16, device=dev)
             _check(
@@ -322,7 +374,11 @@ def run_fused_qwen4_itq_pair(
             del y_gu
             xq_dn, xs_dn = qfn(xr_dn)
             del xr_dn
-            y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, mode)
+            if mode == "fp8_row" and os.environ.get("KAILLM_ITQ_FUSED_COMBINE", "0") == "1" and dn.block_out == 256 and dn.m % 256 == 0:
+                out = _qwen4_itq_prefill_combine(dn, xq_dn, xs_dn, ids, w32, "fp8_row", aligned)
+                del xq_dn, xs_dn
+                return out
+            y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, mode, aligned=aligned)
             del xq_dn, xs_dn
         else:
             xr_gu = torch.empty((T, gu.n), dtype=torch.bfloat16, device=dev)
@@ -333,7 +389,7 @@ def run_fused_qwen4_itq_pair(
                 ),
                 "prep_fast_bf16",
             )
-            y_gu = _qwen4_itq_prefill(gu, xr_gu, None, ids, True, "bf16")
+            y_gu = _qwen4_itq_prefill(gu, xr_gu, None, ids, True, "bf16", aligned=aligned)
             del xr_gu
             xr_dn = torch.empty((R, dn.n), dtype=torch.bfloat16, device=dev)
             _check(
@@ -344,7 +400,7 @@ def run_fused_qwen4_itq_pair(
                 "qwen4_post_swiglu_prep_bf16",
             )
             del y_gu
-            y_dn = _qwen4_itq_prefill(dn, xr_dn, None, ids, False, "bf16")
+            y_dn = _qwen4_itq_prefill(dn, xr_dn, None, ids, False, "bf16", aligned=aligned)
             del xr_dn
 
     out = torch.empty((T, dn.m), dtype=torch.float32, device=dev)

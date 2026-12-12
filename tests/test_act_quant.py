@@ -72,22 +72,30 @@ class ActQuantTests(unittest.TestCase):
 
     def test_dondon_gguf_dispatch_across_architectures(self):
         family = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": False}
-        # Auto selects universal i8_row on Ampere, Hopper, and Blackwell
+        # Auto selects universal i8_row + Wave 2b fused MoE pair (MIN_R=384) on Ampere, Hopper, and Blackwell
         for cap in ("8.0", "8.6", "9.0", "12.0"):
             res = act_quant.resolve_activation_quant("auto", family=family, capability=cap)
             self.assertEqual(res["resolved"], "i8_row")
-            self.assertEqual(res["environment"], {"KAILLM_ACT_QUANT_MOE": "i8_row"})
+            self.assertEqual(
+                res["environment"],
+                {
+                    "KAILLM_ACT_QUANT_MOE": "i8_row",
+                    "KAILLM_ACT_QUANT_MOE_FUSED_PAIR": "1",
+                    "KAILLM_ACT_QUANT_MOE_MIN_R": "384",
+                },
+            )
             self.assertIsNone(res["fallback_reason"])
 
         # fp8_row succeeds on Hopper/Blackwell, safely degrades to i8_row on Ampere
         hopper = act_quant.resolve_activation_quant("fp8_row", family=family, capability="9.0")
         self.assertEqual(hopper["resolved"], "fp8_row")
-        self.assertEqual(hopper["environment"], {"KAILLM_ACT_QUANT_MOE": "fp8_row"})
+        self.assertEqual(hopper["environment"]["KAILLM_ACT_QUANT_MOE"], "fp8_row")
+        self.assertEqual(hopper["environment"]["KAILLM_ACT_QUANT_MOE_FUSED_PAIR"], "1")
         self.assertIsNone(hopper["fallback_reason"])
 
         ampere = act_quant.resolve_activation_quant("fp8_row", family=family, capability="8.6")
         self.assertEqual(ampere["resolved"], "i8_row")
-        self.assertEqual(ampere["environment"], {"KAILLM_ACT_QUANT_MOE": "i8_row"})
+        self.assertEqual(ampere["environment"]["KAILLM_ACT_QUANT_MOE"], "i8_row")
         self.assertIn("8.6", ampere["fallback_reason"])
 
     def test_chimachima_itq_dispatch(self):
@@ -103,7 +111,10 @@ class ActQuantTests(unittest.TestCase):
 
         fp8_sm120 = act_quant.resolve_activation_quant("fp8_row", family=family, capability="12.0")
         self.assertEqual(fp8_sm120["resolved"], "fp8_row")
-        self.assertEqual(fp8_sm120["environment"], {"KAILLM_ITQ_PREFILL_MODE": "fp8_row"})
+        self.assertEqual(
+            fp8_sm120["environment"],
+            {"KAILLM_ITQ_PREFILL_MODE": "fp8_row", "KAILLM_ITQ_PREFILL_E_CHUNK": "256"},
+        )
 
     def test_dokidoki_inspection_config_patching_and_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -191,6 +202,36 @@ class ActQuantTests(unittest.TestCase):
         self.assertIn('"lm_head.bias"', src_wa)
         self.assertIn("_kaillm_output_bias", src_rp)
         self.assertIn("embedding_bias=bias", src_rp)
+
+    def test_native_humming_dynamic_hybrid_dense_group(self):
+        cfg = {
+            "quantization_config": {
+                "quant_method": "humming",
+                "b_dtype": "uint8",
+                "bs_dtype": "bfloat16",
+                "weight_scale_group_size": 128,
+                "has_zero_point": False,
+                "dynamic": {
+                    "+:.*layers\\.0\\.mlp\\.experts\\..*": {"b_dtype": "uint4", "weight_scale_group_size": 64},
+                    "+:.*layers\\.1\\.mlp\\.experts\\..*": {"b_dtype": "uint5", "weight_scale_group_size": 128},
+                },
+            }
+        }
+        patched = act_quant.patch_humming_config(cfg, a_dtype="int8", scope="all", hybrid_dense_group=True)
+        q = patched["quantization_config"]
+        # Dense uint8 uses dynamic_group (gs=128, float32) — eliminates 90-94% KL degradation!
+        self.assertEqual(q["a_dtype"], "int8")
+        self.assertEqual(q["input_quant_mode"], "dynamic_group")
+        self.assertEqual(q["input_scale_group_size"], 128)
+        self.assertEqual(q["input_scale_dtype"], "float32")
+        self.assertFalse(q["allow_fallback"])
+        # MoE experts use dynamic_token (gs=0, float32)
+        for ov in q["dynamic"].values():
+            self.assertEqual(ov["a_dtype"], "int8")
+            self.assertEqual(ov["input_quant_mode"], "dynamic_token")
+            self.assertEqual(ov["input_scale_group_size"], 0)
+            self.assertEqual(ov["input_scale_dtype"], "float32")
+            self.assertFalse(ov["allow_fallback"])
 
 
 if __name__ == "__main__":

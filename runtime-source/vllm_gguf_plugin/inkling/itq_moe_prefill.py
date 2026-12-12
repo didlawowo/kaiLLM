@@ -501,6 +501,8 @@ def dense_moe_i8_row_kernel(
     stride_wn,
     stride_ym,
     num_m_blocks,
+    e_start,
+    e_count,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -517,8 +519,8 @@ def dense_moe_i8_row_kernel(
     pid_m = first_pid_m + (pid % group_size_m)
     pid_n = (pid % num_pid_in_group) // group_size_m
 
-    expert = tl.load(expert_ids_ptr + pid_m)
-    if expert < 0:
+    expert = tl.load(expert_ids_ptr + pid_m) - e_start
+    if expert < 0 or expert >= e_count:
         return
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -577,9 +579,11 @@ def moe_dense_i8_row(
     num_warps: int = 4,
     num_stages: int = 3,
     out: torch.Tensor | None = None,
+    e_start: int = 0,
 ) -> torch.Tensor:
     """Ampere/Hopper/Blackwell pure per-row INT8 Tensor-Core grouped GEMM for FWHT-rotated ITQ MoE."""
     K = x_i8.shape[1]
+    e_count = w_i8.shape[0]
     if out is None:
         out = torch.empty((R, rows), device=x_i8.device, dtype=torch.float32)
     sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
@@ -591,6 +595,7 @@ def moe_dense_i8_row(
         R, top_k, rows, K,
         x_i8.stride(0), w_i8.stride(0), w_i8.stride(1), out.stride(0),
         num_m_blocks,
+        e_start, e_count,
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=128, GROUP_M=8, EVEN_NK=even_nk,
         num_warps=num_warps, num_stages=num_stages,
     )
@@ -615,6 +620,8 @@ def dense_moe_fp8_row_kernel(
     stride_wn,
     stride_ym,
     num_m_blocks,
+    e_start,
+    e_count,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -631,8 +638,8 @@ def dense_moe_fp8_row_kernel(
     pid_m = first_pid_m + (pid % group_size_m)
     pid_n = (pid % num_pid_in_group) // group_size_m
 
-    expert = tl.load(expert_ids_ptr + pid_m)
-    if expert < 0:
+    expert = tl.load(expert_ids_ptr + pid_m) - e_start
+    if expert < 0 or expert >= e_count:
         return
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -691,9 +698,11 @@ def moe_dense_fp8_row(
     num_warps: int = 4,
     num_stages: int = 3,
     out: torch.Tensor | None = None,
+    e_start: int = 0,
 ) -> torch.Tensor:
     """Hopper/Blackwell pure per-row FP8-E4M3 Tensor-Core grouped GEMM for FWHT-rotated ITQ MoE."""
     K = x_fp8.shape[1]
+    e_count = w_i8.shape[0]
     if out is None:
         out = torch.empty((R, rows), device=x_fp8.device, dtype=torch.float32)
     sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
@@ -705,7 +714,268 @@ def moe_dense_fp8_row(
         R, top_k, rows, K,
         x_fp8.stride(0), w_i8.stride(0), w_i8.stride(1), out.stride(0),
         num_m_blocks,
+        e_start, e_count,
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=128, GROUP_M=8, EVEN_NK=even_nk,
+        num_warps=num_warps, num_stages=num_stages,
+    )
+    return out
+
+
+@triton.jit
+def dense_moe_i8_row_fwht256_combine_kernel(
+    x_ptr,          # int8 [R, K]
+    xs_ptr,         # float32 [R]
+    w_ptr,          # int8 [E_chunk, N, K]
+    ws_ptr,         # float32 [E_chunk]
+    sv_ptr,         # int8 [N]
+    pos_ptr,        # float32 [E_chunk, N] (dummy ptr if not HAS_POS)
+    topk_w_ptr,     # float32 [R]
+    out_ptr,        # float32 [T, N] (zero-initialized, atomic_add reduced!)
+    sorted_ids_ptr, # int32 [num_blocks * BLOCK_M]
+    expert_ids_ptr, # int32 [num_blocks]
+    num_valid_tokens,
+    k_slots,
+    N,
+    K,
+    stride_xm,
+    stride_we,
+    stride_wn,
+    stride_pos_e,
+    stride_ym,
+    num_m_blocks,
+    e_start,
+    e_count,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    HAS_POS: tl.constexpr,
+):
+    """Fused INT8xINT8 TC GEMM + in-register FWHT256 + sv + pos + topk_weights + atomic_add!
+
+    Eliminates the 512 MB/layer `y_dn` FP32 buffer (41 GB/prefill across 40 Qwen4 layers)
+    and replaces the separate `itq_moe_qwen4_post_combine` kernel launch.
+    Requires N % 256 == 0 and K % BLOCK_K == 0.
+    """
+    BLOCK_N: tl.constexpr = 256
+    pid = tl.program_id(0)
+    num_n_blocks = N // BLOCK_N
+    num_pid_in_group = GROUP_M * num_n_blocks
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_m_blocks - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + (pid % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    expert = tl.load(expert_ids_ptr + pid_m) - e_start
+    if expert < 0 or expert >= e_count:
+        return
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_out = tl.load(sorted_ids_ptr + offs_m)
+    token_mask = (offs_out >= 0) & (offs_out < num_valid_tokens)
+    offs_row = tl.where(token_mask, offs_out, 0)
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+
+    x_ptrs = x_ptr + offs_row[:, None].to(tl.int64) * stride_xm + offs_k[None, :]
+    w_ptrs = w_ptr + expert.to(tl.int64) * stride_we + offs_n[:, None].to(tl.int64) * stride_wn + offs_k[None, :]
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+    for _ in range(0, K, BLOCK_K):
+        x_tile = tl.load(x_ptrs, mask=token_mask[:, None], other=0)
+        w_tile = tl.load(w_ptrs)
+        acc = tl.dot(x_tile, tl.trans(w_tile), acc=acc, out_dtype=tl.int32)
+        x_ptrs += BLOCK_K
+        w_ptrs += BLOCK_K
+
+    xs = tl.load(xs_ptr + offs_row, mask=token_mask, other=0.0)
+    ws = tl.load(ws_ptr + expert)
+    v = acc.to(tl.float32) * (xs[:, None] * ws * 0.0625)
+
+    # Exact 8-stage in-register Sylvester FWHT256 (0 shared mem, 0 HBM traffic!)
+    for _ in tl.static_range(8):
+        v3 = tl.reshape(v, (BLOCK_M, 128, 2))
+        a, b = tl.split(v3)
+        v3 = tl.join(a + b, a - b)
+        v = tl.reshape(tl.permute(v3, (0, 2, 1)), (BLOCK_M, 256))
+
+    sv = tl.load(sv_ptr + offs_n).to(tl.float32)
+    v = (v * sv[None, :]).to(tl.bfloat16).to(tl.float32)
+    if HAS_POS:
+        pos = tl.load(pos_ptr + expert.to(tl.int64) * stride_pos_e + offs_n)
+        v = v * pos[None, :]
+    tw = tl.load(topk_w_ptr + offs_row, mask=token_mask, other=0.0)
+    v = v * tw[:, None]
+
+    offs_tok = tl.where(token_mask, offs_out // k_slots, 0)
+    y_ptrs = out_ptr + offs_tok[:, None].to(tl.int64) * stride_ym + offs_n[None, :]
+    tl.atomic_add(y_ptrs, v, mask=token_mask[:, None])
+
+
+def moe_dense_i8_row_fwht256_combine(
+    x_i8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_scale: torch.Tensor,
+    sv: torch.Tensor,
+    pos: torch.Tensor | None,
+    topk_weights: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    rows: int,
+    k_slots: int,
+    R: int,
+    out: torch.Tensor,
+    block_m: int = 64,
+    num_warps: int = 8,
+    num_stages: int = 2,
+    e_start: int = 0,
+) -> torch.Tensor:
+    """Zero-staging INT8 TC down-stage + in-register FWHT256 + sv + pos + weighted atomic_add."""
+    K = x_i8.shape[1]
+    assert rows % 256 == 0 and K % 128 == 0
+    e_count = w_i8.shape[0]
+    sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
+    has_pos = pos is not None
+    pos_t = pos if has_pos else out
+    stride_pos_e = pos.stride(0) if has_pos else 0
+    grid = (num_m_blocks * (rows // 256),)
+    dense_moe_i8_row_fwht256_combine_kernel[grid](
+        x_i8, x_scale, w_i8, w_scale, sv, pos_t, topk_weights, out,
+        sorted_token_ids, expert_ids,
+        R, k_slots, rows, K,
+        x_i8.stride(0), w_i8.stride(0), w_i8.stride(1), stride_pos_e, out.stride(0),
+        num_m_blocks,
+        e_start, e_count,
+        BLOCK_M=block_m, BLOCK_K=128, GROUP_M=8, HAS_POS=has_pos,
+        num_warps=num_warps, num_stages=num_stages,
+    )
+    return out
+
+
+@triton.jit
+def dense_moe_fp8_row_fwht256_combine_kernel(
+    x_ptr,          # float8_e4m3fn [R, K]
+    xs_ptr,         # float32 [R]
+    w_ptr,          # int8 [E_chunk, N, K]
+    ws_ptr,         # float32 [E_chunk]
+    sv_ptr,         # int8 [N]
+    pos_ptr,        # float32 [E_chunk, N]
+    topk_w_ptr,     # float32 [R]
+    out_ptr,        # float32 [T, N]
+    sorted_ids_ptr, # int32 [num_blocks * BLOCK_M]
+    expert_ids_ptr, # int32 [num_blocks]
+    num_valid_tokens,
+    k_slots,
+    N,
+    K,
+    stride_xm,
+    stride_we,
+    stride_wn,
+    stride_pos_e,
+    stride_ym,
+    num_m_blocks,
+    e_start,
+    e_count,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    HAS_POS: tl.constexpr,
+):
+    """Fused FP8xFP8 TC GEMM + in-register FWHT256 + sv + pos + topk_weights + atomic_add."""
+    BLOCK_N: tl.constexpr = 256
+    pid = tl.program_id(0)
+    num_n_blocks = N // BLOCK_N
+    num_pid_in_group = GROUP_M * num_n_blocks
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_m_blocks - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + (pid % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    expert = tl.load(expert_ids_ptr + pid_m) - e_start
+    if expert < 0 or expert >= e_count:
+        return
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_out = tl.load(sorted_ids_ptr + offs_m)
+    token_mask = (offs_out >= 0) & (offs_out < num_valid_tokens)
+    offs_row = tl.where(token_mask, offs_out, 0)
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+
+    x_ptrs = x_ptr + offs_row[:, None].to(tl.int64) * stride_xm + offs_k[None, :]
+    w_ptrs = w_ptr + expert.to(tl.int64) * stride_we + offs_n[:, None].to(tl.int64) * stride_wn + offs_k[None, :]
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for _ in range(0, K, BLOCK_K):
+        x_tile = tl.load(x_ptrs, mask=token_mask[:, None], other=0.0)
+        w_tile = tl.load(w_ptrs).to(tl.float16).to(tl.float8e4nv)
+        acc = tl.dot(x_tile, tl.trans(w_tile), acc=acc, out_dtype=tl.float32)
+        x_ptrs += BLOCK_K
+        w_ptrs += BLOCK_K
+
+    xs = tl.load(xs_ptr + offs_row, mask=token_mask, other=0.0)
+    ws = tl.load(ws_ptr + expert)
+    v = acc * (xs[:, None] * ws * 0.0625)
+
+    for _ in tl.static_range(8):
+        v3 = tl.reshape(v, (BLOCK_M, 128, 2))
+        a, b = tl.split(v3)
+        v3 = tl.join(a + b, a - b)
+        v = tl.reshape(tl.permute(v3, (0, 2, 1)), (BLOCK_M, 256))
+
+    sv = tl.load(sv_ptr + offs_n).to(tl.float32)
+    v = (v * sv[None, :]).to(tl.bfloat16).to(tl.float32)
+    if HAS_POS:
+        pos = tl.load(pos_ptr + expert.to(tl.int64) * stride_pos_e + offs_n)
+        v = v * pos[None, :]
+    tw = tl.load(topk_w_ptr + offs_row, mask=token_mask, other=0.0)
+    v = v * tw[:, None]
+
+    offs_tok = tl.where(token_mask, offs_out // k_slots, 0)
+    y_ptrs = out_ptr + offs_tok[:, None].to(tl.int64) * stride_ym + offs_n[None, :]
+    tl.atomic_add(y_ptrs, v, mask=token_mask[:, None])
+
+
+def moe_dense_fp8_row_fwht256_combine(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_scale: torch.Tensor,
+    sv: torch.Tensor,
+    pos: torch.Tensor | None,
+    topk_weights: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    rows: int,
+    k_slots: int,
+    R: int,
+    out: torch.Tensor,
+    block_m: int = 64,
+    num_warps: int = 8,
+    num_stages: int = 2,
+    e_start: int = 0,
+) -> torch.Tensor:
+    """Zero-staging FP8 TC down-stage + in-register FWHT256 + sv + pos + weighted atomic_add."""
+    K = x_fp8.shape[1]
+    assert rows % 256 == 0 and K % 128 == 0
+    e_count = w_i8.shape[0]
+    sorted_token_ids, expert_ids, num_m_blocks = _prep_sorted(sorted_token_ids, expert_ids, block_m)
+    has_pos = pos is not None
+    pos_t = pos if has_pos else out
+    stride_pos_e = pos.stride(0) if has_pos else 0
+    grid = (num_m_blocks * (rows // 256),)
+    dense_moe_fp8_row_fwht256_combine_kernel[grid](
+        x_fp8, x_scale, w_i8, w_scale, sv, pos_t, topk_weights, out,
+        sorted_token_ids, expert_ids,
+        R, k_slots, rows, K,
+        x_fp8.stride(0), w_i8.stride(0), w_i8.stride(1), stride_pos_e, out.stride(0),
+        num_m_blocks,
+        e_start, e_count,
+        BLOCK_M=block_m, BLOCK_K=128, GROUP_M=8, HAS_POS=has_pos,
         num_warps=num_warps, num_stages=num_stages,
     )
     return out
