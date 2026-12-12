@@ -16,9 +16,12 @@ from vllm_gguf_plugin import serve, serving_defaults, serving_policy as policy
 def prepare(args, inherited, executable=sys.executable):
     family = serving_defaults.inspect(args.model)
     capability = args.compute_capability or policy.discover_capability()
-    architecture = {"7.5": "sm75", "8.6": "sm86", "12.0": "sm120", "12.1": "sm121"}.get(capability)
+    architecture = {
+        "7.5": "sm75", "8.0": "sm80", "8.6": "sm86", "8.9": "sm89",
+        "9.0": "sm90", "10.0": "sm100", "12.0": "sm120", "12.1": "sm121",
+    }.get(capability)
     if architecture is None:
-        raise ValueError("Supported CUDA compute capabilities are 7.5, 8.6, 12.0 and 12.1")
+        raise ValueError("Supported CUDA compute capabilities are 7.5, 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 and 12.1")
     if architecture == "sm121":
         if family["architecture"] != "inkling2_loop":
             raise ValueError("The DGX Spark target currently supports fixed-loop Inkling GGUFs")
@@ -28,9 +31,32 @@ def prepare(args, inherited, executable=sys.executable):
     # The benchmark starts with the same closed GGUF environment.
     inherited = {k: v for k, v in inherited.items()
                  if not k.startswith("VLLM_GGUF_")}
-    selected = policy.load_target(args.catalog, capability, package, inherited)
+    # Catalog-pinned targets (7.5, 8.6, 12.0, 12.1) verify frozen native libraries;
+    # broader Ampere/Ada/Hopper/Blackwell datacenter targets (8.0, 8.9, 9.0, 10.0)
+    # run JIT/Triton + Humming kernels directly when no frozen catalog slot is present.
+    try:
+        selected = policy.load_target(args.catalog, capability, package, inherited)
+    except ValueError:
+        if capability not in ("8.0", "8.9", "9.0", "10.0"):
+            raise
+        selected = {
+            "environment": {
+                **inherited,
+                "VLLM_GGUF_YAQA_CUDA_ARCH": architecture,
+                "VLLM_GGUF_BACKEND": "humming",
+            },
+            "conditional_adapter": None,
+            "core_contract": {},
+            "catalog_scope": "portable-jit",
+            "target_scope": f"portable-{architecture}",
+            "verified_native_assets": 0,
+        }
     core_root = args.core_root or ROOT / "compatible-vllm/core"
-    core = policy.verify_core_contract(selected["core_contract"], [str(core_root)])
+    core = (
+        policy.verify_core_contract(selected["core_contract"], [str(core_root)])
+        if selected["core_contract"]
+        else {"package_root": str(core_root / "vllm"), "verified_files": 0, "scope": "portable-jit"}
+    )
     if getattr(args, "dspark", None):
         # The standalone launcher prepares this GGUF before spawning vLLM.
         sys.path.insert(0, str(ROOT / "gguf-reader"))

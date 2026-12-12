@@ -672,12 +672,12 @@ def grouped_moe_triton_i8(
         out = torch.empty((R, N), dtype=torch.float32, device=x_i8.device)
     num_pid_m = tile_expert.shape[0]
     BN = 128
-    BK = 64
+    BK = 128
     num_pid_n = triton.cdiv(N, BN)
     grid = (num_pid_m * num_pid_n,)
     has_exp_sc = scale_per_expert is not None
     has_sc = (scalar_scale != 1.0)
-    num_stages = 4 if K <= 1152 else 3
+    num_stages = 3
     _grouped_moe_i8_kernel[grid](
         x_i8, x_scale, w, w_inv_scale, out, perm32, tile_row0, tile_row_end, tile_expert,
         scale_per_expert if has_exp_sc else out,
@@ -695,5 +695,379 @@ def grouped_moe_triton_i8(
         BK=BK,
         num_warps=4,
         num_stages=num_stages,
+    )
+    return out
+
+
+# ============================================================================
+# Track B: Per-128-K Group Dynamic INT8 & FP8-E4M3 Grouped MoE Kernels
+# (Cross-architecture: INT8 blk128 for Ampere/Hopper/Blackwell; FP8 blk128 for Hopper/Blackwell)
+# ============================================================================
+
+@triton.jit
+def _quant_i8_blk128_kernel(X, OUT, SCALE, K, stride_x, stride_o, stride_s, N_BLK: tl.constexpr, BLOCK_K: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    offs_b = tl.arange(0, N_BLK)[:, None]
+    offs_k = tl.arange(0, BLOCK_K)[None, :]
+    kk = offs_b * BLOCK_K + offs_k
+    mask = kk < K
+    v = tl.load(X + row * stride_x + kk, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(v), axis=1)
+    sc = tl.maximum(amax, 1.0e-12) * (1.0 / 127.0)
+    inv_sc = 1.0 / sc
+    qf = tl.clamp(v * inv_sc[:, None], -127.0, 127.0)
+    q = tl.where(qf >= 0.0, qf + 0.5, qf - 0.5).to(tl.int32).to(tl.int8)
+    tl.store(OUT + row * stride_o + kk, q, mask=mask)
+    tl.store(SCALE + row * stride_s + tl.arange(0, N_BLK), sc, mask=(tl.arange(0, N_BLK) * BLOCK_K) < K)
+
+
+@triton.jit
+def _quant_i8_blk128_2d_kernel(X, OUT, SCALE, K, stride_x, stride_o, stride_s, BLOCK_K: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1).to(tl.int64)
+    kk = blk * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = kk < K
+    v = tl.load(X + row * stride_x + kk, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(v), axis=0)
+    sc = tl.maximum(amax, 1.0e-12) * (1.0 / 127.0)
+    inv_sc = 1.0 / sc
+    qf = tl.clamp(v * inv_sc, -127.0, 127.0)
+    q = tl.where(qf >= 0.0, qf + 0.5, qf - 0.5).to(tl.int32).to(tl.int8)
+    tl.store(OUT + row * stride_o + kk, q, mask=mask)
+    tl.store(SCALE + row * stride_s + blk, sc)
+
+
+def quantize_i8_blk128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    M_x, K = x.shape
+    n_blk = (K + 127) // 128
+    n_blk_pow2 = triton.next_power_of_2(n_blk)
+    x_i8 = torch.empty((M_x, K), dtype=torch.int8, device=x.device)
+    x_scale = torch.empty((M_x, n_blk), dtype=torch.float32, device=x.device)
+    if n_blk_pow2 <= 32:
+        _quant_i8_blk128_kernel[(M_x,)](
+            x, x_i8, x_scale, K, x.stride(0), x_i8.stride(0), x_scale.stride(0),
+            N_BLK=n_blk_pow2, BLOCK_K=128, num_warps=4 if n_blk_pow2 >= 16 else 2,
+        )
+    else:
+        _quant_i8_blk128_2d_kernel[(M_x, n_blk)](
+            x, x_i8, x_scale, K, x.stride(0), x_i8.stride(0), x_scale.stride(0), BLOCK_K=128, num_warps=4,
+        )
+    return x_i8, x_scale
+
+
+@triton.jit
+def _grouped_moe_i8_blk128_kernel(
+    X, X_SCALE, W, W_INV_SCALE, Y, PERM, TILE_ROW0, TILE_ROW_END, TILE_EXPERT,
+    SCALE_PTR, SCALAR_SCALE,
+    R, N, K, stride_xm, stride_xsm, stride_ym,
+    TOP_K: tl.constexpr,
+    SHARED_X: tl.constexpr,
+    X_IS_SORTED: tl.constexpr,
+    SCATTER_Y: tl.constexpr,
+    HAS_EXPERT_SCALE: tl.constexpr,
+    HAS_SCALAR_SCALE: tl.constexpr,
+    K_EVEN: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pid_n = tl.cdiv(N, BN)
+    num_pid_m = tl.num_programs(0) // num_pid_n
+    GROUP_M: tl.constexpr = 4
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + (pid % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    e = tl.load(TILE_EXPERT + pid_m)
+    if e < 0:
+        return
+
+    row0 = tl.load(TILE_ROW0 + pid_m)
+    row_end = tl.load(TILE_ROW_END + pid_m)
+    offs_m = row0 + tl.arange(0, BM)
+    m_mask = offs_m < row_end
+    row_safe = tl.where(m_mask, offs_m, 0)
+
+    if X_IS_SORTED:
+        x_row = row_safe.to(tl.int64)
+        slot = tl.load(PERM + row_safe, mask=m_mask, other=0).to(tl.int64) if SCATTER_Y else row_safe.to(tl.int64)
+    else:
+        slot = tl.load(PERM + row_safe, mask=m_mask, other=0).to(tl.int64)
+        x_row = (slot // TOP_K) if SHARED_X else slot
+
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    n_mask = offs_n < N
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+
+    w_base = W + e.to(tl.int64) * (N * K) + offs_n[:, None].to(tl.int64) * K
+    x_base = X + x_row[:, None] * stride_xm
+    xs_base = X_SCALE + x_row * stride_xsm
+    offs_k = tl.arange(0, BK)
+
+    n_k_iters = tl.cdiv(K, BK)
+    for ki in range(0, n_k_iters):
+        kk = ki * BK + offs_k
+        if K_EVEN:
+            x_tile = tl.load(x_base + kk[None, :], mask=m_mask[:, None], other=0)
+            w_tile = tl.load(w_base + kk[None, :], mask=n_mask[:, None], other=0)
+        else:
+            k_mask = kk < K
+            x_tile = tl.load(x_base + kk[None, :], mask=m_mask[:, None] & k_mask[None, :], other=0)
+            w_tile = tl.load(w_base + kk[None, :], mask=n_mask[:, None] & k_mask[None, :], other=0)
+        part = tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.int32)
+        x_sc = tl.load(xs_base + ki, mask=m_mask, other=0.0)
+        acc += part.to(tl.float32) * x_sc[:, None]
+
+    w_inv_sc = tl.load(W_INV_SCALE + e.to(tl.int64) * N + offs_n, mask=n_mask, other=1.0)
+    out_f = acc * (1.0 / w_inv_sc[None, :])
+    if HAS_EXPERT_SCALE:
+        out_f = out_f * tl.load(SCALE_PTR + e)
+    if HAS_SCALAR_SCALE:
+        out_f = out_f * SCALAR_SCALE
+
+    y_row = slot if SCATTER_Y else row_safe.to(tl.int64)
+    tl.store(Y + y_row[:, None] * stride_ym + offs_n[None, :], out_f, mask=m_mask[:, None] & n_mask[None, :])
+
+
+def grouped_moe_triton_i8_blk128(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w_inv_scale: torch.Tensor,
+    perm32: torch.Tensor,
+    tile_row0: torch.Tensor,
+    tile_row_end: torch.Tensor,
+    tile_expert: torch.Tensor,
+    *,
+    top_k: int,
+    shared_x: bool,
+    x_is_sorted: bool,
+    scatter_y: bool,
+    scale_per_expert: torch.Tensor | None = None,
+    scalar_scale: float = 1.0,
+    bm: int = 64,
+    out: torch.Tensor | None = None,
+    x_i8: torch.Tensor | None = None,
+    x_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Cross-arch (Ampere/Hopper/Blackwell) per-128-K group dynamic INT8 Tensor-Core grouped MoE GEMM."""
+    if x_i8 is None or x_scale is None:
+        x_i8, x_scale = quantize_i8_blk128(x)
+    M_x, K = x_i8.shape
+    R = perm32.shape[0]
+    E, N, _ = w.shape
+    if out is None:
+        out = torch.empty((R, N), dtype=torch.float32, device=x_i8.device)
+    num_pid_m = tile_expert.shape[0]
+    BN = 128
+    BK = 128
+    num_pid_n = triton.cdiv(N, BN)
+    grid = (num_pid_m * num_pid_n,)
+    has_exp_sc = scale_per_expert is not None
+    has_sc = (scalar_scale != 1.0)
+    _grouped_moe_i8_blk128_kernel[grid](
+        x_i8, x_scale, w, w_inv_scale, out, perm32, tile_row0, tile_row_end, tile_expert,
+        scale_per_expert if has_exp_sc else out,
+        float(scalar_scale),
+        R, N, K, x_i8.stride(0), x_scale.stride(0), out.stride(0),
+        TOP_K=top_k,
+        SHARED_X=shared_x,
+        X_IS_SORTED=x_is_sorted,
+        SCATTER_Y=scatter_y,
+        HAS_EXPERT_SCALE=has_exp_sc,
+        HAS_SCALAR_SCALE=has_sc,
+        K_EVEN=(K % BK == 0),
+        BM=bm,
+        BN=BN,
+        BK=BK,
+        num_warps=4,
+        num_stages=3,
+    )
+    return out
+
+
+@triton.jit
+def _quant_fp8_blk128_kernel(X, OUT, SCALE, K, stride_x, stride_o, stride_s, N_BLK: tl.constexpr, BLOCK_K: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    offs_b = tl.arange(0, N_BLK)[:, None]
+    offs_k = tl.arange(0, BLOCK_K)[None, :]
+    kk = offs_b * BLOCK_K + offs_k
+    mask = kk < K
+    v = tl.load(X + row * stride_x + kk, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(v), axis=1)
+    sc = tl.maximum(amax, 1.0e-12) * (1.0 / 448.0)
+    inv_sc = 1.0 / sc
+    q = tl.clamp(v * inv_sc[:, None], -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(OUT + row * stride_o + kk, q, mask=mask)
+    tl.store(SCALE + row * stride_s + tl.arange(0, N_BLK), sc, mask=(tl.arange(0, N_BLK) * BLOCK_K) < K)
+
+
+@triton.jit
+def _quant_fp8_blk128_2d_kernel(X, OUT, SCALE, K, stride_x, stride_o, stride_s, BLOCK_K: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1).to(tl.int64)
+    kk = blk * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = kk < K
+    v = tl.load(X + row * stride_x + kk, mask=mask, other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(v), axis=0)
+    sc = tl.maximum(amax, 1.0e-12) * (1.0 / 448.0)
+    inv_sc = 1.0 / sc
+    q = tl.clamp(v * inv_sc, -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(OUT + row * stride_o + kk, q, mask=mask)
+    tl.store(SCALE + row * stride_s + blk, sc)
+
+
+def quantize_fp8_blk128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    M_x, K = x.shape
+    n_blk = (K + 127) // 128
+    n_blk_pow2 = triton.next_power_of_2(n_blk)
+    x_fp8 = torch.empty((M_x, K), dtype=torch.float8_e4m3fn, device=x.device)
+    x_scale = torch.empty((M_x, n_blk), dtype=torch.float32, device=x.device)
+    if n_blk_pow2 <= 32:
+        _quant_fp8_blk128_kernel[(M_x,)](
+            x, x_fp8, x_scale, K, x.stride(0), x_fp8.stride(0), x_scale.stride(0),
+            N_BLK=n_blk_pow2, BLOCK_K=128, num_warps=4 if n_blk_pow2 >= 16 else 2,
+        )
+    else:
+        _quant_fp8_blk128_2d_kernel[(M_x, n_blk)](
+            x, x_fp8, x_scale, K, x.stride(0), x_fp8.stride(0), x_scale.stride(0), BLOCK_K=128, num_warps=4,
+        )
+    return x_fp8, x_scale
+
+
+@triton.jit
+def _grouped_moe_fp8_blk128_kernel(
+    X, X_SCALE, W, Y, PERM, TILE_ROW0, TILE_ROW_END, TILE_EXPERT,
+    SCALE_PTR, SCALAR_SCALE,
+    R, N, K, stride_xm, stride_xsm, stride_ym,
+    TOP_K: tl.constexpr,
+    SHARED_X: tl.constexpr,
+    X_IS_SORTED: tl.constexpr,
+    SCATTER_Y: tl.constexpr,
+    HAS_EXPERT_SCALE: tl.constexpr,
+    HAS_SCALAR_SCALE: tl.constexpr,
+    K_EVEN: tl.constexpr,
+    W_IS_FP8: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pid_n = tl.cdiv(N, BN)
+    num_pid_m = tl.num_programs(0) // num_pid_n
+    GROUP_M: tl.constexpr = 4
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + (pid % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    e = tl.load(TILE_EXPERT + pid_m)
+    if e < 0:
+        return
+
+    row0 = tl.load(TILE_ROW0 + pid_m)
+    row_end = tl.load(TILE_ROW_END + pid_m)
+    offs_m = row0 + tl.arange(0, BM)
+    m_mask = offs_m < row_end
+    row_safe = tl.where(m_mask, offs_m, 0)
+
+    if X_IS_SORTED:
+        x_row = row_safe.to(tl.int64)
+        slot = tl.load(PERM + row_safe, mask=m_mask, other=0).to(tl.int64) if SCATTER_Y else row_safe.to(tl.int64)
+    else:
+        slot = tl.load(PERM + row_safe, mask=m_mask, other=0).to(tl.int64)
+        x_row = (slot // TOP_K) if SHARED_X else slot
+
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    n_mask = offs_n < N
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+
+    w_base = W + e.to(tl.int64) * (N * K) + offs_n[:, None].to(tl.int64) * K
+    x_base = X + x_row[:, None] * stride_xm
+    xs_base = X_SCALE + x_row * stride_xsm
+    offs_k = tl.arange(0, BK)
+
+    n_k_iters = tl.cdiv(K, BK)
+    for ki in range(0, n_k_iters):
+        kk = ki * BK + offs_k
+        if K_EVEN:
+            x_tile = tl.load(x_base + kk[None, :], mask=m_mask[:, None], other=0.0)
+            w_tile = tl.load(w_base + kk[None, :], mask=n_mask[:, None], other=0.0 if W_IS_FP8 else 0)
+        else:
+            k_mask = kk < K
+            x_tile = tl.load(x_base + kk[None, :], mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+            w_tile = tl.load(w_base + kk[None, :], mask=n_mask[:, None] & k_mask[None, :], other=0.0 if W_IS_FP8 else 0)
+        w_fp8 = w_tile if W_IS_FP8 else w_tile.to(tl.float16).to(tl.float8e4nv)
+        part = tl.dot(x_tile, tl.trans(w_fp8), out_dtype=tl.float32)
+        x_sc = tl.load(xs_base + ki, mask=m_mask, other=0.0)
+        acc += part * x_sc[:, None]
+
+    if HAS_EXPERT_SCALE:
+        acc = acc * tl.load(SCALE_PTR + e)
+    if HAS_SCALAR_SCALE:
+        acc = acc * SCALAR_SCALE
+
+    y_row = slot if SCATTER_Y else row_safe.to(tl.int64)
+    tl.store(Y + y_row[:, None] * stride_ym + offs_n[None, :], acc, mask=m_mask[:, None] & n_mask[None, :])
+
+
+def grouped_moe_triton_fp8_blk128(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    perm32: torch.Tensor,
+    tile_row0: torch.Tensor,
+    tile_row_end: torch.Tensor,
+    tile_expert: torch.Tensor,
+    *,
+    top_k: int,
+    shared_x: bool,
+    x_is_sorted: bool,
+    scatter_y: bool,
+    scale_per_expert: torch.Tensor | None = None,
+    scalar_scale: float = 1.0,
+    bm: int = 64,
+    out: torch.Tensor | None = None,
+    x_fp8: torch.Tensor | None = None,
+    x_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Hopper/Blackwell per-128-K group dynamic FP8-E4M3 Tensor-Core grouped MoE GEMM."""
+    if x_fp8 is None or x_scale is None:
+        x_fp8, x_scale = quantize_fp8_blk128(x)
+    M_x, K = x_fp8.shape
+    R = perm32.shape[0]
+    E, N, _ = w.shape
+    if out is None:
+        out = torch.empty((R, N), dtype=torch.float32, device=x_fp8.device)
+    num_pid_m = tile_expert.shape[0]
+    BN = 128
+    BK = 128
+    num_pid_n = triton.cdiv(N, BN)
+    grid = (num_pid_m * num_pid_n,)
+    has_exp_sc = scale_per_expert is not None
+    has_sc = (scalar_scale != 1.0)
+    w_is_fp8 = (w.dtype == torch.float8_e4m3fn)
+    _grouped_moe_fp8_blk128_kernel[grid](
+        x_fp8, x_scale, w, out, perm32, tile_row0, tile_row_end, tile_expert,
+        scale_per_expert if has_exp_sc else out,
+        float(scalar_scale),
+        R, N, K, x_fp8.stride(0), x_scale.stride(0), out.stride(0),
+        TOP_K=top_k,
+        SHARED_X=shared_x,
+        X_IS_SORTED=x_is_sorted,
+        SCATTER_Y=scatter_y,
+        HAS_EXPERT_SCALE=has_exp_sc,
+        HAS_SCALAR_SCALE=has_sc,
+        K_EVEN=(K % BK == 0),
+        W_IS_FP8=w_is_fp8,
+        BM=bm,
+        BN=BN,
+        BK=BK,
+        num_warps=4,
+        num_stages=3,
     )
     return out

@@ -293,10 +293,24 @@ def repack_gguf_to_q4(
     return PackedGGUF(weight, scales, zero_points, 4, group_size, (shape_n, shape_k))
 
 
+def _orthonormal_hadamard(block_size: int) -> np.ndarray:
+    """Build exact normalized Sylvester Walsh-Hadamard matrix H [b, b] matching humming.ops.process_input."""
+    h = np.array([[1.0]], dtype=np.float32)
+    while h.shape[0] < block_size:
+        h = np.block([[h, h], [h, -h]])
+    return h / np.float32(np.sqrt(block_size))
+
+
 def repack_gguf_to_sym(
-    data: np.ndarray, quant_type: int, *, target_bits: int = 5, chunk_rows: int = 128, group_size: int = 32
+    data: np.ndarray,
+    quant_type: int,
+    *,
+    target_bits: int = 5,
+    chunk_rows: int = 128,
+    group_size: int = 32,
+    hadamard_block_size: int = 0,
 ) -> PackedGGUF:
-    """Opt-in (--trust-me-bro): re-encode high-bit GGUF dense weights to symmetric uintN (group_size=32, no zp)."""
+    """Re-encode GGUF dense weights to symmetric uintN (group_size=32, no zp), with optional matched Hadamard."""
     quant_type = int(quant_type)
     if quant_type not in FORMATS:
         raise ValueError(f"Unsupported GGML quantization type: {quant_type}")
@@ -305,6 +319,10 @@ def repack_gguf_to_sym(
     shape_k = data.shape[1] // block_bytes * block_size
     if shape_k % group_size:
         raise ValueError(f"shape_k={shape_k} must be divisible by group_size={group_size}")
+    hbs = int(hadamard_block_size or 0)
+    h_mat = None
+    if hbs > 1 and (shape_k % hbs == 0) and (hbs & (hbs - 1)) == 0:
+        h_mat = _orthonormal_hadamard(hbs)
     n_src_groups = block_size // src_gs
     weight = np.empty((shape_n, shape_k * target_bits // 32), dtype=np.int32)
     scales = np.empty((shape_n, shape_k // group_size), dtype=np.float32)
@@ -321,6 +339,8 @@ def repack_gguf_to_sym(
             w = (c3 - src_mid) * sub_scales[:, :, None]
         else:
             w = c3 * sub_scales[:, :, None] - offsets[:, :, None]
+        if h_mat is not None:
+            w = (w.reshape(end - row, shape_k // hbs, hbs) @ h_mat).reshape(end - row, shape_k)
         wg = w.reshape(end - row, shape_k // group_size, group_size)
         amax = np.abs(wg).max(axis=-1)
         is_zero = amax < np.float32(1e-30)

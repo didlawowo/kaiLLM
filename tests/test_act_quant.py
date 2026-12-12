@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for Track B unified activation quantization & native Dokidoki serving."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME = ROOT / "runtime-source"
+if str(RUNTIME) not in sys.path:
+    sys.path.insert(0, str(RUNTIME))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from kaillm.models import resolve_model
+from vllm_gguf_plugin import act_quant, serve, serving_defaults
+
+
+def _make_mock_dokidoki_dir(root: Path, *, with_mtp: bool = False) -> Path:
+    d = root / "serving-dokidoki-24GB"
+    d.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "model_type": "qwen4_exp",
+        "text_config": {
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_nextn_predict_layers": 1 if with_mtp else 0,
+        },
+        "quantization_config": {
+            "quant_method": "humming",
+            "config_groups": {
+                "dense_w8": {
+                    "targets": ["Linear"],
+                    "weight_dtype": "int8",
+                    "group_size": 128,
+                },
+                "moe_w4_sym": {
+                    "targets": ["re:.*mlp\\.experts\\..*"],
+                    "weight_dtype": "int4",
+                    "group_size": 64,
+                },
+                "moe_w5_unsigned": {
+                    "targets": ["re:.*mlp\\.experts\\.down.*"],
+                    "weight_dtype": "uint5",
+                    "group_size": 64,
+                },
+            },
+        },
+    }
+    (d / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    (d / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    (d / "model-00001-of-00001.safetensors").write_bytes(b"mock-safetensors")
+    wmap = {"language_model.model.layers.1.ple.ple_embedding.ngram_embedding.weight": "model-00001-of-00001.safetensors"}
+    if with_mtp:
+        wmap["mtp.layers.0.self_attn.q_proj.weight"] = "model-00001-of-00001.safetensors"
+    (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap}), encoding="utf-8")
+    return d
+
+
+class ActQuantTests(unittest.TestCase):
+    def test_capability_fp8_and_int8_support(self):
+        for cap in ("7.5", "8.0", "8.6"):
+            self.assertTrue(act_quant.supports_int8_tensorcore(cap))
+            self.assertFalse(act_quant.supports_fp8(cap))
+        for cap in ("8.9", "9.0", "10.0", "12.0", "12.1"):
+            self.assertTrue(act_quant.supports_int8_tensorcore(cap))
+            self.assertTrue(act_quant.supports_fp8(cap))
+
+    def test_dondon_gguf_dispatch_across_architectures(self):
+        family = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": False}
+        # Auto selects universal i8_row on Ampere, Hopper, and Blackwell
+        for cap in ("8.0", "8.6", "9.0", "12.0"):
+            res = act_quant.resolve_activation_quant("auto", family=family, capability=cap)
+            self.assertEqual(res["resolved"], "i8_row")
+            self.assertEqual(res["environment"], {"KAILLM_ACT_QUANT_MOE": "i8_row"})
+            self.assertIsNone(res["fallback_reason"])
+
+        # fp8_row succeeds on Hopper/Blackwell, safely degrades to i8_row on Ampere
+        hopper = act_quant.resolve_activation_quant("fp8_row", family=family, capability="9.0")
+        self.assertEqual(hopper["resolved"], "fp8_row")
+        self.assertEqual(hopper["environment"], {"KAILLM_ACT_QUANT_MOE": "fp8_row"})
+        self.assertIsNone(hopper["fallback_reason"])
+
+        ampere = act_quant.resolve_activation_quant("fp8_row", family=family, capability="8.6")
+        self.assertEqual(ampere["resolved"], "i8_row")
+        self.assertEqual(ampere["environment"], {"KAILLM_ACT_QUANT_MOE": "i8_row"})
+        self.assertIn("8.6", ampere["fallback_reason"])
+
+    def test_chimachima_itq_dispatch(self):
+        family = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": True}
+        auto_sm86 = act_quant.resolve_activation_quant("auto", family=family, capability="8.6")
+        self.assertEqual(auto_sm86["resolved"], "int8_row")
+        self.assertEqual(auto_sm86["environment"], {"KAILLM_ITQ_PREFILL_MODE": "int8_row"})
+
+        fp8_sm80 = act_quant.resolve_activation_quant("fp8_row", family=family, capability="8.0")
+        self.assertEqual(fp8_sm80["resolved"], "int8_row")
+        self.assertEqual(fp8_sm80["environment"], {"KAILLM_ITQ_PREFILL_MODE": "int8_row"})
+        self.assertIsNotNone(fp8_sm80["fallback_reason"])
+
+        fp8_sm120 = act_quant.resolve_activation_quant("fp8_row", family=family, capability="12.0")
+        self.assertEqual(fp8_sm120["resolved"], "fp8_row")
+        self.assertEqual(fp8_sm120["environment"], {"KAILLM_ITQ_PREFILL_MODE": "fp8_row"})
+
+    def test_dokidoki_inspection_config_patching_and_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            doki = _make_mock_dokidoki_dir(root, with_mtp=True)
+
+            # kaillm.models.resolve_model accepts Humming checkpoint directories
+            self.assertEqual(resolve_model(str(doki)), str(doki.resolve()))
+
+            # serving_defaults.inspect identifies Dokidoki as Qwen4Exp Humming with Engram & MTP
+            fam = serving_defaults.inspect(str(doki))
+            self.assertEqual(fam["format"], "humming")
+            self.assertEqual(fam["architecture"], "qwen4exp")
+            self.assertTrue(fam["humming"])
+            self.assertTrue(fam["has_engram"])
+            self.assertTrue(fam["language_model_only"])
+            self.assertEqual(fam["mtp_layers"], 1)
+            self.assertEqual(fam["speculation"], "mtp")
+
+            # Patching config for fp8_moe: leaves dense_w8 untouched, sets allow_fallback=False,
+            # keeps signed int4 on float8e4m3, and guards unsigned uint5 -> int8!
+            cfg = json.loads((doki / "config.json").read_text())
+            patched = act_quant.patch_humming_config(cfg, a_dtype="float8e4m3", scope="moe_only")
+            groups = patched["quantization_config"]["config_groups"]
+            self.assertNotIn("input_dtype", groups["dense_w8"])
+            self.assertEqual(groups["moe_w4_sym"]["input_dtype"], "float8e4m3")
+            self.assertEqual(groups["moe_w4_sym"]["input_quant_mode"], "dynamic_token")
+            self.assertEqual(groups["moe_w4_sym"]["input_scale_dtype"], "float32")
+            self.assertFalse(groups["moe_w4_sym"]["allow_fallback"])
+            self.assertEqual(groups["moe_w5_unsigned"]["input_dtype"], "int8")
+            self.assertFalse(groups["moe_w5_unsigned"]["allow_fallback"])
+
+            # Stage zero-copy symlink overlay
+            cache_dir = root / "cache"
+            res = act_quant.resolve_activation_quant(
+                "i8_moe", family=fam, capability="12.0", model_path=doki, cache_root=cache_dir, dry_run=False
+            )
+            self.assertEqual(res["resolved"], "i8_moe")
+            overlay = Path(res["model_override"])
+            self.assertTrue(overlay.is_dir())
+            self.assertTrue((overlay / "model-00001-of-00001.safetensors").is_symlink())
+            ov_cfg = json.loads((overlay / "config.json").read_text())
+            self.assertEqual(ov_cfg["quantization_config"]["config_groups"]["moe_w4_sym"]["input_dtype"], "int8")
+            self.assertFalse(ov_cfg["quantization_config"]["config_groups"]["moe_w4_sym"]["allow_fallback"])
+
+    def test_serve_prepare_command_for_dokidoki_and_gguf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            doki = _make_mock_dokidoki_dir(root, with_mtp=False)
+            fam = serving_defaults.inspect(str(doki))
+            p = serve.parser()
+            args = p.parse_args([
+                str(doki),
+                "--kv-cache-memory-bytes", "4294967296",
+                "--activation-quant", "fp8_moe",
+                "--compute-capability", "8.6",
+                "--dry-run",
+            ])
+            selected = {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm86"}, "conditional_adapter": None}
+            prepared = serve.prepare_command(args, selected, family=fam)
+            cmd = prepared["command"]
+            self.assertIn("--quantization", cmd)
+            self.assertEqual(cmd[cmd.index("--quantization") + 1], "humming")
+            self.assertEqual(cmd[cmd.index("--load-format") + 1], "auto")
+            self.assertIn("--language-model-only", cmd)
+            self.assertIn("--engram-config", cmd)
+            self.assertEqual(prepared["model_format"], "humming")
+            # Ampere 8.6 safely fell back from fp8_moe -> i8_moe!
+            self.assertEqual(prepared["activation_quant"], "i8_moe")
+            self.assertIn("humming-actquant", cmd[cmd.index("serve") + 1])
+
+    def test_walsh_hadamard_matrix_exact_orthogonality(self):
+        import numpy as np
+        from vllm_gguf_plugin.quantization.gguf_repack import _orthonormal_hadamard
+
+        H = _orthonormal_hadamard(64)
+        eye = np.eye(64, dtype=np.float32)
+        self.assertLess(float(np.abs(H @ H.T - eye).max()), 1e-6)
+        self.assertLess(float(np.abs(H - H.T).max()), 1e-6)
+
+    def test_qwen4_optional_output_bias_support(self):
+        src_wa = (RUNTIME / "vllm_gguf_plugin/weights_adapter/qwen4.py").read_text(encoding="utf-8")
+        src_rp = (RUNTIME / "vllm_gguf_plugin/qwen4/runtime_patches.py").read_text(encoding="utf-8")
+        self.assertIn('"output.bias"', src_wa)
+        self.assertIn('"lm_head.bias"', src_wa)
+        self.assertIn("_kaillm_output_bias", src_rp)
+        self.assertIn("embedding_bias=bias", src_rp)
+
+
+if __name__ == "__main__":
+    unittest.main()

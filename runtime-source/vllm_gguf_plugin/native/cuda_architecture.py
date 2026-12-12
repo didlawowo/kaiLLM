@@ -8,22 +8,33 @@ uses vLLM's platform capability query; workers validate the actual tensor device
 import os
 
 ENVIRONMENT = "VLLM_GGUF_YAQA_CUDA_ARCH"
-SUPPORTED = ((7, 5), (8, 6), (12, 0), (12, 1))
+SUPPORTED = ((7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1))
 _LIBRARY_ARCHITECTURES = {}
 
 
 def parse_architecture(value):
     if isinstance(value, str):
         normalized = value.lower().removeprefix("sm_").removeprefix("sm")
-        values = {"75": (7, 5), "7.5": (7, 5), "86": (8, 6), "8.6": (8, 6),
-                  "120": (12, 0), "12.0": (12, 0), "121": (12, 1), "12.1": (12, 1)}
+        values = {
+            "75": (7, 5), "7.5": (7, 5),
+            "80": (8, 0), "8.0": (8, 0),
+            "86": (8, 6), "8.6": (8, 6),
+            "89": (8, 9), "8.9": (8, 9),
+            "90": (9, 0), "9.0": (9, 0),
+            "100": (10, 0), "10.0": (10, 0),
+            "120": (12, 0), "12.0": (12, 0),
+            "121": (12, 1), "12.1": (12, 1),
+        }
         result = values.get(normalized)
     elif isinstance(value, (tuple, list)):
         result = tuple(value)
     else:
         result = None
     if result not in SUPPORTED:
-        raise ValueError("Native YAQA requires an explicit SM75, SM86, SM120 or SM121 target")
+        raise ValueError(
+            "Native YAQA requires a supported CUDA target "
+            "(SM75, SM80, SM86, SM89, SM90, SM100, SM120, or SM121)"
+        )
     return result
 
 

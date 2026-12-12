@@ -132,6 +132,13 @@ def parser():
         "--consensus-top-logprobs", type=nonnegative, default=20, metavar="K",
         help="Top-K raw logprobs collected internally per --consensus stream for DeepConf/Self-Certainty scoring (0..20, default: 20)",
     )
+    result.add_argument(
+        "--activation-quant",
+        choices=("none", "auto", "i8_row", "i8_hybrid", "fp8_row", "i8_moe", "fp8_moe", "i8_all", "fp8_all"),
+        default="none",
+        help="Enable dynamic 8-bit activation quantization for prefill & batched decode across Dondon, Chimachima, and Dokidoki "
+             "(auto selects universal sm_80+ INT8: i8_row for Dondon/Chimachima, i8_moe for Dokidoki; fp8_* requires sm_89+ and safely falls back to INT8 on Ampere)",
+    )
     return result
 
 
@@ -353,10 +360,43 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         str(getattr(args, "kv_cache_dtype", "auto")).startswith(("turboquant_", "ultraquant_"))
         or family.get("architecture") == "qwen4exp"
     )
+    from .act_quant import resolve_activation_quant
+
+    cap_hint = getattr(args, "compute_capability", None)
+    if not cap_hint:
+        arch_env = selected.get("environment", {}).get("VLLM_GGUF_YAQA_CUDA_ARCH", "")
+        cap_hint = {
+            "sm75": "7.5", "sm80": "8.0", "sm86": "8.6", "sm89": "8.9",
+            "sm90": "9.0", "sm100": "10.0", "sm120": "12.0", "sm121": "12.1",
+        }.get(arch_env)
+    act_quant_info = resolve_activation_quant(
+        getattr(args, "activation_quant", "none"),
+        family=family,
+        capability=cap_hint,
+        model_path=args.model,
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    if act_quant_info.get("fallback_reason") and not getattr(args, "dry_run", False):
+        print(f"kaiLLM: {act_quant_info['fallback_reason']}", file=sys.stderr)
+    effective_model = act_quant_info["model_override"] or args.model
+    is_humming = family.get("format") == "humming" or bool(family.get("humming"))
+    format_flags = (
+        ("--quantization", "humming", "--load-format", "auto")
+        if is_humming
+        else ("--quantization", "gguf", "--load-format", "gguf")
+    )
+    humming_extra_flags = []
+    if is_humming:
+        if family.get("language_model_only") and "--language-model-only" not in overrides:
+            humming_extra_flags.append("--language-model-only")
+        if family.get("has_engram") and "--engram-config" not in overrides:
+            humming_extra_flags.extend(["--engram-config", json.dumps({"cpu_offload": True, "dp_shared_memory": False})])
+        if "--trust-remote-code" not in overrides:
+            humming_extra_flags.append("--trust-remote-code")
     command = [
-        executable, "-m", "vllm.entrypoints.cli.main", "serve", args.model,
+        executable, "-m", "vllm.entrypoints.cli.main", "serve", effective_model,
         "--host", args.host, "--port", str(args.port),
-        "--quantization", "gguf", "--load-format", "gguf", *dtype_flags,
+        *format_flags, *dtype_flags, *humming_extra_flags,
         *(() if skip_triton_attn
           else ("--attention-config", json.dumps({"backend": "TRITON_ATTN"}))),   # packed KV: vLLM picks its backend
         "--kv-cache-dtype", getattr(args, "kv_cache_dtype", "auto") or "auto", "--mamba-cache-dtype", "auto",
@@ -364,7 +404,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         "--max-num-batched-tokens", str(args.max_num_batched_tokens),
         "--async-scheduling", "--long-prefill-token-threshold", "0",
         *prefix_flags,
-        *(("--language-model-only",) if os.getenv("KAILLM_BENCHMARK_GRAPH_DIR") else ()),
+        *(("--language-model-only",) if (os.getenv("KAILLM_BENCHMARK_GRAPH_DIR") and "--language-model-only" not in humming_extra_flags) else ()),
         "--kv-cache-memory-bytes", str(args.kv_cache_memory_bytes),
         "--gpu-memory-utilization", str(args.gpu_memory_utilization),
         *(("--enforce-eager",) if family.get("eager") else
@@ -387,6 +427,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     command += chat_options(args, family, forwarded) + forwarded
     environment = dict(selected["environment"])
     environment.update(family.get("environment", {}))
+    environment.update(act_quant_info["environment"])
     if getattr(args, "dspark", None) and chima_xs_verifier:
         environment["KAILLM_HUMMING_DETERMINISTIC"] = "1"
     if chima_xs_verifier:
@@ -423,6 +464,8 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         "num_speculative_tokens": tokens, "capture_sizes": captures,
         "speculative_method": spec["method"] if spec else None,
         "model_architecture": family.get("architecture"),
+        "model_format": family.get("format", "gguf"),
+        "activation_quant": act_quant_info["resolved"],
         "consensus_streams": consensus_streams,
     }
 

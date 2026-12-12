@@ -103,16 +103,23 @@ def _qwen4_itq_prefill(
 ) -> torch.Tensor:
     """L2-aware chunked prefill (e_chunk=32 on >=64 MiB L2 GPUs, 16 on smaller GPUs)."""
     from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
-    from ..inkling.itq_moe_prefill import moe_dense_bf16_fast, moe_dense_i8_blk128
+    from ..inkling.itq_moe_prefill import (
+        moe_dense_bf16_fast,
+        moe_dense_fp8_blk128,
+        moe_dense_fp8_row,
+        moe_dense_i8_blk128,
+        moe_dense_i8_row,
+    )
 
     dev = q_or_xr.device
     stream = torch.cuda.current_stream(dev).cuda_stream
     T, k = ids.shape
     R = T * k
     route = (ids if shared else ids.reshape(-1, 1)).to(torch.int32)
-    block_m = 64 if R > 4096 else 32
+    block_m = 64 if R > 4096 else (16 if R <= 512 else 32)
     sorted_ids, expert_ids, _ = moe_align_block_size(route, block_m, st.E)
-    default_chunk = "32" if blackwell.l2_cache_bytes(dev) >= 64 * (1 << 20) else "16"
+    l2_mb = blackwell.l2_cache_bytes(dev) / (1024 ** 2)
+    default_chunk = "32" if l2_mb >= 40.0 else "16"
     e_chunk = int(os.environ.get("KAILLM_ITQ_PREFILL_E_CHUNK", default_chunk))
     out = torch.empty((R, st.m), device=dev, dtype=torch.float32)
     for e0 in range(0, st.E, e_chunk):
@@ -125,6 +132,21 @@ def _qwen4_itq_prefill(
         )
         if mode == "int8_128":
             moe_dense_i8_blk128(
+                q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, eids_c,
+                st.m, k if shared else 1, R, block_m=block_m, out=out,
+            )
+        elif mode == "int8_row":
+            moe_dense_i8_row(
+                q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, eids_c,
+                st.m, k if shared else 1, R, block_m=block_m, out=out,
+            )
+        elif mode == "fp8_128":
+            moe_dense_fp8_blk128(
+                q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, eids_c,
+                st.m, k if shared else 1, R, block_m=block_m, out=out,
+            )
+        elif mode == "fp8_row":
+            moe_dense_fp8_row(
                 q_or_xr, xs, w8_c, st.wscale[e0:e1], sorted_ids, eids_c,
                 st.m, k if shared else 1, R, block_m=block_m, out=out,
             )
@@ -219,6 +241,8 @@ def run_fused_qwen4_itq_pair(
         bf16 = 1 if xin.dtype == torch.bfloat16 else 0
         if xin.dtype not in (torch.bfloat16, torch.float32):
             xin, bf16 = xin.float(), 0
+        if mode in ("fp8_128", "fp8_row") and torch.cuda.get_device_capability(dev) < (8, 9):
+            mode = "int8_row" if mode == "fp8_row" else "int8_128"
         if mode == "int8_128":
             xq_gu = torch.empty((T, gu.n), dtype=torch.int8, device=dev)
             xs_gu = torch.empty((T, gu.n // 128), dtype=torch.float32, device=dev)
@@ -242,6 +266,63 @@ def run_fused_qwen4_itq_pair(
             )
             del y_gu
             y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, "int8_128")
+            del xq_dn, xs_dn
+        elif mode == "int8_row":
+            from ..inkling.moe_triton import quantize_i8_rowwise
+
+            xr_gu = torch.empty((T, gu.n), dtype=torch.bfloat16, device=dev)
+            _check(
+                lib.itq_prep_fast_bf16(
+                    xin.data_ptr(), bf16, None, gu.su.data_ptr(), xr_gu.data_ptr(),
+                    T, gu.n, xin.stride(0), gu.block_in, stream,
+                ),
+                "prep_fast_bf16_i8row",
+            )
+            xq_gu, xs_gu = quantize_i8_rowwise(xr_gu)
+            del xr_gu
+            y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, "int8_row")
+            del xq_gu, xs_gu
+            # Fused single-pass FWHT256 + SwiGLU + FWHT256 + per-row INT8 (zero 64 MiB BF16 staging!)
+            xq_dn = torch.empty((R, dn.n), dtype=torch.int8, device=dev)
+            xs_dn = torch.empty((R,), dtype=torch.float32, device=dev)
+            _check(
+                flib.itq_moe_qwen4_post_swiglu_prep(
+                    y_gu.data_ptr(), gu.sv.data_ptr(), pos_gu_ptr, ids32.data_ptr(),
+                    dn.su.data_ptr(), xq_dn.data_ptr(), xs_dn.data_ptr(), R, 3, stream,
+                ),
+                "qwen4_post_swiglu_prep_i8row",
+            )
+            del y_gu
+            y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, "int8_row")
+            del xq_dn, xs_dn
+        elif mode in ("fp8_128", "fp8_row"):
+            from ..inkling.moe_triton import quantize_fp8_blk128, quantize_fp8_rowwise
+
+            qfn = quantize_fp8_rowwise if mode == "fp8_row" else quantize_fp8_blk128
+            xr_gu = torch.empty((T, gu.n), dtype=torch.bfloat16, device=dev)
+            _check(
+                lib.itq_prep_fast_bf16(
+                    xin.data_ptr(), bf16, None, gu.su.data_ptr(), xr_gu.data_ptr(),
+                    T, gu.n, xin.stride(0), gu.block_in, stream,
+                ),
+                "prep_fast_bf16_fp8",
+            )
+            xq_gu, xs_gu = qfn(xr_gu)
+            del xr_gu
+            y_gu = _qwen4_itq_prefill(gu, xq_gu, xs_gu, ids, True, mode)
+            del xq_gu, xs_gu
+            xr_dn = torch.empty((R, dn.n), dtype=torch.bfloat16, device=dev)
+            _check(
+                flib.itq_moe_qwen4_post_swiglu_prep(
+                    y_gu.data_ptr(), gu.sv.data_ptr(), pos_gu_ptr, ids32.data_ptr(),
+                    dn.su.data_ptr(), xr_dn.data_ptr(), None, R, 2, stream,
+                ),
+                "qwen4_post_swiglu_prep_bf16_fp8",
+            )
+            del y_gu
+            xq_dn, xs_dn = qfn(xr_dn)
+            del xr_dn
+            y_dn = _qwen4_itq_prefill(dn, xq_dn, xs_dn, ids, False, mode)
             del xq_dn, xs_dn
         else:
             xr_gu = torch.empty((T, gu.n), dtype=torch.bfloat16, device=dev)

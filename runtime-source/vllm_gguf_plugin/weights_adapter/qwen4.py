@@ -539,6 +539,8 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
 
         if self.is_mtp:
             mapping = qwen4_mtp_name_map(text_config.num_hidden_layers, num_mtp)
+            if "output.bias" in virtual_names:
+                mapping["output.bias"] = "lm_head.bias"
             missing = sorted(
                 name
                 for name in mapping
@@ -554,6 +556,8 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 text_config.num_hidden_layers, text_config.layer_types, ple_ids
             )
             expected = set(mapping)
+            if "output.bias" in virtual_names:
+                mapping["output.bias"] = "lm_head.bias"
             if text_config.tie_word_embeddings:
                 expected.discard("output.weight")
             for il in itq_moe_layers:
