@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Default-off complete-checkpoint canonical BF16 reuse in an owned tmpfs slot."""
 
-import fcntl
 import hashlib
 import json
 import mmap
 import os
 import shutil
+import sys
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+
+from ..native.platform_compat import IS_WINDOWS
 
 MODE_ENV = "VLLM_GGUF_YAQA_PREFILL_CPU_CACHE"
 BUDGET_ENV = MODE_ENV + "_BYTES"
@@ -86,6 +88,11 @@ def write_json(path, value):
 
 
 def require_tmpfs(directory):
+    if IS_WINDOWS:
+        raise ValueError(
+            "Canonical CPU tmpfs reuse (VLLM_GGUF_YAQA_PREFILL_CPU_CACHE=ram-bf16-v1) "
+            "requires Linux tmpfs (/dev/shm) and is not supported on Windows"
+        )
     resolved = directory.resolve()
     matches = []
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
@@ -141,6 +148,8 @@ class CacheSession:
             raise ValueError("Canonical CPU cache namespace belongs to another owner")
         if self.directory.stat().st_mode & 0o022:
             raise ValueError("CPU cache namespace must not be writable by other users")
+        import fcntl
+
         lock_fd = os.open(
             self.directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
         )

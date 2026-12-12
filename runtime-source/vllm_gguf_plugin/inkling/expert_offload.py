@@ -49,6 +49,7 @@ import torch
 from torch import nn
 
 from ..host_tables import _KEEP as _HOST_KEEP, _HostView, host_alias
+from ..native.platform_compat import IS_WINDOWS, cache_root as _cache_root, load_shared_library
 
 MIB = 1024 ** 2
 GIB = 1024 ** 3
@@ -208,34 +209,56 @@ def get_cpu_lib() -> ctypes.CDLL | None:
         return None
     try:
         src_bytes = _SOURCE.read_bytes()
-        arch_tag = f"{platform.machine()}-{os.cpu_count()}"
+        arch_tag = f"{platform.machine()}-{os.cpu_count()}-{'win' if IS_WINDOWS else 'linux'}"
         key = hashlib.sha256(src_bytes + arch_tag.encode() + b"-v2").hexdigest()[:20]
-        cache_dir = Path(os.getenv("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "kaillm" / "offload_cpu"
+        cache_dir = _cache_root() / "kaillm" / "offload_cpu"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        so_path = cache_dir / f"inkling_offload_{key}.so"
+        ext = ".dll" if IS_WINDOWS else ".so"
+        so_path = cache_dir / f"inkling_offload_{key}{ext}"
         if not so_path.is_file():
-            tmp_so = cache_dir / f".tmp_{os.getpid()}_{key}.so"
-            compiler = os.environ.get("CXX", "g++")
-            cmd = [
-                compiler, "-x", "c++", "-std=c++17", "-O3",
-                "-march=native", "-pthread", "-shared", "-fPIC",
-                str(_SOURCE), "-o", str(tmp_so), "-ldl",
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                # Retry without -march=native for cross-arch / restricted compilers
-                cmd_fb = [
+            tmp_so = cache_dir / f".tmp_{os.getpid()}_{key}{ext}"
+            if IS_WINDOWS:
+                import shutil
+                cl = os.environ.get("CXX") or shutil.which("cl.exe") or "cl.exe"
+                obj_file = cache_dir / f".tmp_{os.getpid()}_{key}.obj"
+                cmd = [
+                    cl, "/nologo", "/TP", "/std:c++17", "/O2", "/LD", "/EHsc", "/MD",
+                    "/arch:AVX2", f"/Fo{obj_file}", f"/Fe{tmp_so}", str(_SOURCE),
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode != 0:
+                    cmd_fb = [
+                        cl, "/nologo", "/TP", "/std:c++17", "/O2", "/LD", "/EHsc", "/MD",
+                        f"/Fo{obj_file}", f"/Fe{tmp_so}", str(_SOURCE),
+                    ]
+                    res2 = subprocess.run(cmd_fb, capture_output=True, text=True)
+                    if res2.returncode != 0:
+                        print(f"kaiLLM expert_offload: MSVC build failed: {(res2.stdout + res2.stderr)[:400]}", file=sys.stderr, flush=True)
+                        _CPU_LIB_FAILED = True
+                        return None
+                obj_file.unlink(missing_ok=True)
+            else:
+                compiler = os.environ.get("CXX", "g++")
+                cmd = [
                     compiler, "-x", "c++", "-std=c++17", "-O3",
-                    "-pthread", "-shared", "-fPIC",
+                    "-march=native", "-pthread", "-shared", "-fPIC",
                     str(_SOURCE), "-o", str(tmp_so), "-ldl",
                 ]
-                res2 = subprocess.run(cmd_fb, capture_output=True, text=True)
-                if res2.returncode != 0:
-                    print(f"kaiLLM expert_offload: C++ build failed: {res.stderr[:400]}", file=sys.stderr, flush=True)
-                    _CPU_LIB_FAILED = True
-                    return None
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode != 0:
+                    # Retry without -march=native for cross-arch / restricted compilers
+                    cmd_fb = [
+                        compiler, "-x", "c++", "-std=c++17", "-O3",
+                        "-pthread", "-shared", "-fPIC",
+                        str(_SOURCE), "-o", str(tmp_so), "-ldl",
+                    ]
+                    res2 = subprocess.run(cmd_fb, capture_output=True, text=True)
+                    if res2.returncode != 0:
+                        print(f"kaiLLM expert_offload: C++ build failed: {res.stderr[:400]}", file=sys.stderr, flush=True)
+                        _CPU_LIB_FAILED = True
+                        return None
             tmp_so.replace(so_path)
-        lib = ctypes.CDLL(str(so_path))
+        lib = load_shared_library(so_path)
         p, i = ctypes.c_void_p, ctypes.c_int
         lib.offload_num_threads.argtypes = []
         lib.offload_num_threads.restype = i

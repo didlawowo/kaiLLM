@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import json
 from functools import lru_cache
 from pathlib import Path
@@ -33,7 +34,7 @@ def library(device: torch.device) -> ctypes.CDLL:
     key = json.dumps(identity, sort_keys=True)
     bind_library_architecture(key, architecture)
     if key not in _LIBRARIES:
-        lib = ctypes.CDLL(identity["library"])
+        lib = load_shared_library(identity["library"])
         p, i, ll = ctypes.c_void_p, ctypes.c_int, ctypes.c_longlong
         lib.inkling_conv_prefill_fused.argtypes = [
             p, i, i,           # x, x_is_bf16, stride_x

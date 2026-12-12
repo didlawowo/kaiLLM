@@ -2,6 +2,7 @@
 """Explicit SM86 M4 Q6 head using the original MMVQ activation quantizer."""
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import os
 from functools import lru_cache
@@ -33,7 +34,7 @@ def _library_path():
 
 @lru_cache(maxsize=1)
 def _library():
-    lib = ctypes.CDLL(str(_library_path()))
+    lib = load_shared_library(str(_library_path()))
     lib.q6_mma_error.restype = ctypes.c_char_p
     lib.q6_mma_prepare.argtypes = [ctypes.c_int]
     lib.q6_mma_prepare.restype = ctypes.c_int

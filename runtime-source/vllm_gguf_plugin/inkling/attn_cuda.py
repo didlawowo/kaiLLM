@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import json
 import os
 from functools import lru_cache
@@ -36,7 +37,7 @@ def library(device: torch.device) -> ctypes.CDLL:
     key = json.dumps(identity, sort_keys=True)
     bind_library_architecture(key, architecture)
     if key not in _LIBRARIES:
-        lib = ctypes.CDLL(identity["library"])
+        lib = load_shared_library(identity["library"])
         p, i, ll, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_longlong, ctypes.c_float
         for fn_name in ("inkling_flash_decode_g3", "inkling_flash_decode_g3_f16"):
             fn = getattr(lib, fn_name)

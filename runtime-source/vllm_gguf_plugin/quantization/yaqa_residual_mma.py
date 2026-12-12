@@ -7,6 +7,7 @@ capture; original policy and whole-BM16 unsafe overwrite remain authoritative.
 """
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -130,7 +131,7 @@ def load(device, bits, original_mma_key):
     )
     bind_library_architecture(key, (12, 0))
     if key not in _LIBRARIES:
-        library = ctypes.CDLL(identity["library"])
+        library = load_shared_library(identity["library"])
         launch = library.yaqa_register_mma_residual_run
         launch.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 8 + [ctypes.c_void_p]
         launch.restype = ctypes.c_int

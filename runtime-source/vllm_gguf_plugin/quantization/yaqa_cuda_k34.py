@@ -2,6 +2,7 @@
 """Optional SM86/SM120 K3/K4 GEMV using original wires and FP32 activations."""
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import json
 from pathlib import Path
@@ -73,7 +74,7 @@ def load_cuda_k34(device, bits):
     key = json.dumps(identity, sort_keys=True)
     bind_library_architecture(key, architecture)
     if key not in _LIBRARIES:
-        library = ctypes.CDLL(identity["library"])
+        library = load_shared_library(identity["library"])
         tile = identity["kind"] == "tile"
         symbol = f"yaqa_k{bits}_{'tile' if tile else 'gemv'}_rows"
         launch = getattr(library, symbol)
@@ -85,7 +86,7 @@ def load_cuda_k34(device, bits):
         launch.restype = ctypes.c_int
         libraries = library
         if bits == 3 and not identity["measured_b1_policy"]:
-            funnel_library = ctypes.CDLL(identity["funnel"]["library"])
+            funnel_library = load_shared_library(identity["funnel"]["library"])
             funnel = funnel_library.yaqa_k3_tile_rows
             funnel.argtypes = launch.argtypes
             funnel.restype = ctypes.c_int

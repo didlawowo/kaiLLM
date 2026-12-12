@@ -8,6 +8,7 @@ allocation whose per-part views have shape [rows, splits, output_columns].
 """
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 from pathlib import Path
 
@@ -139,7 +140,7 @@ class PreparedGroupedK234:
             device=self.device,
             dtype=torch.int64,
         )
-        self.library = ctypes.CDLL(str(library))
+        self.library = load_shared_library(str(library))
         self.run = self.library.yaqa_k234_grouped_rows
         self.run.argtypes = (
             [ctypes.c_void_p] * 3 + [ctypes.c_int] * 5 + [ctypes.c_size_t]

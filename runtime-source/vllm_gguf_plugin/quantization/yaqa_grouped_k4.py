@@ -2,6 +2,7 @@
 """Unselected grouped original-Q4 CUDA core and exact merged post transforms."""
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 from pathlib import Path
 
@@ -248,7 +249,7 @@ class PreparedGroupedQ4:
         self.device = device
         if hashlib.sha256(Path(library).read_bytes()).hexdigest() != library_sha256:
             raise ValueError("Unbound grouped native library")
-        self.library = ctypes.CDLL(str(library))
+        self.library = load_shared_library(str(library))
         self.run = self.library.yaqa_k4_grouped_rows
         self.run.argtypes = (
             [ctypes.c_void_p] * 3 + [ctypes.c_int] * 7 + [ctypes.c_size_t]

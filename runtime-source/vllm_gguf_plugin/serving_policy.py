@@ -8,6 +8,8 @@ import importlib.machinery
 import json
 from pathlib import Path
 
+from .native.platform_compat import load_cuda_driver
+
 CATALOG_SCHEMA = "vllm-gguf-serving-catalog-v1"
 
 
@@ -71,7 +73,7 @@ def discover_capability(logical_device=0):
     """Query the CUDA driver without importing Torch or creating a context."""
     if type(logical_device) is not int or logical_device < 0:
         raise ValueError("Nonnegative logical CUDA device required")
-    driver = ctypes.CDLL("libcuda.so.1")
+    driver = load_cuda_driver()
     signatures = {
         "cuInit": [ctypes.c_uint],
         "cuCtxGetCurrent": [ctypes.POINTER(ctypes.c_void_p)],

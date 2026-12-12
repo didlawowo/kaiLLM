@@ -1027,6 +1027,73 @@ class ConsensusAsyncServingTest(unittest.IsolatedAsyncioTestCase):
         win = consensus.select_winner(cands, strategy="auto")
         self.assertIn(win, (3, 4))
 
+    def test_zero_exec_long_artifact_hygiene_and_framing_selector(self):
+        good_html = (
+            "<!doctype html><html><body><script type='module'>"
+            "import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';"
+            "const renderer = new THREE.WebGLRenderer({antialias:true});"
+            "document.body.appendChild(renderer.domElement);"
+            "const camera = new THREE.PerspectiveCamera(45, 1.5, 0.1, 500);"
+            "camera.position.set(42, 28, 48);"
+            "const mesh = new THREE.InstancedMesh(geo, mat, 100); mesh.setColorAt(0, col);"
+            + ("// voxel geometry detail\n" * 80)
+            + "</script></body></html>"
+        )
+        broken_html = (
+            "<!doctype html><html><body><canvas id='c'></canvas><script type='module'>"
+            "import * as THREE from 'https://unpkg.com/three@0.145.0/build/three.module.js';"
+            "import { OrbitControls } from 'three/addons/controls/OrbitControls.js';"
+            "const renderer = new THREE.WebGLRenderer(); document.body.appendChild(renderer.domElement);"
+            "camera.position.set(5, 3, 5);"
+            + ("// filler\n" * 160)
+            + "</script></body></html>"
+        )
+        pen_good, haz_good, cam_good = consensus._check_artifact_hygiene(
+            good_html, "pirate-cove/index.html", "Create a 3D Three.js voxel scene"
+        )
+        pen_bad, haz_bad, cam_bad = consensus._check_artifact_hygiene(
+            broken_html, "pirate-cove/index.html", "Create a 3D Three.js voxel scene"
+        )
+        self.assertEqual(pen_good, 0)
+        self.assertEqual(haz_good, [])
+        self.assertNotIn("WARN:very_close", cam_good)
+        self.assertGreaterEqual(pen_bad, 10)
+        self.assertIn("legacy_three_addons_mismatch", haz_bad)
+        self.assertIn("duplicate_canvas_risk", haz_bad)
+        self.assertIn("camera_too_close", haz_bad)
+        self.assertIn("WARN:very_close", cam_bad)
+
+        def _make_tc_cand(idx: int, html: str, dc: float):
+            tc = SimpleNamespace(
+                function=SimpleNamespace(
+                    name="write",
+                    arguments=json.dumps({"path": "pirate-cove/index.html", "content": html}),
+                )
+            )
+            resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=[tc]))])
+            ans, kind = consensus.extract_structured_answer("", "", tool_calls=[tc])
+            return consensus.ConsensusCandidate(
+                idx, f"div_{idx}", resp, "", "", "tool_calls",
+                {"deepconf_composite": dc, "self_certainty": dc, "tail_conf": dc, "bottom10_conf": dc, "lgc": dc, "mean_tok_lp": -0.1},
+                ans, kind, False, False, False, 5.0,
+            )
+
+        cands = [_make_tc_cand(0, broken_html, 12.0), _make_tc_cand(1, good_html, 8.0)]
+        self.assertTrue(consensus._is_long_generative_tool_batch(cands))
+        req = SimpleNamespace(messages=[{"role": "user", "content": "Build a 3D Three.js voxel pirate cove"}])
+        win, meta = asyncio.run(
+            consensus._select_long_artifact_winner(
+                None, None, req, None, cands, is_chat=True, enable_judge=False,
+            )
+        )
+        self.assertEqual(win, 1)
+        self.assertEqual(meta["selector"], "artifact_hygiene_unique")
+
+    def test_stream_options_enables_continuous_usage_stats(self):
+        opts = consensus._make_stream_options_include_usage()
+        self.assertTrue(getattr(opts, "include_usage", False))
+        self.assertTrue(getattr(opts, "continuous_usage_stats", False))
+
 
 if __name__ == "__main__":
     unittest.main()

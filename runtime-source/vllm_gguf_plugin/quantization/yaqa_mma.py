@@ -9,6 +9,7 @@ kernel's original BK32 mixed-precision fallback. No weight matrix is expanded.
 from __future__ import annotations
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -91,7 +92,7 @@ def load_register_mma(device):
     key = json.dumps(identity, sort_keys=True)
     bind_library_architecture(key, architecture)
     if key not in _LIBRARIES:
-        library = ctypes.CDLL(identity["library"])
+        library = load_shared_library(identity["library"])
         launch = library.yaqa_register_mma_run
         launch.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 8 + [ctypes.c_void_p]
         launch.restype = ctypes.c_int

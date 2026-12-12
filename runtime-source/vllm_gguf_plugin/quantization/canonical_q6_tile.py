@@ -7,6 +7,7 @@ qualification. No GPU work occurs on import or during build().
 """
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import importlib.util
 import json
@@ -174,7 +175,7 @@ def split_count(m, n, k, multiprocessors, partial_budget=4 << 20):
 
 @lru_cache(maxsize=4)
 def library(path):
-    lib = ctypes.CDLL(path)
+    lib = load_shared_library(path)
     lib.gguf_q6_tile_abi.restype = ctypes.c_int
     if lib.gguf_q6_tile_abi() != 2:
         raise ValueError("Q6 tile ABI differs")

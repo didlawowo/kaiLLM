@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+from .native.platform_compat import load_shared_library
 import json
 import os
 from functools import lru_cache
@@ -47,7 +48,7 @@ def library(device: torch.device) -> ctypes.CDLL:
     key = json.dumps(identity, sort_keys=True)
     bind_library_architecture(key, architecture)
     if key not in _LIBRARIES:
-        lib = ctypes.CDLL(identity["library"])
+        lib = load_shared_library(identity["library"])
         p, i = ctypes.c_void_p, ctypes.c_int
         lib.nanbeige_bf16_gemv.argtypes = [p, p, p, i, i, i, p]
         lib.nanbeige_bf16_gemv.restype = i

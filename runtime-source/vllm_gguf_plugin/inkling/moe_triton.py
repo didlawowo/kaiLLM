@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -32,7 +33,7 @@ def _load_cublas_gemm_ex():
     c_vp, c_i = ctypes.c_void_p, ctypes.c_int
     for cand in candidates:
         try:
-            lib = ctypes.CDLL(cand)
+            lib = load_shared_library(cand)
             gemm_ex = lib.cublasGemmEx
             set_stream = lib.cublasSetStream_v2
         except Exception:

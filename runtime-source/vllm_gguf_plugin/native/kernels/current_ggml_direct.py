@@ -19,6 +19,7 @@ This is an experimental benchmark helper, not an installed serving backend.
 
 import argparse
 import ctypes
+from ...native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -129,7 +130,7 @@ def _library():
     path = _library_path()
     if not path.is_file():
         raise FileNotFoundError(f"Build the direct GGML helper first: {path}")
-    lib = ctypes.CDLL(str(path))
+    lib = load_shared_library(str(path))
     lib.current_direct_error.restype = ctypes.c_char_p
     lib.current_direct_prepare.argtypes = [ctypes.c_int]
     lib.current_direct_prepare.restype = ctypes.c_int
@@ -542,7 +543,7 @@ def _shared_library():
     path = _shared_library_path()
     if not path.is_file():
         raise FileNotFoundError(f"Build the shared GGML helper first: {path}")
-    lib = ctypes.CDLL(str(path))
+    lib = load_shared_library(str(path))
     lib.current_direct_error.restype = ctypes.c_char_p
     lib.current_direct_prepare.argtypes = [ctypes.c_int]
     lib.current_direct_prepare.restype = ctypes.c_int

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import ctypes
-import fcntl
 import hashlib
 import json
 import os
@@ -21,6 +20,16 @@ from ..native.cuda_architecture import (
     bind_library_architecture,
     device_architecture,
     validate_library_device,
+)
+from ..native.platform_compat import (
+    IS_WINDOWS,
+    cache_root as _cache_root,
+    exclusive_file_lock,
+    find_cuda_lib_dir,
+    find_nvcc,
+    load_shared_library,
+    prepare_windows_export_source,
+    shared_lib_name,
 )
 
 SOURCE = Path(__file__).parents[1] / "native/kernels/yaqa_k2_gemv.cu"
@@ -51,25 +60,10 @@ def build_cuda_library(source, contract, stem, architecture=None):
         frozen = resolve(native_assets, source, effective_contract, stem, target)
         if frozen is not None:
             return frozen
-    nvcc = None
-    if os.getenv("CUDA_HOME"):
-        cand = Path(os.environ["CUDA_HOME"]) / "bin/nvcc"
-        if cand.is_file():
-            nvcc = str(cand)
-    if nvcc is None:
-        nvcc = shutil.which("nvcc")
-    if nvcc is None:
-        import sys as _sys
-        for _cand in (
-            Path("/usr/local/cuda/bin/nvcc"),
-            *(Path(_p) / "nvidia/cu13/bin/nvcc" for _p in _sys.path if _p),
-        ):
-            if _cand.is_file():
-                nvcc = str(_cand)
-                break
+    nvcc = find_nvcc()
     if nvcc is None or not Path(nvcc).is_file():
         raise RuntimeError("The opted-in YAQA CUDA backend requires nvcc")
-    configured_cuda_home = os.getenv("CUDA_HOME")
+    configured_cuda_home = os.getenv("CUDA_HOME") or (os.getenv("CUDA_PATH") if IS_WINDOWS else None)
     cuda_home = (
         Path(configured_cuda_home)
         if configured_cuda_home
@@ -86,69 +80,95 @@ def build_cuda_library(source, contract, stem, architecture=None):
         compiler=str(Path(nvcc).resolve()),
         compiler_version=version,
         host_header_compatibility=compatibility["identity"],
+        platform="win32" if IS_WINDOWS else "linux",
     )
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    root = Path(os.getenv("XDG_CACHE_HOME", str(Path.home() / ".cache")))
+    root = _cache_root()
     cache = root / "vllm_gguf_plugin/yaqa_cuda" / key
     cache.mkdir(parents=True, exist_ok=True)
-    library = cache / f"lib{stem}.so"
-    with (cache / "build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if not library.exists():
-            overlay = Path(compatibility["include_directory"])
-            machine = platform.machine().lower()
-            machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
-            directories = [
-                cuda_home / "lib",
-                cuda_home / "lib64",
-                cuda_home / "targets" / f"{machine}-linux" / "lib",
-                cuda_home / "targets" / "sbsa-linux" / "lib",
-            ]
-            runtime = next(
-                (
-                    candidate
-                    for directory in directories
-                    for candidate in sorted(directory.glob("libcudart.so*"))
-                    if candidate.is_file()
-                ),
-                None,
-            )
-            if runtime is None:
-                raise RuntimeError("CUDA runtime library was not found")
-            link = cache / "libcudart.so"
-            if not link.exists():
-                # Keep the valid SDK pathname: executable-backed mounts can
-                # resolve a readable library to a non-addressable /memfd name.
-                link.symlink_to(runtime.absolute())
-            temporary = cache / f".library-{os.getpid()}.so"
-            command = [
-                nvcc,
-                "-O3",
-                "-std=c++17",
-                "-shared",
-                "-Xcompiler=-fPIC",
-                "--cudart",
-                "shared",
-                "--cudadevrt",
-                "none",
-                "-I",
-                str(overlay),
-                "-L",
-                str(cache),
-                f"-Xlinker=-rpath={runtime.parent}",
-                target["gencode"],
-                str(source),
-                "-o",
-                str(temporary),
-            ]
-            with (cache / "build.log").open("w") as log:
-                result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
-            if result.returncode:
-                temporary.unlink(missing_ok=True)
-                raise RuntimeError(f"YAQA CUDA build failed; see {cache / 'build.log'}")
-            temporary.replace(library)
-        identity.update(library=str(library), library_sha256=_sha256(library))
-        (cache / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+    library = cache / shared_lib_name(stem)
+    with (cache / "build.lock").open("a+") as lock:
+        with exclusive_file_lock(lock):
+            if not library.exists():
+                overlay = Path(compatibility["include_directory"])
+                if IS_WINDOWS:
+                    lib_dir = find_cuda_lib_dir(cuda_home)
+                    temporary = cache / f".library-{os.getpid()}.dll"
+                    win_src = prepare_windows_export_source(Path(source), cache / f"{Path(source).stem}_win.cu")
+                    command = [
+                        nvcc,
+                        "-O3",
+                        "-std=c++17",
+                        "--shared",
+                        "-Xcompiler=/MD,/O2,/EHsc",
+                        "--cudart",
+                        "shared",
+                        "--cudadevrt",
+                        "none",
+                        "-I",
+                        str(Path(source).resolve().parent),
+                        "-I",
+                        str(overlay),
+                        *(["-L", str(lib_dir), "-lcudart"] if lib_dir is not None else []),
+                        target["gencode"],
+                        str(win_src),
+                        "-o",
+                        str(temporary),
+                    ]
+                else:
+                    machine = platform.machine().lower()
+                    machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
+                    directories = [
+                        cuda_home / "lib",
+                        cuda_home / "lib64",
+                        cuda_home / "targets" / f"{machine}-linux" / "lib",
+                        cuda_home / "targets" / "sbsa-linux" / "lib",
+                    ]
+                    runtime = next(
+                        (
+                            candidate
+                            for directory in directories
+                            for candidate in sorted(directory.glob("libcudart.so*"))
+                            if candidate.is_file()
+                        ),
+                        None,
+                    )
+                    if runtime is None:
+                        raise RuntimeError("CUDA runtime library was not found")
+                    link = cache / "libcudart.so"
+                    if not link.exists():
+                        # Keep the valid SDK pathname: executable-backed mounts can
+                        # resolve a readable library to a non-addressable /memfd name.
+                        link.symlink_to(runtime.absolute())
+                    temporary = cache / f".library-{os.getpid()}.so"
+                    command = [
+                        nvcc,
+                        "-O3",
+                        "-std=c++17",
+                        "-shared",
+                        "-Xcompiler=-fPIC",
+                        "--cudart",
+                        "shared",
+                        "--cudadevrt",
+                        "none",
+                        "-I",
+                        str(overlay),
+                        "-L",
+                        str(cache),
+                        f"-Xlinker=-rpath={runtime.parent}",
+                        target["gencode"],
+                        str(source),
+                        "-o",
+                        str(temporary),
+                    ]
+                with (cache / "build.log").open("w") as log:
+                    result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+                if result.returncode:
+                    temporary.unlink(missing_ok=True)
+                    raise RuntimeError(f"YAQA CUDA build failed; see {cache / 'build.log'}")
+                temporary.replace(library)
+            identity.update(library=str(library), library_sha256=_sha256(library))
+            (cache / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
     return identity
 
 
@@ -199,7 +219,7 @@ def load_cuda_k2(device):
     key = json.dumps(identity, sort_keys=True)
     bind_library_architecture(key, architecture)
     if key not in _LIBRARIES:
-        library = ctypes.CDLL(identity["library"])
+        library = load_shared_library(identity["library"])
         launch = library.yaqa_k2_gemv
         launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
         launch.restype = ctypes.c_int

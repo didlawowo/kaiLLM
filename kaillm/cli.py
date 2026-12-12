@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from . import __version__
+from ._platform import IS_WINDOWS, exec_or_run
 from .cuda_host_compiler import check_host_compiler
 from .models import resolve_model, resolve_ple
 
@@ -407,7 +408,8 @@ def prepare_serve(args, forwarded):
     root = payload_root()
     launcher = root / "deployment/serve.py"
     if not launcher.is_file():
-        raise RuntimeError("The runtime payload is missing. Run bash install.sh from the kaiLLM source or release archive.")
+        hint = "powershell -ExecutionPolicy Bypass -File install.ps1" if IS_WINDOWS else "bash install.sh"
+        raise RuntimeError(f"The runtime payload is missing. Run `{hint}` from the kaiLLM source or release archive.")
     model = resolve_model(args.model, filename=args.filename, revision=args.revision, dry_run=args.dry_run)
     ple = (
         resolve_ple(args.ple, revision=args.revision, dry_run=args.dry_run)
@@ -501,7 +503,7 @@ def main(argv=None):
             print(json.dumps(status, indent=2))
             return 0 if status["runtime_payload_present"] and "GPU" in status else 1
         command, environment = prepare_serve(args, forwarded)
-        os.execve(command[0], command, environment)
+        return exec_or_run(command, environment)
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
         arguments.exit(2, "kaillm: " + str(error) + "\n")
 

@@ -6,6 +6,7 @@ import itertools
 import logging
 import mmap
 import os
+import sys
 from collections.abc import Generator
 from pathlib import Path
 
@@ -55,7 +56,7 @@ def _evict_gguf_reader_pages(reader, path: str | Path | None = None) -> bool:
                 evicted = True
             except OSError:
                 pass
-        if not evicted and root_arr is not None:
+        if not evicted and root_arr is not None and sys.platform != "win32":
             try:
                 if _LIBC_MADVISE is None:
                     libc = ctypes.CDLL("libc.so.6")

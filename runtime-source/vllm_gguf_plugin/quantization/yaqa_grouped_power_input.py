@@ -2,6 +2,7 @@
 """Finite-test wrapper for independent exact power transforms in one launch."""
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 from pathlib import Path
 
@@ -13,7 +14,7 @@ def load(path, expected_sha256):
     global _LIBRARY
     if hashlib.sha256(Path(path).read_bytes()).hexdigest() != expected_sha256:
         raise ValueError("Grouped input library differs from its source-bound identity")
-    library = ctypes.CDLL(str(path))
+    library = load_shared_library(str(path))
     call = library.power_hadamard_grouped_input_run
     call.argtypes = (
         [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3 + [ctypes.c_float, ctypes.c_size_t]

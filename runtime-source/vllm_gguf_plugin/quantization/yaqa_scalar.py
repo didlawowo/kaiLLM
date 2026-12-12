@@ -2,6 +2,7 @@
 """Optional packed ternary CUDA with original BF16 weights and activations."""
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import json
 import os
 from functools import lru_cache
@@ -46,7 +47,7 @@ def load_cuda_ternary(device):
     key = json.dumps(identity, sort_keys=True)
     bind_library_architecture(key, architecture)
     if key not in _LIBRARIES:
-        library = ctypes.CDLL(identity["library"])
+        library = load_shared_library(identity["library"])
         function = library.yaqa_ternary_run
         function.argtypes = (
             [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5 + [ctypes.c_void_p]

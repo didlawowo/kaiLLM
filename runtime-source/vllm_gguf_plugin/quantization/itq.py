@@ -9,6 +9,7 @@ BF16, decode the rotated weight transiently to BF16 and use cuBLAS; no persisten
 from __future__ import annotations
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import json
 import os
 from functools import lru_cache
@@ -99,7 +100,7 @@ def library(device):
     key = json.dumps(identity, sort_keys=True)
     bind_library_architecture(key, architecture)
     if key not in _LIBRARIES:
-        lib = ctypes.CDLL(identity["library"])
+        lib = load_shared_library(identity["library"])
         p, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
         lib.itq_gemv.argtypes = [p, p, p, p, p, i, i, i, i, i, i, f, i, i, p]
         lib.itq_prep.argtypes = [p, i, p, p, p, p, p, i, i, i, i, i, p, i, p]

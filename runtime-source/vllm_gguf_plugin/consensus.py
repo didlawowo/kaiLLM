@@ -23,12 +23,14 @@ from __future__ import annotations
 import ast
 import asyncio
 from collections import Counter, defaultdict, deque
+import copy
 from dataclasses import dataclass
 from functools import wraps
 import json
 import logging
 import math
 import os
+from pathlib import Path
 import re
 import statistics
 import time
@@ -1337,6 +1339,459 @@ def select_winner(cands: list[ConsensusCandidate], strategy: str = "auto") -> in
 
 
 # ---------------------------------------------------------------------------
+# Zero-Execution Long-Artifact Selection (Static Hygiene + DeepConf-v2 + Framing)
+# ---------------------------------------------------------------------------
+
+def _deepconf_v2_score(cand: ConsensusCandidate) -> float:
+    """DeepConf-v2 score emphasizing bottom10_conf (catches local collapses) + tail_conf."""
+    conf = getattr(cand, "conf", None) or {}
+    sc = float(conf.get("self_certainty", conf.get("deepconf_composite", 0.0)))
+    tail = float(conf.get("tail_conf", sc))
+    b10 = float(conf.get("bottom10_conf", conf.get("min_win_conf", sc)))
+    return 0.45 * b10 + 0.35 * tail + 0.20 * sc
+
+
+def _get_message_tool_calls(cand: ConsensusCandidate) -> list[Any]:
+    try:
+        ch = cand.response.choices[0]
+        msg = getattr(ch, "message", None)
+        tcs = getattr(msg, "tool_calls", None)
+        return list(tcs) if tcs else []
+    except Exception:
+        return []
+
+
+def _extract_tool_artifact(cand: ConsensusCandidate) -> dict[str, Any] | None:
+    """Detect whether a candidate emits a long generative file-write / code-edit tool call."""
+    tcs = _get_message_tool_calls(cand)
+    if not tcs:
+        return None
+    best_name = ""
+    best_path = ""
+    best_payload = ""
+    total_arg_chars = 0
+    for tc in tcs:
+        fn = getattr(tc, "function", None)
+        if fn is None and isinstance(tc, dict):
+            fn = tc.get("function")
+        if fn is None:
+            continue
+        name = str(getattr(fn, "name", None) or (fn.get("name") if isinstance(fn, dict) else "") or "")
+        raw_args = getattr(fn, "arguments", None) if not isinstance(fn, dict) else fn.get("arguments")
+        if isinstance(raw_args, dict):
+            args_dict = raw_args
+            args_str = json.dumps(raw_args, ensure_ascii=False)
+        else:
+            args_str = str(raw_args or "")
+            try:
+                args_dict = json.loads(args_str) if args_str.strip().startswith("{") else {}
+            except Exception:
+                args_dict = {}
+        total_arg_chars += len(args_str)
+        cand_path = ""
+        cand_payload = ""
+        if isinstance(args_dict, dict):
+            for pk in ("path", "file_path", "filename", "target_file", "TargetFile", "Path"):
+                if isinstance(args_dict.get(pk), str) and args_dict[pk].strip():
+                    cand_path = args_dict[pk].strip()
+                    break
+            for v in args_dict.values():
+                if isinstance(v, str) and len(v) > len(cand_payload):
+                    cand_payload = v
+        elif len(args_str) > len(cand_payload):
+            cand_payload = args_str
+        if len(cand_payload) > len(best_payload):
+            best_payload = cand_payload
+            best_name = name
+            best_path = cand_path
+    if not best_payload and total_arg_chars == 0:
+        return None
+    return {
+        "tool_name": best_name,
+        "path": best_path,
+        "payload": best_payload,
+        "payload_chars": len(best_payload),
+        "total_arg_chars": total_arg_chars,
+        "num_calls": len(tcs),
+    }
+
+
+def _check_artifact_integrity(payload: str, path: str = "") -> tuple[bool, list[str]]:
+    """Domain-agnostic static integrity check for long written code / HTML / JSON files."""
+    issues: list[str] = []
+    txt = (payload or "").strip()
+    if len(txt) < 120:
+        issues.append("very_short_payload")
+    low = txt.lower()
+    ext = Path(path).suffix.lower() if path else ""
+    is_html = ext in (".html", ".htm") or "<html" in low[:600] or "<!doctype html" in low[:600]
+    if is_html:
+        if "<html" in low and "</html>" not in low:
+            issues.append("unclosed_html")
+        n_open_script = len(re.findall(r"<script\b", low))
+        n_close_script = len(re.findall(r"</script>", low))
+        if n_open_script > 0 and n_close_script < n_open_script:
+            issues.append("unclosed_script")
+        if "<body" in low and "</body>" not in low:
+            issues.append("unclosed_body")
+    if ext == ".json":
+        try:
+            json.loads(txt)
+        except Exception:
+            issues.append("invalid_json")
+    if ext == ".py":
+        try:
+            compile(txt, path or "<artifact>", "exec")
+        except SyntaxError:
+            issues.append("python_syntax_error")
+    if txt.endswith(("...", "// TODO", "# TODO", "/* TODO")):
+        issues.append("trailing_todo_or_ellipsis")
+    return (len(issues) == 0), issues
+
+
+def _camera_framing_note(payload: str) -> str:
+    """Inspect Three.js camera.position.set(x,y,z) to flag overly close/clipped framing."""
+    m = re.search(r"camera\.position\.set\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\)", payload or "")
+    if not m:
+        return "cam=unknown"
+    try:
+        x, y, z = float(m.group(1)), float(m.group(2)), float(m.group(3))
+        dist = (x * x + y * y + z * z) ** 0.5
+        return f"cam=({x:.0f},{y:.0f},{z:.0f}) dist={dist:.0f}" + (" [WARN:very_close]" if dist < 24 else "")
+    except Exception:
+        return "cam=unknown"
+
+
+def _check_artifact_hygiene(payload: str, path: str, user_spec: str = "") -> tuple[int, list[str], str]:
+    """Return (penalty_score, hazards, cam_note) using purely static checks (zero execution)."""
+    ok_base, issues = _check_artifact_integrity(payload, path)
+    hazards = list(issues)
+    penalty = 0 if ok_base else 10
+    cam_note = _camera_framing_note(payload)
+
+    pl = path.lower()
+    is_html = pl.endswith((".html", ".htm")) or "<html" in payload[:1200].lower()
+    if is_html:
+        low = payload.lower()
+        if re.search(r"three@0\.1[0-4]\d", low) and "three/addons/" in low:
+            penalty += 5
+            hazards.append("legacy_three_addons_mismatch")
+        wants_3d = any(k in user_spec.lower() for k in ("voxel", "three.js", "threejs", "webgl", "3d"))
+        if wants_3d:
+            has_three = ("three" in low) and ("webglrenderer" in low or "perspectivecamera" in low)
+            if not has_three:
+                penalty += 6
+                hazards.append("missing_threejs_renderer")
+            has_canvas_tag = "<canvas" in low
+            appends_renderer = bool(re.search(r"appendchild\s*\([^)]*domelement", low))
+            uses_existing_canvas = bool(re.search(r"canvas\s*:", low))
+            if has_canvas_tag and appends_renderer and not uses_existing_canvas:
+                penalty += 4
+                hazards.append("duplicate_canvas_risk")
+            if "instancedmesh" in low:
+                has_color_setup = any(k in low for k in ("setcolorat", "instancecolor", "vertexcolors", "color:"))
+                if not has_color_setup:
+                    penalty += 3
+                    hazards.append("instanced_mesh_no_colors")
+        if "[WARN:very_close]" in cam_note:
+            penalty += 1
+            hazards.append("camera_too_close")
+    return penalty, hazards, cam_note
+
+
+def _is_long_generative_tool_batch(cands: list[ConsensusCandidate], threshold_chars: int = 1500) -> bool:
+    """True when candidates emit long generative file-write tool payloads without exact majority."""
+    arts = [_extract_tool_artifact(c) for c in cands]
+    long_arts = [a for a in arts if a is not None and a["payload_chars"] >= threshold_chars]
+    if not long_arts:
+        return False
+    sigs = [c.answer for c in cands if c.answer_kind == "tool" and c.answer is not None]
+    if sigs:
+        _, top_cnt = Counter(sigs).most_common(1)[0]
+        if top_cnt >= (len(cands) // 2) + 1:
+            return False
+    return len(long_arts) >= max(1, (len(cands) + 1) // 3)
+
+
+def _stringify_message_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text" and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+            elif hasattr(item, "text") and isinstance(getattr(item, "text"), str):
+                parts.append(getattr(item, "text"))
+        return "\n".join(parts)
+    return str(content or "")
+
+
+def _extract_user_spec_from_request(request: Any, max_chars: int = 8000) -> str:
+    msgs = getattr(request, "messages", None)
+    if msgs:
+        user_texts: list[str] = []
+        for m in msgs:
+            role = m.get("role") if isinstance(m, dict) else getattr(m, "role", None)
+            if role == "user":
+                c = m.get("content") if isinstance(m, dict) else getattr(m, "content", "")
+                t = _stringify_message_content(c).strip()
+                if t:
+                    user_texts.append(t)
+        if user_texts:
+            spec = user_texts[0] if len(user_texts) == 1 else f"[Initial Task]\n{user_texts[0]}\n\n[Latest Instruction]\n{user_texts[-1]}"
+            return spec[:max_chars]
+    prompt = getattr(request, "prompt", None)
+    return prompt[:max_chars] if isinstance(prompt, str) else ""
+
+
+def _truncate_artifact_for_judge(payload: str, max_chars: int = 38000) -> str:
+    if len(payload) <= max_chars:
+        return payload
+    head = int(max_chars * 0.50)
+    tail = int(max_chars * 0.35)
+    mid_budget = max_chars - head - tail
+    mid_start = max(head, (len(payload) - mid_budget) // 2)
+    return (
+        payload[:head]
+        + f"\n\n/* ... [{mid_start - head} chars omitted] ... */\n\n"
+        + payload[mid_start : mid_start + mid_budget]
+        + f"\n\n/* ... [{len(payload) - tail - (mid_start + mid_budget)} chars omitted] ... */\n\n"
+        + payload[-tail:]
+    )
+
+
+def _artifact_structural_summary(art: dict[str, Any]) -> str:
+    txt = art["payload"]
+    lines = txt.count("\n") + 1
+    funcs = len(re.findall(r"\b(?:function\s+\w+|const\s+\w+\s*=\s*\(|def\s+\w+\s*\()", txt))
+    return f"tool={art['tool_name']}, path={art['path'] or '(n/a)'}, chars={len(txt):,}, lines={lines:,}, defs~={funcs}"
+
+
+def _extract_judge_choice(text: str, num_choices: int) -> int | None:
+    if not text:
+        return None
+    boxed = re.findall(r"\\boxed\{\s*(?:Candidate\s*)?#?(\d+)\s*\}", text, flags=re.IGNORECASE)
+    if boxed:
+        v = int(boxed[-1])
+        if 1 <= v <= num_choices:
+            return v - 1
+    for pat in (
+        r"(?:FINAL\s+)?WINNER\s*[:=]\s*(?:Candidate\s*)?#?(\d+)",
+        r"(?:BEST|SELECTED|CHOSEN)\s+CANDIDATE\s*[:=]\s*#?(\d+)",
+        r"CANDIDATE\s+#?(\d+)\s+(?:IS\s+THE\s+WINNER|WINS|IS\s+BETTER|IS\s+BEST)",
+    ):
+        ms = re.findall(pat, text, flags=re.IGNORECASE)
+        if ms:
+            v = int(ms[-1])
+            if 1 <= v <= num_choices:
+                return v - 1
+    tail_lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()][-2:]
+    for ln in reversed(tail_lines):
+        m = re.search(r"\b(\d+)\b", ln)
+        if m:
+            v = int(m.group(1))
+            if 1 <= v <= num_choices:
+                return v - 1
+    return None
+
+
+def _build_judge_request(
+    orig_request: Any,
+    messages: list[dict[str, Any]],
+    *,
+    judge_id: str,
+    max_tokens: int = 2048,
+    reasoning_effort: str = "low",
+) -> Any:
+    updates: dict[str, Any] = {
+        "messages": messages,
+        "stream": False,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "max_tokens": max_tokens,
+    }
+    for attr, val in (
+        ("max_completion_tokens", max_tokens),
+        ("request_id", judge_id),
+        ("stream_options", None),
+        ("top_k", 0),
+        ("min_p", 0.0),
+        ("presence_penalty", 0.0),
+        ("frequency_penalty", 0.0),
+        ("logprobs", False),
+        ("top_logprobs", None),
+        ("tools", None),
+        ("tool_choice", None),
+        ("n", 1),
+        ("seed", 0),
+    ):
+        if hasattr(orig_request, attr):
+            updates[attr] = val
+    if hasattr(orig_request, "chat_template_kwargs"):
+        orig_ctk = getattr(orig_request, "chat_template_kwargs", None)
+        ctk = dict(orig_ctk) if isinstance(orig_ctk, dict) else {}
+        ctk["reasoning_effort"] = "low" if reasoning_effort == "medium" else reasoning_effort
+        ctk["preserve_thinking"] = False
+        updates["chat_template_kwargs"] = ctk
+    if hasattr(orig_request, "model_copy"):
+        return orig_request.model_copy(update=updates)
+    cloned = copy.copy(orig_request)
+    for k, v in updates.items():
+        setattr(cloned, k, v)
+    return cloned
+
+
+async def _run_artifact_judge_call(
+    serving_self: Any,
+    original_fn: Any,
+    orig_request: Any,
+    raw_request: Any,
+    messages: list[dict[str, Any]],
+    *,
+    tag: str = "art",
+    max_tokens: int = 2048,
+    reasoning_effort: str = "low",
+    timeout_s: float = 600.0,
+) -> tuple[str, str, int]:
+    base_req_id = str(getattr(orig_request, "request_id", None) or uuid.uuid4().hex[:12])
+    judge_req = _build_judge_request(
+        orig_request,
+        messages,
+        judge_id=f"{base_req_id}-judge-{tag}",
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+    )
+    judge_raw = _SubStreamRawRequest(raw_request, f"-judge-{tag}") if raw_request is not None else None
+    if judge_raw is not None:
+        try:
+            hdrs = {k.lower(): v for k, v in judge_raw.headers.items()}
+            hdrs["x-kaillm-consensus"] = "0"
+            hdrs["x-kaillm-consensus-bypass"] = "1"
+            judge_raw._headers = _CIHeaders(list(hdrs.items()))
+        except Exception:
+            pass
+    res = await asyncio.wait_for(original_fn(serving_self, judge_req, judge_raw), timeout=timeout_s)
+    choices = getattr(res, "choices", None)
+    if not choices:
+        return "", "", 0
+    msg = getattr(choices[0], "message", None)
+    if msg is None:
+        return "", "", 0
+    content = str(getattr(msg, "content", None) or "")
+    reasoning = str(getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None) or "")
+    usage = getattr(res, "usage", None)
+    ct = int(getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
+    return content, reasoning, ct
+
+
+async def _select_long_artifact_winner(
+    serving_self: Any,
+    original_fn: Any,
+    orig_request: Any,
+    raw_request: Any,
+    cands: list[ConsensusCandidate],
+    *,
+    is_chat: bool,
+    enable_judge: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    """Zero-execution artifact selector: static hygiene + DeepConf-v2 gate + framing-aware judge."""
+    user_spec = _extract_user_spec_from_request(orig_request, max_chars=8000)
+    t0 = time.monotonic()
+
+    raw_entries: list[tuple[int, dict[str, Any], int, list[str], float, bool, str]] = []
+    seen_payloads: set[str] = set()
+    for i, cand in enumerate(cands):
+        art = _extract_tool_artifact(cand)
+        if art is None or art["payload_chars"] < 1500:
+            continue
+        norm_p = art["payload"].strip()
+        if norm_p in seen_payloads:
+            continue
+        seen_payloads.add(norm_p)
+        pen, hyg_issues, cam_note = _check_artifact_hygiene(art["payload"], art.get("path", ""), user_spec)
+        dc = _deepconf_v2_score(cand)
+        raw_entries.append((i, art, pen, hyg_issues, dc, _is_clean_candidate(cand), cam_note))
+
+    if not raw_entries:
+        return select_winner(cands, strategy="auto"), {"selector": "artifact_empty_fallback"}
+
+    clean_entries = [e for e in raw_entries if e[5]]
+    base_pool = clean_entries if clean_entries else raw_entries
+    min_pen = min(e[2] for e in base_pool)
+    hygiene_pool = [e for e in base_pool if e[2] <= min_pen + 1]
+    if len(hygiene_pool) == 1:
+        return hygiene_pool[0][0], {"selector": "artifact_hygiene_unique", "min_pen": min_pen}
+
+    hygiene_pool.sort(key=lambda e: (e[2], -e[4]))
+    best_dc = max(e[4] for e in hygiene_pool)
+    if len(hygiene_pool) == 2:
+        if abs(hygiene_pool[0][4] - hygiene_pool[1][4]) > 1.2 and hygiene_pool[0][2] == hygiene_pool[1][2]:
+            best_i = max(hygiene_pool, key=lambda e: e[4])[0]
+            return best_i, {"selector": "artifact_reliability_gate_n2", "min_pen": min_pen}
+        top_entries = hygiene_pool
+    else:
+        keep_n = min(4, max(2, math.ceil(0.60 * len(hygiene_pool))))
+        gated = [e for e in hygiene_pool[:keep_n] if (best_dc - e[4]) <= 0.9]
+        top_entries = gated if len(gated) >= 2 else hygiene_pool[:2]
+
+    if enable_judge and is_chat:
+        try:
+            per_cand = min(38000, max(16000, 128000 // len(top_entries)))
+            blocks = []
+            for slot, (_idx, art, _pen, issues, dc, _cl, cam_note) in enumerate(top_entries, 1):
+                summ = _artifact_structural_summary(art)
+                hz = f", hazards={issues}" if issues else ", hazards=none"
+                code_ex = _truncate_artifact_for_judge(art["payload"], max_chars=per_cand)
+                blocks.append(
+                    f"=== Candidate {slot} ({summ}; {cam_note}{hz}; conf={dc:.2f}) ===\n"
+                    f"```html\n{code_ex}\n```"
+                )
+            prompt = (
+                "You are an expert senior graphics & software engineer reviewing candidate implementations.\n"
+                "All candidates below already passed reliability screening. Pick the SINGLE best working candidate.\n\n"
+                f"=== TASK SPECIFICATION ===\n{user_spec}\n\n"
+                + "\n\n".join(blocks)
+                + "\n\nStrict Evaluation Rubric (in priority order):\n"
+                "1. RUNTIME RELIABILITY FIRST: Verify valid imports/CDN versions, valid WebGLRenderer/camera/"
+                "lighting/render loop, proper colors/materials (setColorAt / MeshStandardMaterial colors, NOT monochrome gray), "
+                "and zero missing variables or broken geometry.\n"
+                "2. HERO CAMERA FRAMING: Strongly prefer a WIDE 3/4 establishing hero camera (`camera.position` far enough back "
+                "to frame the ENTIRE scene cleanly without clipping into walls or cutting off key structures).\n"
+                "3. ANTI-VERBOSITY & VISUAL RICHNESS: Prefer clean, solid, visually rich landmarks, color contrast, and complete "
+                "interactive controls over risky fragile shaders or bloated boilerplate.\n"
+                "4. Be concise (under 250 words).\n"
+                f"5. End with your winner inside \\boxed{{k}} where k is an integer from 1 to {len(top_entries)}."
+            )
+            content, reasoning, jt = await _run_artifact_judge_call(
+                serving_self, original_fn, orig_request, raw_request,
+                [{"role": "user", "content": prompt}],
+                tag="art", max_tokens=2048, reasoning_effort="low", timeout_s=600.0,
+            )
+            choice = _extract_judge_choice(content, len(top_entries))
+            if choice is None and reasoning:
+                choice = _extract_judge_choice(reasoning[-1200:], len(top_entries))
+            if choice is not None:
+                return top_entries[choice][0], {
+                    "selector": "genselect_artifact",
+                    "min_pen": min_pen,
+                    "survivors": len(top_entries),
+                    "picked_slot": choice + 1,
+                    "judge_tokens": jt,
+                    "judge_s": round(time.monotonic() - t0, 2),
+                }
+        except Exception as exc:
+            logger.warning("Consensus artifact judge failed (%s); falling back to hygiene+DeepConf", exc)
+
+    return top_entries[0][0], {
+        "selector": "artifact_hygiene_deepconf",
+        "min_pen": min_pen,
+        "survivors": len(top_entries),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Candidate Extraction from vLLM OpenAI Responses + Logprob Cleanup
 # ---------------------------------------------------------------------------
 
@@ -1561,9 +2016,9 @@ class _SubStreamRawRequest:
 def _make_stream_options_include_usage() -> Any:
     try:
         from vllm.entrypoints.generate.base.protocol import StreamOptions
-        return StreamOptions(include_usage=True)
+        return StreamOptions(include_usage=True, continuous_usage_stats=True)
     except Exception:
-        return SimpleNamespace(include_usage=True, continuous_usage_stats=False)
+        return SimpleNamespace(include_usage=True, continuous_usage_stats=True)
 
 
 def _can_use_internal_streaming(
@@ -2144,12 +2599,16 @@ async def _run_consensus_batch(
                 continue
 
             clean = [c for c in candidates if _is_clean_candidate(c)]
+            if not clean:
+                continue
+            any_long_tool = any(
+                (a is not None and a["payload_chars"] >= 1500)
+                for a in (_extract_tool_artifact(c) for c in clean)
+            )
             ans_counts = Counter(c.answer for c in clean if c.answer is not None)
-            # 1. Unanimous-or-supermajority quorum early-stop on structured answers:
-            #    stop immediately on unanimous quorum (e.g. 3-0 of 5, 4-0 of 7) or
-            #    unbeatable super-majority (e.g. 4-1 of 5, 5-2 of 7), while letting
-            #    disputed splits (e.g. 3-1) finish remaining streams.
-            if len(clean) >= quorum and ans_counts:
+            # 1. Unanimous-or-supermajority quorum early-stop on structured answers
+            #    (skip for long generative file-write tool calls whose hashes rarely match).
+            if len(clean) >= quorum and ans_counts and not any_long_tool:
                 top_ans, top_count = ans_counts.most_common(1)[0]
                 dissent = sum(cnt for a, cnt in ans_counts.items() if a != top_ans)
                 super_quorum = min(cfg.streams, quorum + 1)
@@ -2158,27 +2617,33 @@ async def _run_consensus_batch(
                     break
 
             # 2. Straggler cutoff timer:
-            #    - On structured answers (MCQ/math/tool): ONLY arm once clean streams
-            #      already hold a strict majority quorum OR an uncatchable/uncontested lead
-            #      (top_count > second_count + len(pending)). NEVER prematurely kill deep
-            #      thinkers when earlier fast streams disagree (e.g. 1-1-1 or 2-1)!
-            #    - On open-ended / coding prompts (no structured answers): arm a generous
-            #      timer once >= straggler_min clean streams finish (or 1+ clean & 1 pending).
-            if straggler_deadline is None:
+            #    - At N=2, never prematurely straggler-kill stream #2 while it is thinking
+            #      (_LiveLoopDetector already aborts true runaway repetition loops).
+            #    - On structured answers (MCQ/math/short tool): only arm once clean streams
+            #      hold a strict majority quorum or an uncatchable lead.
+            #    - On open-ended / coding / long-artifact prompts: wait for >= 75% (min 3)
+            #      clean streams before arming a generous timer.
+            if cfg.streams > 2 and straggler_deadline is None:
                 should_arm = False
-                if ans_counts:
+                if ans_counts and not any_long_tool:
                     top_two = ans_counts.most_common(2)
                     top_count = top_two[0][1]
                     second_count = top_two[1][1] if len(top_two) > 1 else 0
                     if top_count >= quorum or top_count > second_count + len(pending):
                         should_arm = True
-                elif len(clean) >= straggler_min or (len(clean) >= 1 and len(pending) == 1):
-                    should_arm = True
+                elif any_long_tool or not ans_counts:
+                    need_clean = max(3, math.ceil(0.75 * cfg.streams))
+                    if len(clean) >= need_clean:
+                        should_arm = True
                 if should_arm:
                     med_s = statistics.median(c.elapsed_s for c in clean)
-                    floor_s = 180.0 if len(clean) < straggler_min else 90.0
-                    pad_s = 60.0 if len(clean) < straggler_min else 45.0
-                    straggler_deadline = t_start + max(cfg.straggler_mult * med_s + pad_s, floor_s)
+                    if any_long_tool or not ans_counts:
+                        extra_s = min(600.0, max(300.0, 1.0 * med_s + 120.0))
+                        straggler_deadline = time.monotonic() + extra_s
+                    else:
+                        floor_s = 180.0 if len(clean) < straggler_min else 90.0
+                        pad_s = 60.0 if len(clean) < straggler_min else 45.0
+                        straggler_deadline = t_start + max(cfg.straggler_mult * med_s + pad_s, floor_s)
     finally:
         if pending:
             for t in pending:
@@ -2195,7 +2660,22 @@ async def _run_consensus_batch(
 
     # Sort deterministically by original stream index before selection
     candidates.sort(key=lambda c: c.index)
-    win_pos = select_winner(candidates, strategy=cfg.strategy)
+    selector_meta: dict[str, Any] = {}
+    if cfg.strategy == "auto" and _is_long_generative_tool_batch(candidates):
+        enable_judge = os.environ.get("KAILLM_CONSENSUS_ARTIFACT_JUDGE", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
+        win_pos, selector_meta = await _select_long_artifact_winner(
+            serving_self,
+            original_fn,
+            request,
+            raw_request,
+            candidates,
+            is_chat=is_chat,
+            enable_judge=enable_judge,
+        )
+    else:
+        win_pos = select_winner(candidates, strategy=cfg.strategy)
     winner = candidates[win_pos]
     resp = _restore_requested_logprobs(winner.response, request, is_chat=is_chat)
     suffix = f"-c{winner.index}"

@@ -2,6 +2,7 @@
 """Default-off SM120 grouped input resource; existing math and metadata views."""
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -86,7 +87,7 @@ def prepare(library, expected_sha256):
         {**identity, "legacy_sources": original, "device_index": device}, sort_keys=True
     )
     if key not in _BINDINGS:
-        native = ctypes.CDLL(identity["library"])
+        native = load_shared_library(identity["library"])
         call = native.power_hadamard_grouped_input_1024_run
         call.argtypes = (
             [ctypes.c_void_p] * 3

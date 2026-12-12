@@ -28,9 +28,11 @@ import sys
 import time
 from pathlib import Path
 
+from .native.platform_compat import IS_WINDOWS, cache_root
+
 GIB = 2 ** 30
 MIB = 2 ** 20
-CACHE = Path(os.getenv("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "kaillm" / "cpu-fit.json"
+CACHE = cache_root() / "kaillm" / "cpu-fit.json"
 
 RUNGS = [
     ("gpu-lossless", {"KAILLM_GDN_SINGLE_SLOT": "1", "KAILLM_KV_GROUPS": "auto"}),
@@ -191,8 +193,9 @@ def _attempt(command: list, environment: dict) -> tuple[str, dict, subprocess.Po
     """Start vLLM; return ("ok", info, proc) once it serves, ("context", info, None) when the context does not fit
     (info: max_len, needed bytes for the requested context), ("oom", ...) on an out-of-memory start, ("error", ...)
     otherwise.  vLLM's output is echoed."""
+    popen_kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS else {"start_new_session": True}
     proc = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            bufsize=1, start_new_session=True)
+                            bufsize=1, **popen_kwargs)
     info, verdict = {}, "error"
     assert proc.stdout is not None
     for line in proc.stdout:
@@ -216,16 +219,27 @@ def _attempt(command: list, environment: dict) -> tuple[str, dict, subprocess.Po
 
 def _stop(proc: subprocess.Popen, device, free_before: int) -> None:
     """Stop a probe server and wait until its GPU memory is back."""
-    for sig, wait in ((signal.SIGTERM, 60), (signal.SIGKILL, 30)):
+    if IS_WINDOWS:
         try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            break
-        try:
-            proc.wait(timeout=wait)
-            break
+            proc.terminate()
+            proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            continue
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            proc.wait(timeout=30)
+        except OSError:
+            pass
+    else:
+        for sig, wait in ((signal.SIGTERM, 60), (signal.SIGKILL, 30)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                break
+            try:
+                proc.wait(timeout=wait)
+                break
+            except subprocess.TimeoutExpired:
+                continue
     for _ in range(60):
         if free_vram(device)[0] >= free_before - 512 * MIB:
             return
@@ -345,12 +359,21 @@ def run(prepared: dict, args) -> int:
 
 def _supervise(proc: subprocess.Popen) -> int:
     def forward(signum, frame):
-        try:
-            os.killpg(proc.pid, signum)
-        except ProcessLookupError:
-            pass
+        if IS_WINDOWS:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        else:
+            try:
+                os.killpg(proc.pid, signum)
+            except ProcessLookupError:
+                pass
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, forward)
+        try:
+            signal.signal(sig, forward)
+        except (ValueError, OSError):
+            pass
     assert proc.stdout is not None
     for line in proc.stdout:
         sys.stdout.write(line)

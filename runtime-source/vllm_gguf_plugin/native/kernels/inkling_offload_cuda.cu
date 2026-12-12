@@ -14,7 +14,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#define KAI_OFFLOAD_EXPORT __declspec(dllexport)
+#else
 #include <dlfcn.h>
+#define KAI_OFFLOAD_EXPORT __attribute__((visibility("default")))
+#endif
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -42,6 +51,23 @@ struct CudaApi {
 
   bool ensure() {
     if (!loaded) {
+#ifdef _WIN32
+      const char* dlls[] = {
+          "cudart64_13.dll", "cudart64_130.dll", "cudart64_12.dll",
+          "cudart64_120.dll", "cudart64_110.dll",
+      };
+      for (const char* name : dlls) {
+        HMODULE h = GetModuleHandleA(name);
+        if (!h) h = LoadLibraryA(name);
+        if (h) {
+          if (!memcpy_async)
+            memcpy_async = reinterpret_cast<cudaMemcpyAsync_t>(GetProcAddress(h, "cudaMemcpyAsync"));
+          if (!launch_host_func)
+            launch_host_func = reinterpret_cast<cudaLaunchHostFunc_t>(GetProcAddress(h, "cudaLaunchHostFunc"));
+          if (memcpy_async && launch_host_func) break;
+        }
+      }
+#else
       memcpy_async = reinterpret_cast<cudaMemcpyAsync_t>(dlsym(RTLD_DEFAULT, "cudaMemcpyAsync"));
       launch_host_func = reinterpret_cast<cudaLaunchHostFunc_t>(dlsym(RTLD_DEFAULT, "cudaLaunchHostFunc"));
       if (!memcpy_async || !launch_host_func) {
@@ -54,6 +80,7 @@ struct CudaApi {
             launch_host_func = reinterpret_cast<cudaLaunchHostFunc_t>(dlsym(h, "cudaLaunchHostFunc"));
         }
       }
+#endif
       loaded = true;
     }
     return memcpy_async != nullptr && launch_host_func != nullptr;
@@ -77,6 +104,7 @@ class ThreadPool {
     if (n <= 0) {
       int hw = static_cast<int>(std::thread::hardware_concurrency());
       n = hw > 0 ? hw : 4;
+#ifndef _WIN32
       // Respect Linux cgroup v2 CPU quota so worker threads never trigger CFS throttling!
       if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
         char qbuf[64] = {0};
@@ -90,6 +118,7 @@ class ThreadPool {
         }
         std::fclose(f);
       }
+#endif
     }
     if (n > 64) n = 64;
     if (n < 1) n = 1;
@@ -3054,12 +3083,12 @@ static void run_single_stage_worker(int tid, int nthreads, void* ctx) {
 
 extern "C" {
 
-int offload_num_threads() { return pool().num_threads(); }
+KAI_OFFLOAD_EXPORT int offload_num_threads() { return pool().num_threads(); }
 
-int offload_has_cuda_bridge() { return g_cuda.ensure() ? 1 : 0; }
+KAI_OFFLOAD_EXPORT int offload_has_cuda_bridge() { return g_cuda.ensure() ? 1 : 0; }
 
 // Synchronous CPU execution (works without CUDA, great for unit tests and profiling)
-int offload_fused_moe_cpu_sync(const void* desc_ptr, const void* x_bf16, const void* ids,
+KAI_OFFLOAD_EXPORT int offload_fused_moe_cpu_sync(const void* desc_ptr, const void* x_bf16, const void* ids,
                                const void* weights, void* out_f32, int T, int k, int pass_index) {
   if (T <= 0 || T > kMaxBatchT || k <= 0 || k > kMaxTopK) return -1;
   execute_fused_moe_host(static_cast<const LayerMoEDesc*>(desc_ptr),
@@ -3070,7 +3099,7 @@ int offload_fused_moe_cpu_sync(const void* desc_ptr, const void* x_bf16, const v
   return 0;
 }
 
-int offload_fused_moe_cpu_sync_f16(const void* desc_ptr, const void* x_fp16, const void* ids,
+KAI_OFFLOAD_EXPORT int offload_fused_moe_cpu_sync_f16(const void* desc_ptr, const void* x_fp16, const void* ids,
                                    const void* weights, void* out_f32, int T, int k, int pass_index) {
   if (T <= 0 || T > kMaxBatchT || k <= 0 || k > kMaxTopK) return -1;
   execute_fused_moe_host(static_cast<const LayerMoEDesc*>(desc_ptr),
@@ -3083,7 +3112,7 @@ int offload_fused_moe_cpu_sync_f16(const void* desc_ptr, const void* x_fp16, con
 
 // Asynchronous CUDA-stream / CUDA-graph-capturable launch!
 // `job_ptr` must remain valid for the lifetime of any captured CUDA graph (caller caches per (layer, pass, T, k)).
-int offload_fused_moe_cuda_async(void* job_ptr, const void* x_dev, const void* ids_dev,
+KAI_OFFLOAD_EXPORT int offload_fused_moe_cuda_async(void* job_ptr, const void* x_dev, const void* ids_dev,
                                  const void* w_dev, void* out_dev, void* stream) {
   if (!g_cuda.ensure()) return -100;
   auto* job = static_cast<HostMoEJob*>(job_ptr);
@@ -3197,12 +3226,12 @@ int offload_single_stage_cpu_impl(const void* stage_ptr, const void* iq_ptr, con
 extern "C" {
 
 // Standalone single-stage sync CPU calls (for testing individual GGUF/ITQ stages in BF16 or FP16)
-int offload_single_stage_cpu_sync(const void* stage_ptr, const void* iq_ptr, const void* x_bf16,
+KAI_OFFLOAD_EXPORT int offload_single_stage_cpu_sync(const void* stage_ptr, const void* iq_ptr, const void* x_bf16,
                                   const void* ids, void* out_f32, int T, int k, int shared, int pass_index) {
   return offload_single_stage_cpu_impl(stage_ptr, iq_ptr, x_bf16, ids, out_f32, T, k, shared, pass_index, 0);
 }
 
-int offload_single_stage_cpu_sync_f16(const void* stage_ptr, const void* iq_ptr, const void* x_fp16,
+KAI_OFFLOAD_EXPORT int offload_single_stage_cpu_sync_f16(const void* stage_ptr, const void* iq_ptr, const void* x_fp16,
                                       const void* ids, void* out_f32, int T, int k, int shared, int pass_index) {
   return offload_single_stage_cpu_impl(stage_ptr, iq_ptr, x_fp16, ids, out_f32, T, k, shared, pass_index, 1);
 }
