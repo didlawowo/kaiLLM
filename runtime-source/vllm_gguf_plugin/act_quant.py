@@ -29,15 +29,40 @@ from typing import Any
 
 ACTIVATION_QUANT_MODES = (
     "none",
+    "off",
     "auto",
+    "i8",
+    "int8",
     "i8_row",
     "i8_hybrid",
+    "fp8",
     "fp8_row",
     "i8_moe",
     "fp8_moe",
     "i8_all",
     "fp8_all",
 )
+
+SERVING_PLANS = (
+    "exact",
+    "balanced",
+    "fast",
+    "speed",
+    "max-speed",
+    "ultra",
+)
+
+_ACT_ALIASES = {
+    "off": "none",
+    "i8": "i8_row",
+    "int8": "i8_row",
+    "fp8": "fp8_row",
+}
+
+_PLAN_ALIASES = {
+    "speed": "fast",
+    "ultra": "max-speed",
+}
 
 SUPPORTED_COMPUTE_CAPABILITIES = (
     "7.5",
@@ -291,6 +316,79 @@ def stage_humming_actquant_overlay(
     return stage_dir
 
 
+def resolve_serving_plan(
+    plan: str | None,
+    *,
+    activation_quant: str | None = None,
+    family: dict[str, Any],
+    capability: str | None,
+    model_path: str | Path | None = None,
+    cache_root: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Resolve high-level `--plan` (`exact | balanced | fast | max-speed`) and optional `--act` override.
+
+    - `exact`: exact BF16/FP16 activations (`activation_quant='none'`), zero approximation.
+    - `balanced`: near-lossless universal sm_80+ INT8 sweet spot (Dondon fused `i8_row` `MIN_R=384`,
+      Chimachima `int8_row` `e_chunk=256`, Dokidoki hybrid `dynamic_group(128)` dense + `dynamic_token` MoE).
+    - `fast` / `speed`: peak 8-bit throughput for the target GPU (`MIN_R=256` on Blackwell Dondon for
+      +11.4% B=64 decode; `fp8_row` on Hopper/Ada Dondon; `fp8_all` hybrid on sm_89+ Dokidoki; safe INT8 on Ampere).
+    - `max-speed` / `ultra`: `--plan fast` plus `--trust-me-bro 1` (opt-in approximate attention/MoE speedups).
+
+    An explicit `--act` / `--activation-quant` always overrides the plan's activation mode.
+    """
+    raw_plan = (plan or "").strip().lower()
+    if raw_plan and raw_plan not in SERVING_PLANS:
+        allowed = ", ".join(SERVING_PLANS)
+        raise ValueError(f"Unsupported --plan {plan!r}; expected one of: {allowed}")
+    canon_plan = _PLAN_ALIASES.get(raw_plan, raw_plan) if raw_plan else None
+
+    is_humming = family.get("format") == "humming" or bool(family.get("humming"))
+    is_itq = bool(family.get("itq"))
+    cap_t = parse_capability(capability) if capability else (0, 0)
+
+    extra_env: dict[str, str] = {}
+    trust_me_bro_default = 0
+    plan_act = "none"
+
+    if canon_plan == "exact":
+        plan_act = "none"
+    elif canon_plan == "balanced":
+        plan_act = "auto"
+    elif canon_plan in ("fast", "max-speed"):
+        if is_humming:
+            plan_act = "fp8_all" if (not capability or supports_fp8(capability)) else "i8_all"
+        elif is_itq:
+            plan_act = "i8_row"
+            if not capability or cap_t >= (9, 0):
+                extra_env["KAILLM_ITQ_PREFILL_E_CHUNK"] = "256"
+        else:
+            # Dondon / standard GGUF MoE: on Blackwell sm_120+, fused i8_row with MIN_R=256 peaks
+            # at +28.8% PP8k and +11.4% B=64 decode; on Hopper/Ada (8.9-9.0), fp8_row peaks highest.
+            if capability and (8, 9) <= cap_t < (10, 0):
+                plan_act = "fp8_row"
+            else:
+                plan_act = "i8_row"
+            extra_env["KAILLM_ACT_QUANT_MOE_MIN_R"] = "256"
+        if canon_plan == "max-speed":
+            trust_me_bro_default = 1
+
+    eff_act_req = activation_quant if activation_quant is not None else plan_act
+    info = resolve_activation_quant(
+        eff_act_req,
+        family=family,
+        capability=capability,
+        model_path=model_path,
+        cache_root=cache_root,
+        dry_run=dry_run,
+    )
+    if extra_env and info["resolved"] != "none" and activation_quant is None:
+        info["environment"].update(extra_env)
+    info["plan"] = canon_plan or ("custom" if activation_quant not in (None, "none", "off") else "exact")
+    info["trust_me_bro_default"] = trust_me_bro_default
+    return info
+
+
 def resolve_activation_quant(
     mode: str | None,
     *,
@@ -300,7 +398,7 @@ def resolve_activation_quant(
     cache_root: Path | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Resolve `--activation-quant` into runtime environment variables or Humming overlay.
+    """Resolve `--activation-quant` / `--act` into runtime environment variables or Humming overlay.
 
     Returns a dictionary:
       {
@@ -311,13 +409,14 @@ def resolve_activation_quant(
         "fallback_reason": str | None,
       }
     """
-    req = (mode or "none").strip().lower()
-    if req not in ACTIVATION_QUANT_MODES:
+    req_raw = (mode or "none").strip().lower()
+    if req_raw not in ACTIVATION_QUANT_MODES:
         allowed = ", ".join(ACTIVATION_QUANT_MODES)
-        raise ValueError(f"Unsupported --activation-quant mode {mode!r}; expected one of: {allowed}")
+        raise ValueError(f"Unsupported --activation-quant/--act mode {mode!r}; expected one of: {allowed}")
+    req = _ACT_ALIASES.get(req_raw, req_raw)
 
     result: dict[str, Any] = {
-        "requested": req,
+        "requested": req_raw,
         "resolved": "none",
         "environment": {},
         "model_override": None,
@@ -334,7 +433,7 @@ def resolve_activation_quant(
         eff = _FP8_TO_I8_FALLBACK[eff]
         result["fallback_reason"] = (
             f"Compute capability {capability} lacks native FP8 E4M3 Tensor Cores; "
-            f"falling back from {req!r} to {eff!r}"
+            f"falling back from {req_raw!r} to {eff!r}"
         )
 
     is_humming = family.get("format") == "humming" or bool(family.get("humming"))
@@ -347,7 +446,7 @@ def resolve_activation_quant(
             "i8_hybrid": ("int8", "all", "i8_all"),
             "i8_moe": ("int8", "moe_only", "i8_moe"),
             "i8_all": ("int8", "all", "i8_all"),
-            "fp8_row": ("float8e4m3", "moe_only", "fp8_moe"),
+            "fp8_row": ("float8e4m3", "all", "fp8_all"),
             "fp8_moe": ("float8e4m3", "moe_only", "fp8_moe"),
             "fp8_all": ("float8e4m3", "all", "fp8_all"),
         }

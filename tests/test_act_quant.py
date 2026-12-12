@@ -233,6 +233,78 @@ class ActQuantTests(unittest.TestCase):
             self.assertEqual(ov["input_scale_dtype"], "float32")
             self.assertFalse(ov["allow_fallback"])
 
+    def test_serving_plans_and_short_act_aliases(self):
+        dondon = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": False}
+        chima = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": True}
+        doki = {"architecture": "qwen4exp", "format": "humming", "humming": True, "itq": False}
+
+        # exact -> BF16 activations (no activation quant)
+        ex = act_quant.resolve_serving_plan("exact", family=dondon, capability="12.0")
+        self.assertEqual(ex["plan"], "exact")
+        self.assertEqual(ex["resolved"], "none")
+        self.assertEqual(ex["environment"], {})
+        self.assertEqual(ex["trust_me_bro_default"], 0)
+
+        # balanced -> universal sm_80+ near-lossless INT8 across all 3 families
+        bal_d = act_quant.resolve_serving_plan("balanced", family=dondon, capability="12.0")
+        self.assertEqual(bal_d["plan"], "balanced")
+        self.assertEqual(bal_d["resolved"], "i8_row")
+        self.assertEqual(bal_d["environment"]["KAILLM_ACT_QUANT_MOE_FUSED_PAIR"], "1")
+        self.assertEqual(bal_d["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "384")
+
+        bal_c = act_quant.resolve_serving_plan("balanced", family=chima, capability="12.0")
+        self.assertEqual(bal_c["resolved"], "int8_row")
+        self.assertEqual(bal_c["environment"]["KAILLM_ITQ_PREFILL_E_CHUNK"], "256")
+
+        bal_k = act_quant.resolve_serving_plan("balanced", family=doki, capability="12.0")
+        self.assertEqual(bal_k["resolved"], "i8_all")
+
+        # fast / speed -> Blackwell Dondon MIN_R=256; Hopper Dondon fp8_row; Ampere Dondon i8_row
+        fast_sm120 = act_quant.resolve_serving_plan("speed", family=dondon, capability="12.0")
+        self.assertEqual(fast_sm120["plan"], "fast")
+        self.assertEqual(fast_sm120["resolved"], "i8_row")
+        self.assertEqual(fast_sm120["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "256")
+
+        fast_sm90 = act_quant.resolve_serving_plan("fast", family=dondon, capability="9.0")
+        self.assertEqual(fast_sm90["resolved"], "fp8_row")
+        self.assertEqual(fast_sm90["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "256")
+
+        fast_sm86 = act_quant.resolve_serving_plan("fast", family=dondon, capability="8.6")
+        self.assertEqual(fast_sm86["resolved"], "i8_row")
+        self.assertIsNone(fast_sm86["fallback_reason"])
+
+        # max-speed / ultra enables trust_me_bro_default=1
+        ultra = act_quant.resolve_serving_plan("ultra", family=dondon, capability="12.0")
+        self.assertEqual(ultra["plan"], "max-speed")
+        self.assertEqual(ultra["trust_me_bro_default"], 1)
+
+        # Explicit --act always overrides --plan (including short aliases i8 / fp8 / off)
+        ov_off = act_quant.resolve_serving_plan("fast", activation_quant="off", family=dondon, capability="12.0")
+        self.assertEqual(ov_off["resolved"], "none")
+        self.assertEqual(ov_off["environment"], {})
+
+        ov_fp8 = act_quant.resolve_serving_plan("balanced", activation_quant="fp8", family=dondon, capability="12.0")
+        self.assertEqual(ov_fp8["resolved"], "fp8_row")
+
+        ov_i8 = act_quant.resolve_serving_plan("exact", activation_quant="i8", family=chima, capability="8.6")
+        self.assertEqual(ov_i8["resolved"], "int8_row")
+
+        # serve.py accepts --plan and --act and omits --kv-cache-memory-bytes cleanly when auto-profiling
+        p = serve.parser()
+        args = p.parse_args(["model.gguf", "--plan", "max-speed", "--compute-capability", "12.0", "--dry-run"])
+        selected = {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}, "conditional_adapter": None}
+        prep = serve.prepare_command(args, selected, family=dondon)
+        self.assertEqual(prep["plan"], "max-speed")
+        self.assertEqual(prep["activation_quant"], "i8_row")
+        self.assertEqual(prep["environment"]["KAILLM_TRUST_ME_BRO"], "1")
+        self.assertNotIn("--kv-cache-memory-bytes", prep["command"])
+        self.assertEqual(prep["command"][prep["command"].index("--gpu-memory-utilization") + 1], "0.85")
+
+        args_act = p.parse_args(["model.gguf", "--act", "i8", "--compute-capability", "9.0", "--dry-run"])
+        prep_act = serve.prepare_command(args_act, selected, family=dondon)
+        self.assertEqual(prep_act["activation_quant"], "i8_row")
+        self.assertEqual(prep_act["plan"], "custom")
+
 
 if __name__ == "__main__":
     unittest.main()

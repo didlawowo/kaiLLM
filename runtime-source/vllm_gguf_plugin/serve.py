@@ -35,8 +35,9 @@ def parser():
     result.add_argument("--max-num-seqs", type=positive, default=8)
     result.add_argument("--max-num-batched-tokens", type=positive, default=2048)
     result.add_argument("--max-model-len", type=positive)
-    result.add_argument("--kv-cache-memory-bytes", type=positive, required=True)
-    result.add_argument("--gpu-memory-utilization", type=float, default=0.65)
+    result.add_argument("--kv-cache-memory-bytes", type=positive, default=None,
+                        help="Explicit KV cache size in bytes (default: auto-sized from available GPU VRAM)")
+    result.add_argument("--gpu-memory-utilization", type=float, default=None)
     result.add_argument("--maximum-speculative-tokens", type=nonnegative, default=3)
     result.add_argument("--verifier-row-budget", type=positive, default=16)
     result.add_argument("--spec-tokens", type=nonnegative)
@@ -134,11 +135,22 @@ def parser():
         help="Top-K raw logprobs collected internally per --consensus stream for DeepConf/Self-Certainty scoring (0..20, default: 20)",
     )
     result.add_argument(
-        "--activation-quant",
-        choices=("none", "auto", "i8_row", "i8_hybrid", "fp8_row", "i8_moe", "fp8_moe", "i8_all", "fp8_all"),
-        default="none",
-        help="Enable dynamic 8-bit activation quantization for prefill & batched decode across Dondon, Chimachima, and Dokidoki "
-             "(auto selects universal sm_80+ INT8: i8_row for Dondon/Chimachima, i8_moe for Dokidoki; fp8_* requires sm_89+ and safely falls back to INT8 on Ampere)",
+        "--plan",
+        choices=("exact", "balanced", "fast", "speed", "max-speed", "ultra"),
+        default=None,
+        help="High-level speed/fidelity serving preset: "
+             "exact = BF16/FP16 activations (default), "
+             "balanced = universal sm_80+ INT8 activation quant (near-zero KL delta, +8% to +60% prefill & +8% B=64 decode), "
+             "fast/speed = peak 8-bit throughput for the target GPU, "
+             "max-speed/ultra = fast + --trust-me-bro 1",
+    )
+    result.add_argument(
+        "--activation-quant", "--act",
+        dest="activation_quant",
+        choices=("none", "off", "auto", "i8", "int8", "i8_row", "i8_hybrid", "fp8", "fp8_row", "i8_moe", "fp8_moe", "i8_all", "fp8_all"),
+        default=None,
+        help="Enable dynamic 8-bit activation quantization across Dondon, Chimachima, and Dokidoki "
+             "(overrides --plan; e.g. --act auto, --act i8, --act fp8, --act none; fp8_* safely falls back to INT8 on Ampere)",
     )
     return result
 
@@ -218,7 +230,10 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     with MTP layers default to MTP drafts, LFM3 to the catalog's n-gram drafts,
     other families to no drafts unless --spec-tokens is given.
     """
-    if not 0 < args.gpu_memory_utilization <= 1 or args.port > 65535:
+    gpu_mem_util = args.gpu_memory_utilization
+    if gpu_mem_util is None:
+        gpu_mem_util = 0.65 if args.kv_cache_memory_bytes is not None else 0.85
+    if not 0 < gpu_mem_util <= 1 or args.port > 65535:
         raise ValueError("Require memory utilization in (0,1] and a valid port")
     consensus_streams = int(getattr(args, "consensus", 0) or 0)
     if consensus_streams == 1:
@@ -361,7 +376,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         str(getattr(args, "kv_cache_dtype", "auto")).startswith(("turboquant_", "ultraquant_"))
         or family.get("architecture") == "qwen4exp"
     )
-    from .act_quant import resolve_activation_quant
+    from .act_quant import resolve_serving_plan
 
     cap_hint = getattr(args, "compute_capability", None)
     if not cap_hint:
@@ -370,8 +385,9 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
             "sm75": "7.5", "sm80": "8.0", "sm86": "8.6", "sm89": "8.9",
             "sm90": "9.0", "sm100": "10.0", "sm120": "12.0", "sm121": "12.1",
         }.get(arch_env)
-    act_quant_info = resolve_activation_quant(
-        getattr(args, "activation_quant", "none"),
+    act_quant_info = resolve_serving_plan(
+        getattr(args, "plan", None),
+        activation_quant=getattr(args, "activation_quant", None),
         family=family,
         capability=cap_hint,
         model_path=args.model,
@@ -406,8 +422,9 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         "--async-scheduling", "--long-prefill-token-threshold", "0",
         *prefix_flags,
         *(("--language-model-only",) if (os.getenv("KAILLM_BENCHMARK_GRAPH_DIR") and "--language-model-only" not in humming_extra_flags) else ()),
-        "--kv-cache-memory-bytes", str(args.kv_cache_memory_bytes),
-        "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+        *(("--kv-cache-memory-bytes", str(args.kv_cache_memory_bytes))
+          if args.kv_cache_memory_bytes is not None else ()),
+        "--gpu-memory-utilization", str(gpu_mem_util),
         *(("--enforce-eager",) if family.get("eager") else
           ("--compilation-config", json.dumps(graph),
            "--additional-config", json.dumps(additional_config))),
@@ -451,6 +468,8 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         )
     tmb_raw = getattr(args, "trust_me_bro", 0)
     tmb_level = int(tmb_raw) if isinstance(tmb_raw, (bool, int)) else 0
+    if tmb_level == 0 and act_quant_info.get("trust_me_bro_default", 0) > 0:
+        tmb_level = int(act_quant_info["trust_me_bro_default"])
     if tmb_level >= 1:
         environment["KAILLM_TRUST_ME_BRO"] = str(min(tmb_level, 3))
     if consensus_streams >= 2:
@@ -466,6 +485,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         "speculative_method": spec["method"] if spec else None,
         "model_architecture": family.get("architecture"),
         "model_format": family.get("format", "gguf"),
+        "plan": act_quant_info["plan"],
         "activation_quant": act_quant_info["resolved"],
         "consensus_streams": consensus_streams,
     }

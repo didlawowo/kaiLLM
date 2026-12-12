@@ -262,53 +262,219 @@ def _estimate_kv_bytes(path: Path, max_model_len: int, *, has_dspark: bool = Fal
     return min_kv, target_kv
 
 
+def _is_engram_tensor_name(name: str) -> bool:
+    return "ple_embedding" in name or "ngram_embedding" in name or ".engram." in name
+
+
+def _safetensors_vram_weight_bytes(model_dir: Path) -> int:
+    """Sum on-GPU weight bytes in a Humming/safetensors directory, excluding CPU-offloaded Engram tables."""
+    shards = sorted(model_dir.glob("*.safetensors"))
+    if not shards:
+        return 0
+    index_path = model_dir / "model.safetensors.index.json"
+    engram_only_shards: set[str] = set()
+    if index_path.is_file():
+        try:
+            wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+            by_shard: dict[str, list[str]] = {}
+            for k, fname in wmap.items():
+                by_shard.setdefault(str(fname), []).append(str(k))
+            for fname, keys in by_shard.items():
+                if keys and all(_is_engram_tensor_name(k) for k in keys):
+                    engram_only_shards.add(fname)
+        except (OSError, ValueError):
+            pass
+
+    total = 0
+    for shard in shards:
+        if shard.name in engram_only_shards:
+            continue
+        parsed = False
+        try:
+            fsize = shard.stat().st_size
+            with open(shard, "rb") as stream:
+                raw_len = stream.read(8)
+                if len(raw_len) == 8:
+                    hdr_len = struct.unpack("<Q", raw_len)[0]
+                    if 2 <= hdr_len <= min(fsize - 8, 64 * _MIB):
+                        hdr = json.loads(stream.read(hdr_len).decode("utf-8"))
+                        if isinstance(hdr, dict):
+                            shard_bytes = 0
+                            for k, meta in hdr.items():
+                                if k == "__metadata__" or not isinstance(meta, dict):
+                                    continue
+                                if _is_engram_tensor_name(k):
+                                    continue
+                                offs = meta.get("data_offsets")
+                                if isinstance(offs, list) and len(offs) == 2:
+                                    shard_bytes += max(0, int(offs[1]) - int(offs[0]))
+                            total += shard_bytes
+                            parsed = True
+        except (OSError, ValueError, struct.error):
+            pass
+        if not parsed:
+            try:
+                total += shard.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _estimate_humming_kv_bytes(model_dir: Path, max_model_len: int) -> tuple[tuple[int, int] | None, str | None]:
+    """Estimate (minimum, target) BF16 KV cache bytes and arch from a Humming checkpoint's config.json."""
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        return None, None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    qcfg = cfg.get("quantization_config") or {}
+    if qcfg.get("quant_method") != "humming":
+        return None, None
+
+    tc = cfg.get("text_config") or cfg
+    model_type = str(cfg.get("model_type") or tc.get("model_type") or "").lower()
+    archs = [str(a) for a in (cfg.get("architectures") or [])]
+    if "qwen4_exp" in model_type or any("Qwen4Exp" in a for a in archs):
+        arch = "qwen4exp"
+    elif "qwen3_5" in model_type or "qwen35" in model_type:
+        arch = "qwen35"
+    else:
+        arch = model_type or "humming"
+
+    n_layers = int(tc.get("num_hidden_layers", 0) or 0)
+    hkv = int(tc.get("num_key_value_heads", 0) or 0)
+    hd = int(tc.get("head_dim", 0) or 0)
+    if n_layers <= 0 or hkv <= 0 or hd <= 0:
+        return None, arch
+
+    fixed = 256 * _MIB
+    if arch == "qwen4exp":
+        layer_types = tc.get("layer_types")
+        if isinstance(layer_types, list) and len(layer_types) >= n_layers:
+            n_qsa = sum(1 for lt in layer_types[:n_layers] if str(lt) == "full_attention")
+        else:
+            interval = max(int(tc.get("full_attention_interval", 4) or 4), 1)
+            n_qsa = max(1, n_layers // interval)
+        # Count MTP layer only if safetensors actually include MTP weights.
+        nextn = int(tc.get("num_nextn_predict_layers", 0) or cfg.get("num_nextn_predict_layers", 0) or 0)
+        index_path = model_dir / "model.safetensors.index.json"
+        if nextn > 0 and index_path.is_file():
+            try:
+                wmap = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+                if not any(".mtp." in k or k.startswith("mtp.") for k in wmap):
+                    nextn = 0
+            except (OSError, ValueError):
+                nextn = 0
+        n_qsa += max(0, nextn)
+        idx_hkv = int(tc.get("indexer_n_kv_heads", 1) or 1)
+        idx_hd = int(tc.get("indexer_head_dim", 128) or 128)
+        ratios = tc.get("compress_ratios")
+        ratio = next((int(r) for r in ratios if int(r) > 0), 4) if isinstance(ratios, list) else 4
+        per_layer = 2 * hkv * hd * 2 + idx_hkv * idx_hd * 2 * (1.0 + 1.0 / max(ratio, 1))
+        per_token = int(n_qsa * per_layer * 1.35)
+        fixed = max(fixed, 384 * _MIB)
+    elif arch == "qwen35":
+        interval = max(int(tc.get("full_attention_interval", 4) or 4), 1)
+        n_full = max(1, n_layers // interval)
+        per_token = int(n_full * 2 * hkv * hd * 2 * 1.35)
+    else:
+        per_token = int(n_layers * 2 * hkv * hd * 2 * 1.15)
+    if per_token <= 0:
+        return None, arch
+    min_kv = _align_up(max_model_len * per_token + fixed, 64 * _MIB)
+    target_kv = _align_up(int(min_kv * 1.20), 64 * _MIB)
+    return (min_kv, target_kv), arch
+
+
 def _auto_kv_cache_bytes(model: str, max_model_len: int, gpu: dict | None, stages: int,
                          forwarded: list[str], base_kv: int) -> tuple[int, bool]:
-    """Scale default KV cache above base_kv when --max-model-len > 8192 and --kv-cache-memory-bytes is omitted."""
-    if max_model_len <= 8192 or _has_flag(forwarded, "--cpu-fit"):
+    """Automatically size KV cache from available GPU VRAM by default across GGUF and Humming checkpoints.
+
+    Scales UP on large GPUs (e.g. 24/32/48/96 GiB) so available VRAM is used for concurrency and
+    prefix caching, and scales DOWN safely on tight or partially-occupied GPUs (using live
+    `free_memory_MiB` when reported) so startup avoids OOM. Honors `--cpu-fit` and explicit
+    `--gpu-memory-utilization`.
+    """
+    if _has_flag(forwarded, "--cpu-fit"):
         return base_kv, False
     model_path = Path(model)
-    if not model_path.is_file():
+    estimate: tuple[int, int] | None = None
+    arch: str | None = None
+    raw_weights = 0
+    if model_path.is_file():
+        md = _read_gguf_kv_header(model_path)
+        arch = md.get("general.architecture")
+        estimate = _estimate_kv_bytes(model_path, max_model_len, has_dspark=_has_flag(forwarded, "--dspark"))
+        raw_weights = _gguf_vram_weight_bytes(model_path, arch)
+    elif model_path.is_dir() and (model_path / "config.json").is_file():
+        estimate, arch = _estimate_humming_kv_bytes(model_path, max_model_len)
+        raw_weights = _safetensors_vram_weight_bytes(model_path)
+    else:
         return base_kv, False
-    estimate = _estimate_kv_bytes(model_path, max_model_len, has_dspark=_has_flag(forwarded, "--dspark"))
-    if estimate is None:
-        return base_kv, False
-    min_kv, target_kv = estimate
-    if target_kv <= base_kv:
-        return base_kv, False
+
     kv_dtype = (_flag_value(forwarded, "--kv-cache-dtype") or "auto").lower()
     compressed = kv_dtype not in ("auto", "bfloat16", "bf16", "float16", "fp16", "half")
-    if gpu is not None and gpu["total_memory_MiB"] is not None:
-        total_bytes = gpu["total_memory_MiB"] * _MIB * stages
-        arch = _read_gguf_kv_header(model_path).get("general.architecture")
-        raw_weights = _gguf_vram_weight_bytes(model_path, arch)
+
+    if gpu is not None and gpu.get("total_memory_MiB") is not None:
+        total_per_gpu = gpu["total_memory_MiB"] * _MIB
+        free_mib = gpu.get("free_memory_MiB")
+        effective_per_gpu = min(total_per_gpu, free_mib * _MIB) if free_mib is not None else total_per_gpu
+        util_raw = _flag_value(forwarded, "--gpu-memory-utilization")
+        if util_raw is not None:
+            try:
+                util = float(util_raw)
+                if 0.0 < util <= 1.0:
+                    effective_per_gpu = min(effective_per_gpu, int(total_per_gpu * util))
+            except ValueError:
+                pass
+        budget_bytes = effective_per_gpu * stages
+
         # Qwen4-Exp automatically offloads routed MoE experts to CPU RAM on tight-VRAM GPUs (<10 GiB),
         # leaving ~3.42 GiB of resident non-expert weights in VRAM; reserve >=1.1 GiB scratch so
         # exact FP16 KV auto-sizes cleanly to ~1.0 GiB (~40k tokens) on 6 GB RTX 2060 & GTX 1660S.
-        if arch == "qwen4exp" and total_bytes < 10 * _GIB and raw_weights > int(3.0 * _GIB):
+        if arch == "qwen4exp" and budget_bytes < 10 * _GIB and raw_weights > int(3.0 * _GIB):
             raw_weights = int(3.5 * _GIB)
             overhead = int(1.1 * _GIB) * stages
+        elif effective_per_gpu <= 16 * _GIB:
+            overhead = int(1.8 * _GIB) * stages
         else:
-            overhead = int(3.0 * _GIB) * stages
+            overhead = max(int(3.0 * _GIB), int(effective_per_gpu * 0.08)) * stages
+
         drafter_bytes = (600 * _MIB if _has_flag(forwarded, "--dspark") else 0) + (
             1600 * _MIB if _has_flag(forwarded, "--dspine") else 0
         )
-        available_kv = _align_down(total_bytes - int(raw_weights * 1.08) - drafter_bytes - overhead, 64 * _MIB)
-        if not compressed and available_kv < min_kv:
-            raise ValueError(
-                f"Requested --max-model-len {max_model_len} needs about {min_kv / _GIB:.2f} GiB of KV cache, "
-                f"but only {max(available_kv, 0) / _GIB:.2f} GiB is estimated available after loading "
-                f"{model_path.name} ({raw_weights / _GIB:.1f} GiB) on "
-                f"{total_bytes / _GIB:.1f} GiB VRAM. Lower --max-model-len, pass an explicit "
-                f"--kv-cache-memory-bytes, or use --cpu-fit."
-            )
-        if available_kv <= base_kv * stages:
+        available_kv = _align_down(budget_bytes - int(raw_weights * 1.08) - drafter_bytes - overhead, 64 * _MIB)
+
+        if not compressed and estimate is not None:
+            min_kv, _target_kv = estimate
+            if available_kv < min_kv:
+                raise ValueError(
+                    f"Requested --max-model-len {max_model_len} needs about {min_kv / _GIB:.2f} GiB of KV cache, "
+                    f"but only {max(available_kv, 0) / _GIB:.2f} GiB is estimated available after loading "
+                    f"{model_path.name} ({raw_weights / _GIB:.1f} GiB) on "
+                    f"{budget_bytes / _GIB:.1f} GiB available VRAM. Lower --max-model-len, pass an explicit "
+                    f"--kv-cache-memory-bytes, or use --cpu-fit."
+                )
+
+        if available_kv <= 0:
+            if compressed:
+                chosen = min(base_kv, 512 * _MIB)
+                return chosen, chosen != base_kv
             return base_kv, False
-        chosen = _align_down(min(available_kv, target_kv) // stages, 64 * _MIB)
-        chosen = max(base_kv, chosen)
-        return chosen, chosen > base_kv
+
+        chosen = max(256 * _MIB, _align_down(available_kv // stages, 64 * _MIB))
+        return chosen, chosen != base_kv
+
+    # Unified-memory or dry-run targets without reported total VRAM (e.g. DGX Spark GB10):
+    if estimate is None:
+        return base_kv, False
+    _min_kv, target_kv = estimate
+    if target_kv <= base_kv:
+        return base_kv, False
     chosen = max(base_kv, _align_up(target_kv // stages, 64 * _MIB))
-    return chosen, chosen > base_kv
+    return chosen, chosen != base_kv
 
 
 def payload_root():
@@ -322,19 +488,43 @@ def checkout_source():
 
 def query_gpu(device="0"):
     completed = subprocess.run(
-        ["nvidia-smi", "--query-gpu=compute_cap,memory.total,name", "--format=csv,noheader,nounits", "-i", device],
+        ["nvidia-smi", "--query-gpu=compute_cap,memory.total,memory.free,name", "--format=csv,noheader,nounits", "-i", device],
         capture_output=True, text=True, check=True,
     )
-    rows = [line.split(",", 2) for line in completed.stdout.splitlines() if line.strip()]
-    if not rows or any(len(row) != 3 for row in rows):
+    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    if not lines:
         raise ValueError("Missing CUDA device inventory")
-    capabilities = {row[0].strip() for row in rows}
+    parsed_rows = []
+    has_free = True
+    for line in lines:
+        parts4 = line.split(",", 3)
+        if len(parts4) == 4 and ("N/A" in parts4[2] or parts4[2].strip().isdigit()):
+            parsed_rows.append((parts4[0].strip(), parts4[1].strip(), parts4[2].strip(), parts4[3].strip()))
+        else:
+            has_free = False
+            parts3 = line.split(",", 2)
+            if len(parts3) != 3:
+                raise ValueError("Missing CUDA device inventory")
+            parsed_rows.append((parts3[0].strip(), parts3[1].strip(), None, parts3[2].strip()))
+    capabilities = {row[0] for row in parsed_rows}
     if len(capabilities) != 1:
         raise ValueError("Select GPUs with the same compute capability for a shared runtime")
     capability = capabilities.pop()
-    memory = None if capability == "12.1" and any("N/A" in row[1] for row in rows) else min(int(row[1]) for row in rows)
-    return {"compute_capability": capability, "total_memory_MiB": memory,
-            "name": ", ".join(row[2].strip() for row in rows)}
+    total_mem = (
+        None if any("N/A" in row[1] for row in parsed_rows)
+        else min(int(row[1]) for row in parsed_rows)
+    )
+    result = {
+        "compute_capability": capability,
+        "total_memory_MiB": total_mem,
+        "name": ", ".join(row[3] for row in parsed_rows),
+    }
+    if has_free:
+        result["free_memory_MiB"] = (
+            None if any(row[2] is None or "N/A" in row[2] for row in parsed_rows)
+            else min(int(row[2]) for row in parsed_rows)
+        )
+    return result
 
 
 def parser():
@@ -347,8 +537,8 @@ def parser():
     commands = result.add_subparsers(dest="command", required=True)
     doctor = commands.add_parser("doctor", help="Inspect installation and GPU availability without loading a model")
     doctor.add_argument("--device", default="0")
-    serve = commands.add_parser("serve", help="Start an OpenAI-compatible server for a GGUF checkpoint")
-    serve.add_argument("model", help="Local GGUF or Hugging Face owner/repository:filename.gguf")
+    serve = commands.add_parser("serve", help="Start an OpenAI-compatible server for a GGUF or Humming checkpoint")
+    serve.add_argument("model", help="Local GGUF/Humming checkpoint or Hugging Face owner/repository:filename.gguf")
     serve.add_argument("--filename", help="GGUF filename when model is a Hugging Face repository")
     serve.add_argument("--revision", default="main", help="Hugging Face model revision")
     serve.add_argument("--ple", metavar="ENGRAM_FILE",
@@ -356,9 +546,21 @@ def parser():
                             "Hugging Face owner/repository:path/to/engram.gguf_file)")
     serve.add_argument("--tokenizer", help="Tokenizer override. By default it follows the GGUF: "
                        "LiquidAI/LFM3-1.7B for LFM3, the GGUF's own tokenizer for Qwen3.5/Qwen3.8/Qwen4")
+    serve.add_argument("--plan", choices=("exact", "balanced", "fast", "speed", "max-speed", "ultra"), default=None,
+                       help="Serving speed/fidelity preset: exact (BF16/FP16 activations, default), "
+                            "balanced (near-lossless universal INT8 activation quant), "
+                            "fast/speed (peak 8-bit throughput for the target GPU), "
+                            "max-speed/ultra (fast + --trust-me-bro 1)")
+    serve.add_argument("--activation-quant", "--act", dest="activation_quant",
+                       choices=("none", "off", "auto", "i8", "int8", "i8_row", "i8_hybrid", "fp8", "fp8_row",
+                                "i8_moe", "fp8_moe", "i8_all", "fp8_all"),
+                       default=None,
+                       help="Enable dynamic 8-bit activation quantization across Dondon, Chimachima, and Dokidoki "
+                            "(overrides --plan; e.g. --act auto, --act i8, --act fp8, --act none)")
     serve.add_argument("--max-num-seqs", type=int, default=8)
     serve.add_argument("--max-model-len", type=int, default=8192)
-    serve.add_argument("--kv-cache-memory-bytes", type=int)
+    serve.add_argument("--kv-cache-memory-bytes", type=int,
+                       help="Explicit KV cache size in bytes (default: automatically sized from available GPU VRAM)")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--served-model-name", default="kaillm")
@@ -424,8 +626,12 @@ def prepare_serve(args, forwarded):
         else:
             kv, auto_sized_kv = _auto_kv_cache_bytes(model, args.max_model_len, gpu, world_size, forwarded, base_kv)
     if auto_sized_kv and not args.dry_run:
-        print(f"kaiLLM: auto-sized --kv-cache-memory-bytes to {kv / _GIB:.2f} GiB "
-              f"for --max-model-len {args.max_model_len}", file=sys.stderr)
+        avail_note = ""
+        if gpu is not None and gpu.get("total_memory_MiB") is not None:
+            eff_mib = min(gpu["total_memory_MiB"], gpu["free_memory_MiB"]) if gpu.get("free_memory_MiB") is not None else gpu["total_memory_MiB"]
+            avail_note = f" from {eff_mib * _MIB * world_size / _GIB:.1f} GiB available VRAM"
+        print(f"kaiLLM: auto-sized --kv-cache-memory-bytes to {kv / _GIB:.2f} GiB{avail_note} "
+              f"(max-model-len {args.max_model_len})", file=sys.stderr)
     effective_max_num_seqs = max(args.max_num_seqs, _consensus_streams(forwarded))
     command = [sys.executable, str(launcher), model,
                "--max-num-seqs", str(effective_max_num_seqs),
@@ -434,6 +640,12 @@ def prepare_serve(args, forwarded):
                "--host", args.host, "--port", str(args.port),
                "--served-model-name", args.served_model_name,
                "--device", device, *forwarded]
+    if getattr(args, "plan", None) is not None and not _has_flag(forwarded, "--plan"):
+        command.extend(["--plan", args.plan])
+    if getattr(args, "activation_quant", None) is not None and not (
+        _has_flag(forwarded, "--activation-quant") or _has_flag(forwarded, "--act")
+    ):
+        command.extend(["--activation-quant", args.activation_quant])
     if ple is not None:
         command.extend(["--ple", ple])
     if stages > 1:

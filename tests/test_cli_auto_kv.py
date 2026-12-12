@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise automatic KV cache sizing for large --max-model-len in kaillm.cli."""
 
+import json
 import os
 from pathlib import Path
 import struct
@@ -50,23 +51,111 @@ def _write_inkling_gguf(path: Path, *, legacy: bool = False, pad_bytes: int = 0)
 
 
 class AutoKvCacheSizingTest(unittest.TestCase):
-    def _prepare(self, argv, gpu):
+    def _prepare_cmd(self, argv, gpu):
         args, forwarded = cli.parser().parse_known_args(argv)
         payload = Path(__file__).resolve().parents[1] / "runtime-source"
         with mock.patch.object(cli, "payload_root", return_value=payload), \
              mock.patch.object(cli, "query_gpu", return_value=gpu), \
              mock.patch.object(cli, "check_host_compiler", return_value=None):
             command, _ = cli.prepare_serve(args, forwarded)
+        return command
+
+    def _prepare(self, argv, gpu):
+        command = self._prepare_cmd(argv, gpu)
         return int(command[command.index("--kv-cache-memory-bytes") + 1])
 
-    def test_default_8k_context_preserves_legacy_kv_defaults(self):
+    def test_default_8k_context_auto_scales_to_available_vram(self):
         with tempfile.TemporaryDirectory() as tmp:
             model = Path(tmp) / "inkling.gguf"
-            _write_inkling_gguf(model, pad_bytes=12 * 1024**3)
+            _write_inkling_gguf(model, pad_bytes=8 * 1024**3)
+            gpu_12g = {"compute_capability": "12.0", "total_memory_MiB": 12288, "free_memory_MiB": 12000, "name": "RTX 5070 12GB"}
+            gpu_3090 = {"compute_capability": "8.6", "total_memory_MiB": 24576, "free_memory_MiB": 24300, "name": "RTX 3090"}
+            gpu_5090 = {"compute_capability": "12.0", "total_memory_MiB": 32768, "free_memory_MiB": 32500, "name": "RTX 5090"}
+            gpu_96g = {"compute_capability": "12.0", "total_memory_MiB": 98304, "free_memory_MiB": 97500, "name": "RTX PRO 6000"}
+
+            kv_12 = self._prepare(["serve", str(model)], gpu_12g)
+            kv_24 = self._prepare(["serve", str(model)], gpu_3090)
+            kv_32 = self._prepare(["serve", str(model)], gpu_5090)
+            kv_96 = self._prepare(["serve", str(model)], gpu_96g)
+
+            # Scales DOWN safely on 12 GB (instead of hardcoded 4 GiB OOM on sm_120!)
+            self.assertGreaterEqual(kv_12, int(1.0 * 2**30))
+            self.assertLessEqual(kv_12, int(2.0 * 2**30))
+            # Scales UP smoothly with available VRAM on 24/32/96 GB cards!
+            self.assertGreater(kv_24, 10 * 2**30)
+            self.assertGreater(kv_32, kv_24 + 6 * 2**30)
+            self.assertGreater(kv_96, 70 * 2**30)
+
+    def test_free_memory_and_gpu_mem_util_cap_auto_kv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "inkling.gguf"
+            _write_inkling_gguf(model, pad_bytes=8 * 1024**3)
+            gpu_busy = {"compute_capability": "8.6", "total_memory_MiB": 24576, "free_memory_MiB": 16384, "name": "RTX 3090"}
+            gpu_idle = {"compute_capability": "8.6", "total_memory_MiB": 24576, "free_memory_MiB": 24576, "name": "RTX 3090"}
+            kv_busy = self._prepare(["serve", str(model)], gpu_busy)
+            kv_idle = self._prepare(["serve", str(model)], gpu_idle)
+            self.assertLess(kv_busy, 6 * 2**30)
+            self.assertGreater(kv_idle, 11 * 2**30)
+            # Explicit --gpu-memory-utilization caps auto-KV budget cleanly
+            kv_capped = self._prepare(["serve", str(model), "--gpu-memory-utilization", "0.60"], gpu_idle)
+            self.assertLess(kv_capped, 5 * 2**30)
+
+    def test_humming_dokidoki_dir_auto_kv_excludes_engram(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "dokidoki-24gb"
+            d.mkdir()
+            cfg = {
+                "architectures": ["Qwen4ExpForConditionalGeneration"],
+                "model_type": "qwen4_exp",
+                "text_config": {
+                    "num_hidden_layers": 40,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "full_attention_interval": 4,
+                    "indexer_head_dim": 128,
+                },
+                "quantization_config": {"quant_method": "humming"},
+            }
+            (d / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            # Write a real safetensors header containing 20 GiB LM weight + 12 GiB CPU-offloaded Engram weight
+            hdr = json.dumps({
+                "model.layers.0.mlp.experts.weight": {"dtype": "U8", "shape": [1], "data_offsets": [0, 20 * 2**30]},
+                "model.layers.1.ple.ple_embedding.ngram_embedding.weight": {
+                    "dtype": "BF16", "shape": [1], "data_offsets": [20 * 2**30, 32 * 2**30]
+                },
+            }).encode("utf-8")
+            shard = d / "model-00001-of-00001.safetensors"
+            with open(shard, "wb") as f:
+                f.write(struct.pack("<Q", len(hdr)))
+                f.write(hdr)
+            os.truncate(shard, 32 * 2**30 + 8 + len(hdr))
+            self.assertEqual(cli._safetensors_vram_weight_bytes(d), 20 * 2**30)
+            gpu_32g = {"compute_capability": "12.0", "total_memory_MiB": 32768, "free_memory_MiB": 32500, "name": "RTX 5090"}
+            kv = self._prepare(["serve", str(d), "--max-model-len", "32768", "--plan", "balanced"], gpu_32g)
+            # 32 GiB - 20*1.08 (=21.6) - 3.0 ≈ 7.1 GiB KV (would have failed if 12 GiB Engram were counted!)
+            self.assertGreaterEqual(kv, 6 * 2**30)
+            self.assertLessEqual(kv, 8 * 2**30)
+
+    def test_cli_forwards_plan_and_act_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "inkling.gguf"
+            _write_inkling_gguf(model, pad_bytes=8 * 1024**3)
             gpu_3090 = {"compute_capability": "8.6", "total_memory_MiB": 24576, "name": "RTX 3090"}
-            gpu_5090 = {"compute_capability": "12.0", "total_memory_MiB": 32768, "name": "RTX 5090"}
-            self.assertEqual(self._prepare(["serve", str(model)], gpu_3090), 2 * 2**30)
-            self.assertEqual(self._prepare(["serve", str(model)], gpu_5090), 4 * 2**30)
+            cmd = self._prepare_cmd(["serve", str(model), "--plan", "balanced", "--act", "i8"], gpu_3090)
+            self.assertEqual(cmd[cmd.index("--plan") + 1], "balanced")
+            self.assertEqual(cmd[cmd.index("--activation-quant") + 1], "i8")
+
+    def test_query_gpu_parses_four_column_free_memory(self):
+        from types import SimpleNamespace
+        resp = SimpleNamespace(stdout="12.0, 97887, 85000, RTX PRO 6000\n")
+        with mock.patch.object(cli.subprocess, "run", return_value=resp):
+            info = cli.query_gpu("0")
+        self.assertEqual(info, {
+            "compute_capability": "12.0",
+            "total_memory_MiB": 97887,
+            "free_memory_MiB": 85000,
+            "name": "RTX PRO 6000",
+        })
 
     def test_large_context_auto_sizes_on_24gb_rtx3090(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -106,10 +195,12 @@ class AutoKvCacheSizingTest(unittest.TestCase):
                 self._prepare(["serve", str(model), "--max-model-len", "131072", "--cpu-fit", "128k"], gpu_16g),
                 2 * 2**30,
             )
-            self.assertEqual(
-                self._prepare(["serve", str(model), "--max-model-len", "131072", "--kv-cache-dtype", "turboquant_k8v4"], gpu_16g),
-                2 * 2**30,
+            kv_tq = self._prepare(
+                ["serve", str(model), "--max-model-len", "131072", "--kv-cache-dtype", "turboquant_k8v4"], gpu_16g
             )
+            # Compressed KV bypasses the BF16 min_kv rejection and auto-sizes cleanly to fit available VRAM (~1.19 GiB)
+            self.assertGreaterEqual(kv_tq, int(1.0 * 2**30))
+            self.assertLessEqual(kv_tq, int(1.5 * 2**30))
 
     def test_dspark_32k_accounts_for_drafter_kv_and_spec_conv(self):
         with tempfile.TemporaryDirectory() as tmp:
