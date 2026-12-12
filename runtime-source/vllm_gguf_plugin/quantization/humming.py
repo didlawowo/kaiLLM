@@ -114,7 +114,8 @@ class GGUFHummingLinear(torch.nn.Module):
     four_row_tuning = None
 
     def __init__(self, layer_config, tensors, *, shape, dtype, compute_config, decode_tuning=None,
-                 two_row_tuning=None, four_row_tuning=None, a_quant: str | None = None):
+                 two_row_tuning=None, four_row_tuning=None, a_quant: str | None = None,
+                 hadamard_block_size: int = 0):
         super().__init__()
         from vllm.utils.humming import create_humming_locks, humming_forward
 
@@ -126,6 +127,7 @@ class GGUFHummingLinear(torch.nn.Module):
         self.two_row_tuning = two_row_tuning
         self.four_row_tuning = four_row_tuning
         self.a_quant = a_quant
+        self.hadamard_block_size = int(hadamard_block_size or 0)
         self._humming_forward = humming_forward
         for name, tensor in tensors.items():
             self.register_buffer(name, tensor)
@@ -147,7 +149,9 @@ class GGUFHummingLinear(torch.nn.Module):
         elif self.four_row_tuning and x.numel() == self.shape[1] * 4:
             tuning = self.four_row_tuning
         x2d = x.reshape(-1, x.shape[-1])
-        if getattr(self, "a_quant", None) == "int8":
+        a_q = getattr(self, "a_quant", None)
+        hbs = getattr(self, "hadamard_block_size", 0) or None
+        if a_q == "int8":
             xq, xs = quantize_int8_rowwise(x2d)
             output = self._humming_forward(
                 self.layer_config,
@@ -160,6 +164,20 @@ class GGUFHummingLinear(torch.nn.Module):
                 compute_config=self.compute_config,
                 tuning_config=tuning,
             )
+        elif a_q in ("humming_int8_tok", "humming_int8_grp", "humming_fp8_tok", "humming_fp8_grp"):
+            # Let Humming's native fused CUDA `may_process_input` perform dynamic token/group quant
+            # (and optional fused Walsh-Hadamard transform) across Ampere, Hopper, and Blackwell!
+            output = self._humming_forward(
+                self.layer_config,
+                inputs=x2d,
+                weight=self.weight,
+                weight_scale=self.weight_scale,
+                zero_point=None,
+                locks=self.locks,
+                compute_config=self.compute_config,
+                tuning_config=tuning,
+                hadamard_block_size=hbs,
+            )
         else:
             output = self._humming_forward(
                 self.layer_config,
@@ -170,6 +188,7 @@ class GGUFHummingLinear(torch.nn.Module):
                 locks=self.locks,
                 compute_config=self.compute_config,
                 tuning_config=tuning,
+                hadamard_block_size=hbs,
             )
         # Humming's output epilogue requires N to be a multiple of eight.
         # Preparation adds zero rows when needed; expose only the GGUF rows.
@@ -293,23 +312,59 @@ def repack_gguf_for_humming(
     from ..inkling.blackwell import trust_me_bro_level
 
     tmb_level = trust_me_bro_level()
-    dense_mode = (
-        os.environ.get("KAILLM_T2_DENSE_MODE", "sym4_i8")
-        if (tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0")
-        else "off"
-    )
-    default_lmhead = "sym4_i8" if tmb_level >= 2 else "sym5_i8"
-    lmhead_mode = (
-        os.environ.get("KAILLM_T2_LMHEAD_MODE", default_lmhead)
-        if (tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0")
-        else "off"
-    )
+    aq_dense = os.environ.get("KAILLM_ACT_QUANT_DENSE", "").strip().lower()
+    aq_lmhead = os.environ.get("KAILLM_ACT_QUANT_LMHEAD", "").strip().lower()
+    if aq_dense:
+        dense_mode = aq_dense
+    else:
+        dense_mode = (
+            os.environ.get("KAILLM_T2_DENSE_MODE", "sym4_i8")
+            if (tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_DENSE", "1") != "0")
+            else "off"
+        )
+    if aq_lmhead:
+        lmhead_mode = aq_lmhead
+    else:
+        default_lmhead = "sym4_i8" if tmb_level >= 2 else "sym5_i8"
+        lmhead_mode = (
+            os.environ.get("KAILLM_T2_LMHEAD_MODE", default_lmhead)
+            if (tmb_level >= 1 and os.environ.get("KAILLM_T2_Q4_LMHEAD", "1") != "0")
+            else "off"
+        )
     qt_i = int(quant_type)
     is_lm_head = "lm_head" in prefix
     mode = lmhead_mode if is_lm_head else dense_mode
     a_quant: str | None = None
 
-    if mode == "sym4_i8" and qt_i in (2, 6, 8, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23):
+    # Weight-precision-preserving symmetric bit widths for GGUF dense activation quantization:
+    # preserves exact bit precision of Q4/IQ4 (4b), Q5 (5b), Q6 (6b), Q8 (8b) without down-quantizing!
+    _PRES_BITS = {
+        2: 4, 3: 4, 12: 4, 20: 4, 23: 4,  # Q4_0, Q4_1, Q4_K, IQ4_NL, IQ4_XS -> uint4
+        6: 5, 7: 5, 13: 5,                 # Q5_0, Q5_1, Q5_K -> uint5
+        14: 6,                             # Q6_K -> uint6
+        8: 8, 9: 8,                        # Q8_0, Q8_1 -> uint8
+        10: 4, 11: 4, 16: 4, 17: 4, 18: 4, 21: 4, 22: 4,  # lower-bit -> uint4 sym
+    }
+    if mode in ("pres_i8_tok", "pres_i8_grp", "pres_fp8_tok", "pres_fp8_grp") and qt_i in _PRES_BITS:
+        tb = _PRES_BITS[qt_i]
+        # Humming FP8 activations require integer weight <= 5 bits (mantissa+2); fall back to INT8 for 6/8-bit weights!
+        is_fp8_req = mode.startswith("pres_fp8") and tb <= 5
+        is_grp = mode.endswith("_grp")
+        hbs = int(os.environ.get("KAILLM_ACT_QUANT_DENSE_HADAMARD", "0") or "0")
+        if qt_i == 8 and tb == 8 and hbs <= 1:
+            packed = repack_gguf(data.detach().cpu().numpy(), qt_i, chunk_rows=chunk_rows)
+            eff_quant_type = qt_i
+        else:
+            packed = repack_gguf_to_sym(
+                data.detach().cpu().numpy(), qt_i, target_bits=tb, chunk_rows=chunk_rows,
+                group_size=32, hadamard_block_size=hbs,
+            )
+            eff_quant_type = {4: 2, 5: 6, 6: 14, 8: 8}[tb]
+        if is_fp8_req:
+            a_quant = "humming_fp8_grp" if is_grp else "humming_fp8_tok"
+        else:
+            a_quant = "humming_int8_grp" if is_grp else "humming_int8_tok"
+    elif mode == "sym4_i8" and qt_i in (2, 6, 8, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23):
         packed = repack_gguf_to_sym(data.detach().cpu().numpy(), qt_i, target_bits=4, chunk_rows=chunk_rows, group_size=32)
         eff_quant_type = 2  # Q4_0 layout (uint4, group_size=32, symmetric)
         a_quant = "int8"
@@ -386,26 +441,54 @@ def _build_humming_layer_from_packed(
             for name, tensor in tensors.items()
         }
 
+    cap = torch.cuda.get_device_capability(device) if device.type == "cuda" else (0, 0)
     use_i8 = (
         a_quant == "int8"
         and packed.zero_points is None
         and packed.bits in (4, 5, 8)
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device) >= (8, 0)
+        and cap >= (8, 0)
     )
-    eff_a_quant = "int8" if use_i8 else None
+    use_hm_aq = (
+        a_quant in ("humming_int8_tok", "humming_int8_grp", "humming_fp8_tok", "humming_fp8_grp")
+        and packed.zero_points is None
+        and packed.bits in (4, 5, 6, 8)
+        and device.type == "cuda"
+        and cap >= (7, 5)
+    )
+    if use_hm_aq and a_quant.startswith("humming_fp8") and (cap < (8, 9) or packed.bits > 5):
+        # Gracefully fall back to INT8 on Ampere (sm_80/86) or >5-bit weights
+        a_quant = "humming_int8_grp" if a_quant.endswith("_grp") else "humming_int8_tok"
+    eff_a_quant = "int8" if use_i8 else (a_quant if use_hm_aq else None)
+    hbs = int(os.environ.get("KAILLM_ACT_QUANT_DENSE_HADAMARD", "0") or "0") if use_hm_aq else 0
+    if hbs > 0 and (packed.shape[1] % hbs != 0 or (hbs & (hbs - 1)) != 0):
+        hbs = 0
 
     weight_schema = HummingWeightSchema(
         b_dtype=f"uint{packed.bits}",
         weight_scale_group_size=packed.group_size,
         has_zero_point=packed.zero_points is not None,
         is_fp_zero_point=packed.zero_points is not None,
+        hadamard_block_size=hbs,
     )
     if use_i8:
         input_schema = HummingInputSchema(
             a_dtype="int8",
             input_quant_mode=InputQuantizationMode.DynamicToken,
         )
+    elif use_hm_aq:
+        a_dt = "float8e4m3" if eff_a_quant.startswith("humming_fp8") else "int8"
+        if eff_a_quant.endswith("_grp"):
+            input_schema = HummingInputSchema(
+                a_dtype=a_dt,
+                input_quant_mode=InputQuantizationMode.DynamicGroup,
+                input_scale_group_size=packed.group_size,
+            )
+        else:
+            input_schema = HummingInputSchema(
+                a_dtype=a_dt,
+                input_quant_mode=InputQuantizationMode.DynamicToken,
+            )
     else:
         # Explicitly disable activation quantization, including Humming defaults.
         input_schema = HummingInputSchema(input_quant_mode=InputQuantizationMode.Disabled)
@@ -428,10 +511,10 @@ def _build_humming_layer_from_packed(
         "use_batch_invariant": envs.VLLM_BATCH_INVARIANT
         or os.environ.get("KAILLM_HUMMING_DETERMINISTIC", "0") == "1",
     }
-    if use_i8:
+    if use_i8 or use_hm_aq:
         return GGUFHummingLinear(
             config, tensors, shape=packed.shape, dtype=dtype, compute_config=json.dumps(policy),
-            a_quant=eff_a_quant,
+            a_quant=eff_a_quant, hadamard_block_size=hbs,
         )
     layer = GGUFHummingLinear(
         config, tensors, shape=packed.shape, dtype=dtype, compute_config=json.dumps(policy),

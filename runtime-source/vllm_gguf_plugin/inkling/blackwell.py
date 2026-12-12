@@ -27,7 +27,7 @@ import torch
 
 ENV = "KAILLM_INKLING_BLACKWELL_FAST"
 TARGET = (12, 0)
-TARGETS = frozenset(((7, 5), (8, 6), (12, 0), (12, 1)))
+TARGETS = frozenset(((7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)))
 # Turing sm_75 GPUs based on TU116 / TU117 lack Tensor Cores (any mma.sync / wmma PTX traps with illegal instruction).
 _NO_TC_TURING_RE = re.compile(
     r"\b(?:GTX\s*16\d\d|T[456]00|T550|T1000|T1200|T2000|MX[45]50|30HX)\b",
@@ -138,12 +138,12 @@ def has_tensor_cores(t) -> bool:
 
 
 def is_ampere(t) -> bool:
-    """True on Ampere sm_86 GPUs (e.g. RTX 3080: 68 SMs, 5 MiB L2, 760 GB/s GDDR6X, 10 GiB VRAM)."""
+    """True on Ampere sm_80/sm_86 GPUs (e.g. A100, RTX 3080, RTX 3090)."""
     idx = _device_index(t)
     if idx is None:
         return False
     cap = _capability(idx)
-    return cap == (8, 6)
+    return cap in ((8, 0), (8, 6))
 
 
 def is_gb10(t) -> bool:

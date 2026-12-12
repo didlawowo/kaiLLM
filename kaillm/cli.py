@@ -369,7 +369,7 @@ def parser():
     serve.add_argument("--tensor-parallel-size", type=int, default=1,
                        help="Number of GPUs to shard model weights across")
     serve.add_argument("--dry-run", action="store_true", help="Prepare a command without starting the runtime")
-    serve.add_argument("--compute-capability", choices=("7.5", "8.6", "12.0", "12.1"), help=argparse.SUPPRESS)
+    serve.add_argument("--compute-capability", choices=("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0", "12.1"), help=argparse.SUPPRESS)
     return result
 
 
@@ -396,8 +396,8 @@ def prepare_serve(args, forwarded):
         raise ValueError("Select at least one distinct CUDA device per parallel worker")
     gpu = None if args.compute_capability else query_gpu(device)
     capability = args.compute_capability or gpu["compute_capability"]
-    if capability not in ("7.5", "8.6", "12.0", "12.1"):
-        raise ValueError("Supported CUDA compute capabilities are 7.5, 8.6, 12.0 and 12.1")
+    if capability not in ("7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0", "12.1"):
+        raise ValueError("Supported CUDA compute capabilities are 7.5, 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 and 12.1")
     # DSpine adds a 1.5 GB drafter. On GPUs with 16 GB or less, a 1 GiB KV cache (8,192 tokens for one sequence) and
     # 512-token prefill chunks keep the server within the GPU's memory: beyond it, decoding gets about 4x slower.
     small_dspine = any(a == "--dspine" or a.startswith("--dspine=") for a in forwarded) and (

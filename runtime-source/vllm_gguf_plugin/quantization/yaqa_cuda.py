@@ -122,6 +122,7 @@ def build_cuda_library(source, contract, stem, architecture=None):
                         cuda_home / "lib",
                         cuda_home / "lib64",
                         cuda_home / "targets" / f"{machine}-linux" / "lib",
+                        cuda_home / "targets" / "sbsa-linux" / "lib",
                     ]
                     runtime = next(
                         (

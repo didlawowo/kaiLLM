@@ -31,8 +31,12 @@ from . import blackwell
 from .moe_triton import (
     grouped_moe_triton,
     grouped_moe_triton_fp8,
+    grouped_moe_triton_fp8_blk128,
     grouped_moe_triton_i8,
+    grouped_moe_triton_i8_blk128,
+    quantize_fp8_blk128,
     quantize_fp8_rowwise,
+    quantize_i8_blk128,
     quantize_i8_rowwise,
 )
 
@@ -406,6 +410,12 @@ def default_expert_chunk(device: torch.device, E: int, *, rows: int = 2304, cols
         return min(E, 8)
     if 0 < l2_mb <= 32.0:
         return min(E, 4)
+    if use_fp8 and total_gb >= 22.0:
+        # Size 1-byte INT8/FP8 expert chunk dynamically to fill ~75% of L2 (e.g. Qwen4: 1-2 MiB/expert -> ec=32..64).
+        e_bytes = max(rows * cols, 1)
+        l2_budget = int((l2_mb if l2_mb > 0 else 64.0) * 0.75 * (1024 ** 2))
+        raw_ec = max(16, min(64, l2_budget // e_bytes))
+        return min(E, 1 << (raw_ec.bit_length() - 1))
     return min(E, 16 if (total_gb >= 22.0 and (l2_mb == 0 or l2_mb >= 72.0)) else 8)
 
 
@@ -629,33 +639,33 @@ def run_nvfp4_moe_lut(x: torch.Tensor, w: torch.Tensor, ids32: torch.Tensor, slo
     return out
 
 
-_MOE_FP8_SCALE_CACHE: dict[tuple[int, int, int, int, int, int], float] = {}
-_MOE_I8_SCALE_CACHE: dict[tuple[int, int, int, int, int, int], torch.Tensor] = {}
+_MOE_FP8_SCALE_CACHE: dict[tuple[int, int, int, int, int, int], tuple[int, float]] = {}
+_MOE_I8_SCALE_CACHE: dict[tuple[int, int, int, int, int, int], tuple[int, torch.Tensor]] = {}
 
 
 def _cached_fp8_prescale(w: torch.Tensor, qt: int, rows: int, cols: int) -> float:
-    if not isinstance(w, torch.nn.Parameter):
-        return compute_fp8_prescale(w, qt, rows, cols)
+    # Works for BOTH nn.Parameter and registered buffer tensors (e.g. Qwen4GGUFExperts)!
     key = (w.device.index or 0, w.data_ptr(), int(w.numel()), qt, rows, cols)
+    ver = int(getattr(w, "_version", 0))
     cached = _MOE_FP8_SCALE_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] == ver:
+        return cached[1]
     val = compute_fp8_prescale(w, qt, rows, cols)
-    if len(_MOE_FP8_SCALE_CACHE) < 512 and not torch.cuda.is_current_stream_capturing():
-        _MOE_FP8_SCALE_CACHE[key] = val
+    if len(_MOE_FP8_SCALE_CACHE) < 1024 and not torch.cuda.is_current_stream_capturing():
+        _MOE_FP8_SCALE_CACHE[key] = (ver, val)
     return val
 
 
 def _cached_i8_row_scales(w: torch.Tensor, qt: int, rows: int, cols: int) -> torch.Tensor:
-    if not isinstance(w, torch.nn.Parameter):
-        return compute_i8_row_scales(w, qt, rows, cols)
+    # Works for BOTH nn.Parameter and registered buffer tensors (e.g. Qwen4GGUFExperts)!
     key = (w.device.index or 0, w.data_ptr(), int(w.numel()), qt, rows, cols)
+    ver = int(getattr(w, "_version", 0))
     cached = _MOE_I8_SCALE_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] == ver:
+        return cached[1]
     val = compute_i8_row_scales(w, qt, rows, cols)
-    if len(_MOE_I8_SCALE_CACHE) < 512 and not torch.cuda.is_current_stream_capturing():
-        _MOE_I8_SCALE_CACHE[key] = val
+    if len(_MOE_I8_SCALE_CACHE) < 1024 and not torch.cuda.is_current_stream_capturing():
+        _MOE_I8_SCALE_CACHE[key] = (ver, val)
     return val
 
 
@@ -673,17 +683,25 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
     qt = int(quant_type)
     is_turing = blackwell.is_turing(dev)
 
-    if R <= 512:
+    aq_moe_mode = os.environ.get("KAILLM_ACT_QUANT_MOE", "").strip().lower()
+    aq_min_r = int(os.environ.get("KAILLM_ACT_QUANT_MOE_MIN_R", "2048"))
+    decode_max_r = min(512, aq_min_r - 1) if aq_moe_mode and aq_moe_mode != "off" else 512
+
+    if R <= decode_max_r:
         if x.dtype in (torch.bfloat16, torch.float16):
             xin = x if x.is_contiguous() else x.contiguous()
         else:
             xin = x.to(torch.float16 if is_turing else torch.bfloat16).contiguous()
         sfx = "_f16" if xin.dtype == torch.float16 else ""
-        dp4a_cap = (
-            _TURING_DP4A_MAX_R.get(qt, 0)
-            if is_turing
-            else (_AMPERE_3090_DP4A_MAX_R.get(qt, 0) if (blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80) else 0)
-        )
+        dp4a_override = os.environ.get("KAILLM_ACT_QUANT_MOE_DP4A_MAX_R")
+        if dp4a_override is not None and dp4a_override.strip() != "":
+            dp4a_cap = int(dp4a_override)
+        else:
+            dp4a_cap = (
+                _TURING_DP4A_MAX_R.get(qt, 0)
+                if is_turing
+                else (_AMPERE_3090_DP4A_MAX_R.get(qt, 0) if (blackwell.is_ampere(dev) and blackwell.sm_count(dev) >= 80) else 0)
+            )
         if (
             out is None
             and dp4a_cap > 0
@@ -773,24 +791,59 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
     perm, offs = sort_tokens_by_expert(ids32, E)
     perm32 = perm.to(torch.int32)
     is_amp = blackwell.is_ampere(dev)
+    cap = torch.cuda.get_device_capability(dev)
     tmb = blackwell.trust_me_bro_level()
-    use_fp8 = (
-        tmb >= 1
-        and not is_amp
-        and not is_turing
-        and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
-        and R >= 2048
-    )
-    use_i8 = (
-        tmb >= 1
-        and is_amp
-        and os.environ.get("KAILLM_T2_I8_MOE", "1") != "0"
-        and R >= 2048
-    )
+    use_fp8_blk128 = False
+    use_i8_blk128 = False
+    if aq_moe_mode == "fp8_blk128" and cap >= (8, 9) and R >= aq_min_r:
+        use_fp8 = True
+        use_fp8_blk128 = True
+        use_i8 = False
+    elif aq_moe_mode == "fp8_row" and cap >= (8, 9) and R >= aq_min_r:
+        use_fp8 = True
+        use_i8 = False
+    elif aq_moe_mode == "fp8_hybrid" and cap >= (8, 9) and R >= aq_min_r:
+        # Hybrid: pure row-wise FP8 on gate_up (shared=True, K=2048 -> full TC peak), blk128 on sparse down (shared=False)
+        use_fp8 = True
+        use_fp8_blk128 = (not shared)
+        use_i8 = False
+    elif aq_moe_mode == "i8_blk128" and cap >= (8, 0) and R >= aq_min_r:
+        use_fp8 = False
+        use_i8 = True
+        use_i8_blk128 = True
+    elif aq_moe_mode == "i8_row" and cap >= (8, 0) and R >= aq_min_r:
+        use_fp8 = False
+        use_i8 = True
+    elif aq_moe_mode == "i8_hybrid" and cap >= (8, 0) and R >= aq_min_r:
+        # Hybrid: pure row-wise INT8 on gate_up (shared=True -> full TC peak), blk128 on sparse down (shared=False)
+        use_fp8 = False
+        use_i8 = True
+        use_i8_blk128 = (not shared)
+    elif aq_moe_mode in ("fp8_blk128", "fp8_row", "fp8_hybrid") and cap >= (8, 0) and cap < (8, 9) and R >= aq_min_r:
+        # Automatic Ampere graceful fallback from FP8 -> INT8!
+        use_fp8 = False
+        use_i8 = True
+        use_i8_blk128 = (aq_moe_mode == "fp8_blk128") or (aq_moe_mode == "fp8_hybrid" and not shared)
+    else:
+        use_fp8 = (
+            tmb >= 1
+            and not is_amp
+            and not is_turing
+            and os.environ.get("KAILLM_T2_FP8_MOE", "1") != "0"
+            and R >= 2048
+        )
+        use_i8 = (
+            tmb >= 1
+            and is_amp
+            and os.environ.get("KAILLM_T2_I8_MOE", "1") != "0"
+            and R >= 2048
+        )
     if not use_fp8 and not use_i8 and shared and R >= 16384 and is_amp and blackwell.sm_count(dev) >= 80:
         bm = 128
     elif not use_fp8 and not use_i8 and not blackwell.has_tensor_cores(dev) and R >= 2048:
         bm = 64
+    elif R < 1024:
+        bm = 16
     else:
         bm = 64 if R >= 8192 else 32
     e_chunk = default_expert_chunk(dev, E, rows=rows, cols=cols, use_fp8=(use_fp8 or use_i8))
@@ -807,13 +860,13 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
             pre_scale = float(fp8_prescale)
         else:
             pre_scale = _cached_fp8_prescale(w, qt, rows, cols)
-        x_fp8, x_scale = quantize_fp8_rowwise(x)
+        x_fp8, x_scale = quantize_fp8_blk128(x) if use_fp8_blk128 else quantize_fp8_rowwise(x)
         w_buf_full = get_fp8_workspace(dev, e_chunk, rows, cols)
         suffix = "decode_fp8_chunk"
     elif use_i8:
         pre_scale = 1.0
         row_inv = i8_row_inv_scale if i8_row_inv_scale is not None else _cached_i8_row_scales(w, qt, rows, cols)
-        x_i8, x_scale = quantize_i8_rowwise(x)
+        x_i8, x_scale = quantize_i8_blk128(x) if use_i8_blk128 else quantize_i8_rowwise(x)
         w_buf_full = get_i8_workspace(dev, e_chunk, rows, cols)
         suffix = "decode_i8_chunk"
     else:
@@ -859,13 +912,15 @@ def run_iq_moe_cuda(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor,
             raise RuntimeError(f"gguf_{suffix}({qt}) failed: cuda error {rc}")
 
         if use_fp8:
-            grouped_moe_triton_fp8(
+            fn_fp8 = grouped_moe_triton_fp8_blk128 if use_fp8_blk128 else grouped_moe_triton_fp8
+            fn_fp8(
                 x, w_chunk, perm32, t0, t1, te,
                 top_k=k, shared_x=shared, x_is_sorted=False, scatter_y=True,
                 scalar_scale=1.0 / pre_scale, bm=bm, out=out, x_fp8=x_fp8, x_scale=x_scale,
             )
         elif use_i8:
-            grouped_moe_triton_i8(
+            fn_i8 = grouped_moe_triton_i8_blk128 if use_i8_blk128 else grouped_moe_triton_i8
+            fn_i8(
                 x, w_chunk, row_inv[e_start:e_start + e_count], perm32, t0, t1, te,
                 top_k=k, shared_x=shared, x_is_sorted=False, scatter_y=True,
                 scalar_scale=1.0, bm=bm, out=out, x_i8=x_i8, x_scale=x_scale,

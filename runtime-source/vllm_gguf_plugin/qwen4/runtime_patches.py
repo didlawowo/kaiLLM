@@ -322,7 +322,33 @@ def _patch_quant_embed_and_hc_dtype() -> None:
 
         @wraps(orig_causal_load)
         def causal_load_weights(self, weights):
-            loaded = orig_causal_load(self, weights)
+            captured_bias = []
+
+            def _filter_output_bias():
+                for name, tensor in weights:
+                    if name == "lm_head.bias":
+                        captured_bias.append(tensor)
+                        continue
+                    yield name, tensor
+
+            loaded = orig_causal_load(self, _filter_output_bias())
+            if captured_bias and hasattr(self, "lm_head"):
+                first_param = next(self.lm_head.parameters(), None)
+                dev = first_param.device if first_param is not None else torch.device("cpu")
+                dtype = getattr(self.config, "dtype", None) or getattr(
+                    getattr(self, "model_config", None), "dtype", torch.bfloat16
+                )
+                if not isinstance(dtype, torch.dtype):
+                    dtype = torch.bfloat16
+                bias_t = captured_bias[-1].to(device=dev, dtype=dtype).contiguous()
+                self.lm_head.register_buffer("_kaillm_output_bias", bias_t, persistent=False)
+                loaded.add("lm_head.bias")
+                logger.info(
+                    "Loaded optional Qwen4 GGUF output.bias (%d elems, %s, nonzero=%d)",
+                    int(bias_t.numel()),
+                    str(bias_t.dtype),
+                    int((bias_t != 0).sum().item()),
+                )
             text_cfg = (
                 self.config.get_text_config()
                 if hasattr(self.config, "get_text_config")
@@ -412,6 +438,17 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                 model_mod.ParallelLMHead = orig_lm
             self._kaillm_vllm_config = vllm_config
             return result
+
+        orig_compute_logits = getattr(model_mod.Qwen4ExpForCausalLM, "compute_logits", None)
+        if orig_compute_logits is not None:
+            @wraps(orig_compute_logits)
+            def compute_logits_with_bias(self, hidden_states):
+                bias = getattr(getattr(self, "lm_head", None), "_kaillm_output_bias", None)
+                if bias is not None:
+                    return self.logits_processor(self.lm_head, hidden_states, embedding_bias=bias)
+                return orig_compute_logits(self, hidden_states)
+
+            model_mod.Qwen4ExpForCausalLM.compute_logits = compute_logits_with_bias
 
         model_mod.Qwen4ExpSparseMoeBlock.__init__ = moe_init
         model_mod.Qwen4ExpDecoderLayer.__init__ = layer_init

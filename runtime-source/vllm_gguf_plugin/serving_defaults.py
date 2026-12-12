@@ -97,10 +97,18 @@ def _shards(path):
 
 
 def inspect(model):
-    """Validate a local GGUF target and derive its serving defaults from the header."""
-    result = {"architecture": None, "mtp_layers": 0, "speculation": "ngram",
+    """Validate a local GGUF or Humming target and derive its serving defaults."""
+    result = {"architecture": None, "format": "gguf", "humming": False,
+              "mtp_layers": 0, "speculation": "ngram",
               "tokenizer": LFM3_TOKENIZER, "environment": {}, "itq": False}
     path = Path(str(model)).expanduser()
+    if path.is_dir():
+        from .act_quant import inspect_humming_dir
+
+        humming_family = inspect_humming_dir(path)
+        if humming_family is not None:
+            return humming_family
+        return result
     if not path.is_file():
         return result
     metadata, names = read_header(path)

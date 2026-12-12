@@ -990,6 +990,7 @@ itq_moe_qwen4_post_swiglu_prep_kernel(
     float* __restrict__ out_s,
     int R) {
   __shared__ float sm[1024];
+  __shared__ float sm_max[2];
 
   const int r = blockIdx.x;
   const int warp = threadIdx.x >> 5;  // 0..3
@@ -1019,23 +1020,52 @@ itq_moe_qwen4_post_swiglu_prep_kernel(
   }
   __syncthreads();
 
-  if (warp >= 2) return;
+  if constexpr (OUT_MODE != 3) {
+    if (warp >= 2) return;
+  }
 
   const int e0_dn = warp * 256 + lane * 8;
-  const uint2 su8 = *reinterpret_cast<const uint2*>(su_dn + e0_dn);
-
   float h[8];
+  if (warp < 2) {
+    const uint2 su8 = *reinterpret_cast<const uint2*>(su_dn + e0_dn);
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int c = e0_dn + i;
-    const float g = sm[c];
-    const float u = sm[c + 512];
-    const float act = round_bf16_f32_h((g / (1.0f + expf(-g))) * u);
-    h[i] = act * float(int8_t(((i < 4 ? su8.x : su8.y) >> (8 * (i & 3))) & 0xffu));
+    for (int i = 0; i < 8; ++i) {
+      const int c = e0_dn + i;
+      const float g = sm[c];
+      const float u = sm[c + 512];
+      const float act = round_bf16_f32_h((g / (1.0f + expf(-g))) * u);
+      h[i] = act * float(int8_t(((i < 4 ? su8.x : su8.y) >> (8 * (i & 3))) & 0xffu));
+    }
+    fwht256_regs8_h(h);
   }
-  fwht256_regs8_h(h);
 
-  if constexpr (OUT_MODE == 0) {
+  if constexpr (OUT_MODE == 3) {
+    // Fused single-pass per-row INT8 (512 elems across warps 0 & 1, zero BF16 staging!)
+    if (warp < 2) {
+      float amax = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(h[i]));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+      if (lane == 0) sm_max[warp] = amax;
+    }
+    __syncthreads();
+    if (warp >= 2) return;
+    const float amax = fmaxf(sm_max[0], sm_max[1]);
+    const float sc = amax > 0.f ? amax / 127.f : 1.f;
+    const float inv_sc = 1.f / sc;
+    unsigned w0 = 0u, w1 = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      w0 |= (unsigned(__float2int_rn(h[i] * inv_sc)) & 0xffu) << (8 * i);
+      w1 |= (unsigned(__float2int_rn(h[i + 4] * inv_sc)) & 0xffu) << (8 * i);
+    }
+    *reinterpret_cast<uint2*>(reinterpret_cast<int8_t*>(out_q) + size_t(r) * 512 + e0_dn) = make_uint2(w0, w1);
+    if (warp == 0 && lane == 0) out_s[r] = sc * 0.0625f;
+  } else if constexpr (OUT_MODE == 0) {
     // 4 lanes x 8 elems = 32 elems per quantization group
     float amax = 0.f;
 #pragma unroll
@@ -1344,6 +1374,9 @@ extern "C" int itq_moe_qwen4_post_swiglu_prep(
                     yp, svp, posp, idp, sup, out_q, sp, R);
   if (out_mode == 2)
     return launch_k(itq_moe_qwen4_post_swiglu_prep_kernel<2>, dim3(R), dim3(128), 0, stream,
+                    yp, svp, posp, idp, sup, out_q, sp, R);
+  if (out_mode == 3)
+    return launch_k(itq_moe_qwen4_post_swiglu_prep_kernel<3>, dim3(R), dim3(128), 0, stream,
                     yp, svp, posp, idp, sup, out_q, sp, R);
   return int(cudaErrorInvalidValue);
 }
