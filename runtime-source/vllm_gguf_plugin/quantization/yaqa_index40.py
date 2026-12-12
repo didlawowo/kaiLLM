@@ -3,6 +3,7 @@
 
 import copy
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -72,7 +73,7 @@ def load():
     identity = build()
     key = identity["library"]
     if key not in _LIBRARIES:
-        library = ctypes.CDLL(key)
+        library = load_shared_library(key)
         launch = library.yaqa_index40_register_mma_run
         launch.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 8 + [ctypes.c_void_p]
         launch.restype = ctypes.c_int

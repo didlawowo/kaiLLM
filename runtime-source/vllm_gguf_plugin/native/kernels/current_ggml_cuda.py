@@ -17,6 +17,7 @@ and shared backend from those paths; rebuild after changing llama.cpp.
 
 import argparse
 import ctypes
+from ...native.platform_compat import load_shared_library
 import os
 import platform
 import subprocess
@@ -104,7 +105,7 @@ def _library():
     path = _paths()[3]
     if not path.is_file():
         raise FileNotFoundError(f"Build the current GGML bridge first: {path}")
-    library = ctypes.CDLL(str(path))
+    library = load_shared_library(str(path))
     library.current_ggml_error.restype = ctypes.c_char_p
     library.current_ggml_create.argtypes = [
         ctypes.c_void_p,

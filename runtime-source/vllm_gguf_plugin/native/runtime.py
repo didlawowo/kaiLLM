@@ -7,6 +7,7 @@ never install those adapters.
 """
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import logging
 import os
 from functools import wraps
@@ -218,7 +219,7 @@ def activate_for_model(vllm_config, model_config):
 
     _configure_environment(bundle, profile["features"])
     for path in bundle["preloads"]:
-        _preloaded.append(ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL))
+        _preloaded.append(load_shared_library(path, mode=ctypes.RTLD_GLOBAL))
 
     from .kernels.current_ggml_attention import install_native_attention
     from .kernels.current_ggml_attention_batch import library_provenance

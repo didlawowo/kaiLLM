@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from . import serving_defaults, serving_policy as policy
+from .native.platform_compat import exec_or_run
 
 
 def positive(value):
@@ -487,7 +488,7 @@ def main(argv=None):
             "target_scope": selected["target_scope"], "runtime_started": False,
         }, indent=2))
         return
-    os.execve(prepared["command"][0], prepared["command"], prepared["environment"])
+    raise SystemExit(exec_or_run(prepared["command"], prepared["environment"]))
 
 
 if __name__ == "__main__":

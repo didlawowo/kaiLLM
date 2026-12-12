@@ -9,6 +9,7 @@ or base attention files are changed; the caller opts into this operator.
 
 import argparse
 import ctypes
+from ...native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -131,7 +132,7 @@ def build():
 
 @lru_cache(maxsize=1)
 def _library():
-    lib = ctypes.CDLL(library_provenance()["path"])
+    lib = load_shared_library(library_provenance()["path"])
     lib.current_attention_error.restype = ctypes.c_char_p
     lib.current_attention_batch_run.argtypes = (
         [ctypes.c_void_p] * 6

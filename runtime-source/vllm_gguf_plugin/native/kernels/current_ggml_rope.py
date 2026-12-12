@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+from ...native.platform_compat import load_shared_library
 import json
 import os
 import shlex
@@ -56,7 +57,7 @@ def build():
 
 @lru_cache(maxsize=1)
 def _library():
-    library = ctypes.CDLL(str(library_path()))
+    library = load_shared_library(str(library_path()))
     library.current_norm_error.restype = ctypes.c_char_p
     library.current_norm_prepare.argtypes = [ctypes.c_int]
     library.current_norm_prepare.restype = ctypes.c_int

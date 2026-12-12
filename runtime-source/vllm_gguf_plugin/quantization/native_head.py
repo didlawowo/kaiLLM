@@ -2,6 +2,7 @@
 """Opt-in, pinned GGML Q5_K vocabulary head over the original GGUF bytes."""
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import json
 import logging
@@ -210,7 +211,7 @@ def native_head_mma_library_identity():
 
 @lru_cache(maxsize=4)
 def _library(path):
-    lib = ctypes.CDLL(path)
+    lib = load_shared_library(path)
     lib.current_direct_error.restype = ctypes.c_char_p
     lib.current_direct_prepare.argtypes = [ctypes.c_int]
     lib.current_direct_prepare.restype = ctypes.c_int
@@ -239,7 +240,7 @@ def _channels_library(path):
 
 @lru_cache(maxsize=4)
 def _mma_library(path):
-    lib = ctypes.CDLL(path)
+    lib = load_shared_library(path)
     lib.current_direct_error.restype = ctypes.c_char_p
     lib.current_direct_prepare.argtypes = [ctypes.c_int]
     lib.current_direct_prepare.restype = ctypes.c_int

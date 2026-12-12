@@ -15,10 +15,12 @@ COUNTER = struct.Struct('<Q')
 DRAFT_FIELDS = ('proposals', 'completed_proposals', 'graph_replays', 'eager_steps', 'unclassified_steps')
 
 
+from .native.platform_compat import load_cuda_driver
+
 def physical_gpu_uuid(device):
     import torch
     ordinal = torch.cuda.current_device() if device.index is None else device.index
-    driver = ctypes.CDLL('libcuda.so.1')
+    driver = load_cuda_driver()
     handle = ctypes.c_int()
     value = (ctypes.c_ubyte * 16)()
     get_uuid = getattr(driver, 'cuDeviceGetUuid_v2', None) or driver.cuDeviceGetUuid

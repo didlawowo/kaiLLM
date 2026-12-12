@@ -11,6 +11,7 @@ excludes packaged serving support.
 
 import argparse
 import ctypes
+from ...native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -75,7 +76,7 @@ def build():
 
 @lru_cache(maxsize=1)
 def _library():
-    lib = ctypes.CDLL(str(library_path()))
+    lib = load_shared_library(str(library_path()))
     lib.native_order_gdn_run.argtypes = (
         [ctypes.c_void_p] * 8 + [ctypes.c_int] * 2 + [ctypes.c_size_t]
     )

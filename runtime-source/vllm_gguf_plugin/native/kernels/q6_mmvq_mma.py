@@ -13,6 +13,7 @@ Build against the same local GGML library/compiler as current_ggml_direct:
 
 import argparse
 import ctypes
+from ...native.platform_compat import load_shared_library
 import json
 import os
 import shlex
@@ -66,7 +67,7 @@ def build():
 
 @lru_cache(maxsize=1)
 def _library():
-    lib = ctypes.CDLL(str(_library_path()))
+    lib = load_shared_library(str(_library_path()))
     lib.q6_mma_error.restype = ctypes.c_char_p
     lib.q6_mma_prepare.argtypes = [ctypes.c_int]
     lib.q6_mma_prepare.restype = ctypes.c_int

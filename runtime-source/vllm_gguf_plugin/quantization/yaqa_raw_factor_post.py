@@ -7,6 +7,7 @@ unsupported inputs retain the original individual core and postprocessor.
 """
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -118,7 +119,7 @@ def _binding(bit, library):
     for name, digest in POST_PINS.items():
         if sha(root / name) != digest:
             raise ValueError("Qualified existing grouped post source differs")
-    native = ctypes.CDLL(str(library))
+    native = load_shared_library(str(library))
     call = getattr(native, "yaqa_k" + str(bit) + "_tile_rows_raw")
     call.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 7 + [ctypes.c_void_p]
     call.restype = ctypes.c_int

@@ -8,6 +8,7 @@ compiler flags. This is an experimental helper, not a serving default.
 
 import argparse
 import ctypes
+from ...native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -76,7 +77,7 @@ def build():
 
 @lru_cache(maxsize=1)
 def _library():
-    lib = ctypes.CDLL(str(library_path()))
+    lib = load_shared_library(str(library_path()))
     lib.native_postconv_run.argtypes = (
         [ctypes.c_void_p] * 10
         + [ctypes.c_int64] * 6

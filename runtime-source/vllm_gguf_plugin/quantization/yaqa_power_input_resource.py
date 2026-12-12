@@ -6,6 +6,7 @@ uses tensor metadata and the explicit graph phase, never per-token CC/hash/env.
 """
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import json
 import os
@@ -129,7 +130,7 @@ def prepare_body_layer(layer):
     if key not in _BINDINGS:
         old_metadata = old_path.with_name("identity.json")
         legacy_metadata(str(old_path))
-        library = ctypes.CDLL(identity["library"])
+        library = load_shared_library(identity["library"])
         call = library.power_hadamard_large_threads_run
         call.argtypes = (
             [ctypes.c_void_p] * 4

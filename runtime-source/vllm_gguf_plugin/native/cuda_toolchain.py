@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -14,6 +13,8 @@ import subprocess
 import tempfile
 from functools import lru_cache
 from pathlib import Path
+
+from .platform_compat import IS_WINDOWS, cache_root as _cache_root, exclusive_file_lock
 
 CONTRACT = "stock-first-rsqrt-declaration-probe-v1"
 PROBE = """#include <cuda_runtime.h>
@@ -173,8 +174,24 @@ def select_cuda_headers(nvcc, cuda_home):
     # determine where nvcc finds its profile and device compiler tools.
     nvcc, cuda_home = Path(nvcc).absolute(), Path(cuda_home).resolve()
     include = cuda_home / "include"
+    if IS_WINDOWS:
+        # Windows MSVC does not suffer from the Linux glibc 2.43 rsqrtf noexcept mismatch.
+        return {
+            "identity": {
+                "contract": CONTRACT,
+                "fingerprint": "windows-stock",
+                "strategy": "stock",
+                "headers_sha256": None,
+                "patched_math_sha256": None,
+            },
+            "include_directory": str(include),
+            "metadata_file": None,
+            "inputs": {"contract": CONTRACT, "platform": "win32"},
+            "dependencies": {},
+            "probes": [],
+        }
     compiler = compiler_identity(nvcc)
-    cache_root = Path(os.getenv("XDG_CACHE_HOME", str(Path.home() / ".cache")))
+    cache_root = _cache_root()
     root = cache_root / "vllm_gguf_plugin/cuda_header_probe"
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="dependencies-", dir=root) as temporary:
@@ -190,81 +207,79 @@ def select_cuda_headers(nvcc, cuda_home):
     key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     cache = root / key
     cache.mkdir(exist_ok=True)
-    with (cache / "probe.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        manifest = cache / "choice.json"
-        if manifest.exists():
-            saved = json.loads(manifest.read_text())
-            selected = Path(saved["include_directory"])
-            if selected.is_dir() and (
-                saved["identity"]["strategy"] == "stock"
-                or digest(selected / "crt/math_functions.h")
-                == saved["identity"]["patched_math_sha256"]
-            ):
-                return saved
-            # Only our regenerable private tree is removed; symlinks are never
-            # followed into the installed toolkit.
-            if selected == cache / "include":
-                if selected.is_symlink():
-                    selected.unlink()
-                elif selected.exists():
-                    shutil.rmtree(selected)
-            manifest.unlink()
-        stock, stock_record = compile_probe(nvcc, include, cache, "stock")
-        strategy, chosen, patched_hash = "stock", include, None
-        proof = [stock_record]
-        if stock.returncode:
-            diagnostic = (stock.stdout + stock.stderr).lower()
-            if "rsqrt" not in diagnostic or not (
-                "exception" in diagnostic or "noexcept" in diagnostic
-            ):
-                raise RuntimeError(
-                    "Stock CUDA declaration probe failed for another reason; "
-                    f"see {cache / 'stock.log'}"
-                )
-            math_source = include / "crt/math_functions.h"
-            patched, count = patched_declarations(math_source.read_text())
-            chosen = cache / "include"
-            if chosen.exists():
-                if chosen.is_symlink():
-                    chosen.unlink()
-                else:
-                    shutil.rmtree(chosen)
-            link_headers(include, chosen)
-            header = chosen / "crt/math_functions.h"
-            if not header.parent.resolve().is_relative_to(chosen.resolve()):
-                raise RuntimeError(
-                    "Refusing to write outside the private CUDA-header overlay"
-                )
-            header.unlink()
-            header.write_text(patched)
-            patched_hash = digest(header)
-            checked, patched_record = compile_probe(nvcc, chosen, cache, "noexcept")
-            proof.append(patched_record)
-            if checked.returncode:
-                raise RuntimeError(
-                    "Private CUDA declaration repair did not compile; "
-                    f"see {cache / 'noexcept.log'}"
-                )
-            strategy = "rsqrt-noexcept"
-        identity = {
-            "contract": CONTRACT,
-            "fingerprint": key,
-            "strategy": strategy,
-            "headers_sha256": headers_hash,
-            "patched_math_sha256": patched_hash,
-        }
-        result = {
-            "identity": identity,
-            "include_directory": str(chosen),
-            "metadata_file": str(manifest),
-            "inputs": inputs,
-            "dependencies": dependencies,
-            "probes": proof,
-        }
-        if strategy != "stock":
-            result["patched_declarations"] = count
-        temporary = manifest.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(result, indent=2) + "\n")
-        temporary.replace(manifest)
-        return result
+    with (cache / "probe.lock").open("a+") as lock:
+        with exclusive_file_lock(lock):
+            manifest = cache / "choice.json"
+            if manifest.exists():
+                saved = json.loads(manifest.read_text())
+                selected = Path(saved["include_directory"])
+                if selected.is_dir() and (
+                    saved["identity"]["strategy"] == "stock"
+                    or digest(selected / "crt/math_functions.h")
+                    == saved["identity"]["patched_math_sha256"]
+                ):
+                    return saved
+                if selected == cache / "include":
+                    if selected.is_symlink():
+                        selected.unlink()
+                    elif selected.exists():
+                        shutil.rmtree(selected)
+                manifest.unlink()
+            stock, stock_record = compile_probe(nvcc, include, cache, "stock")
+            strategy, chosen, patched_hash = "stock", include, None
+            proof = [stock_record]
+            if stock.returncode:
+                diagnostic = (stock.stdout + stock.stderr).lower()
+                if "rsqrt" not in diagnostic or not (
+                    "exception" in diagnostic or "noexcept" in diagnostic
+                ):
+                    raise RuntimeError(
+                        "Stock CUDA declaration probe failed for another reason; "
+                        f"see {cache / 'stock.log'}"
+                    )
+                math_source = include / "crt/math_functions.h"
+                patched, count = patched_declarations(math_source.read_text())
+                chosen = cache / "include"
+                if chosen.exists():
+                    if chosen.is_symlink():
+                        chosen.unlink()
+                    else:
+                        shutil.rmtree(chosen)
+                link_headers(include, chosen)
+                header = chosen / "crt/math_functions.h"
+                if not header.parent.resolve().is_relative_to(chosen.resolve()):
+                    raise RuntimeError(
+                        "Refusing to write outside the private CUDA-header overlay"
+                    )
+                header.unlink()
+                header.write_text(patched)
+                patched_hash = digest(header)
+                checked, patched_record = compile_probe(nvcc, chosen, cache, "noexcept")
+                proof.append(patched_record)
+                if checked.returncode:
+                    raise RuntimeError(
+                        "Private CUDA declaration repair did not compile; "
+                        f"see {cache / 'noexcept.log'}"
+                    )
+                strategy = "rsqrt-noexcept"
+            identity = {
+                "contract": CONTRACT,
+                "fingerprint": key,
+                "strategy": strategy,
+                "headers_sha256": headers_hash,
+                "patched_math_sha256": patched_hash,
+            }
+            result = {
+                "identity": identity,
+                "include_directory": str(chosen),
+                "metadata_file": str(manifest),
+                "inputs": inputs,
+                "dependencies": dependencies,
+                "probes": proof,
+            }
+            if strategy != "stock":
+                result["patched_declarations"] = count
+            temporary = manifest.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(result, indent=2) + "\n")
+            temporary.replace(manifest)
+            return result

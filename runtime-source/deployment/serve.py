@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from vllm_gguf_plugin import serve, serving_defaults, serving_policy as policy
+from vllm_gguf_plugin.native.platform_compat import IS_WINDOWS, exec_or_run, find_nvcc
 
 
 def prepare(args, inherited, executable=sys.executable):
@@ -78,23 +79,33 @@ def prepare(args, inherited, executable=sys.executable):
         ninja = metadata.distribution("ninja")
     except metadata.PackageNotFoundError:
         ninja = None
+    ninja_name = "ninja.exe" if IS_WINDOWS else "ninja"
     if ninja is not None:
         for entry in ninja.files or ():
             tool = Path(ninja.locate_file(entry))
-            if tool.name == "ninja" and tool.is_file() and os.access(tool, os.X_OK):
+            if tool.name.lower() == ninja_name and tool.is_file() and (IS_WINDOWS or os.access(tool, os.X_OK)):
                 environment["PATH"] = str(tool.resolve().parent) + os.pathsep + environment["PATH"]
                 break
-    cuda_home = args.cuda_home or environment.get("CUDA_HOME")
+    cuda_home = args.cuda_home or environment.get("CUDA_HOME") or (environment.get("CUDA_PATH") if IS_WINDOWS else None)
     if cuda_home is None:
+        nvcc_exe = "nvcc.exe" if IS_WINDOWS else "nvcc"
         cuda_home = next((str(Path(p) / "nvidia/cu13") for p in sys.path
-                          if (Path(p) / "nvidia/cu13/bin/nvcc").is_file()), None)
+                          if (Path(p) / "nvidia/cu13/bin" / nvcc_exe).is_file()), None)
+        if cuda_home is None and IS_WINDOWS:
+            found_nvcc = find_nvcc()
+            if found_nvcc:
+                cuda_home = str(Path(found_nvcc).resolve().parents[1])
     if cuda_home:
         cuda_home = str(Path(cuda_home).absolute())
         environment["CUDA_HOME"] = cuda_home
-        environment["PATH"] = cuda_home + "/bin:" + environment.get("PATH", "")
-        environment["LD_LIBRARY_PATH"] = os.pathsep.join(
-            filter(None, (environment.get("LD_LIBRARY_PATH"), cuda_home + "/lib"))
-        )
+        bin_dir = str(Path(cuda_home) / "bin")
+        environment["PATH"] = bin_dir + os.pathsep + environment.get("PATH", "")
+        if IS_WINDOWS:
+            environment.setdefault("CUDA_PATH", cuda_home)
+        else:
+            environment["LD_LIBRARY_PATH"] = os.pathsep.join(
+                filter(None, (environment.get("LD_LIBRARY_PATH"), cuda_home + "/lib"))
+            )
     return {**prepared, "core_contract": core,
             "compute_capability": capability,
             "verified_native_assets": selected["verified_native_assets"]}
@@ -130,7 +141,7 @@ def main(argv=None):
         }
         print(json.dumps({**prepared, "runtime_started": False}, indent=2))
     else:
-        os.execve(prepared["command"][0], prepared["command"], prepared["environment"])
+        raise SystemExit(exec_or_run(prepared["command"], prepared["environment"]))
 
 
 if __name__ == "__main__":

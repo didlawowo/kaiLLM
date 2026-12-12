@@ -2,6 +2,7 @@
 """Opt-in SM86/SM120 power-input transform with the current explicit FMA contract."""
 
 import ctypes
+from ..native.platform_compat import load_shared_library
 import hashlib
 import os
 from functools import lru_cache
@@ -96,7 +97,7 @@ def load_cuda_power(device):
     key = identity["library_sha256"]
     bind_library_architecture(key, architecture)
     if key not in _LIBRARIES:
-        lib = ctypes.CDLL(identity["library"])
+        lib = load_shared_library(identity["library"])
         lib.power_hadamard_run.argtypes = (
             [ctypes.c_void_p] * 4
             + [ctypes.c_int] * 9
