@@ -193,7 +193,7 @@
     "third-party/tabulate/__init__.py": "cd7815765fc75be9a9ea7638b7ad3b259db64cc7a02a6297f3ccf0186ec9b9a2",
     "third-party/tabulate-0.10.0.dist-info/licenses/LICENSE": "cdfab50d37d8ead06468fb76a3abafcd05c16749ec8a18eebfa50fd48c7cb2d2",
     "vllm_gguf_plugin/__init__.py": "fd9e08eee19ecf28d02d299722704ab0cfa421026004b2aa1a08176d80174fa6",
-    "vllm_gguf_plugin/config_parser.py": "d4a4262c63e1329b1fc972707c6450d820b1d0ac4359a558fba9942cd1b253ff",
+    "vllm_gguf_plugin/config_parser.py": "9c410c3132c4d7349cd89b98852ccd940fd41b0f8b75c7b6347d0721dd4938a0",
     "vllm_gguf_plugin/gguf_utils.py": "96db156184ba9a1dd449067362670ffc83dbc1e606f1365b168e7c1487c56fde",
     "vllm_gguf_plugin/lfm3_metadata.py": "11a6785cfe17dd019b66cf816ce86a2e3026db19a51258605c8a8bfcaf6edc85",
     "vllm_gguf_plugin/lfm3_registration.py": "99c2ad562dda39ed93efa746161bab63eec7ad7442f5a3fabaf7fa7349643e98",
