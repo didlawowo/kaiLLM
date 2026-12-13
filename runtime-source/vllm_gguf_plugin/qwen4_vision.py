@@ -136,6 +136,9 @@ def vision_config_dict(metadata: dict, tensor_names: set[str]) -> dict:
         # grid the projector was trained on.
         "num_position_embeddings": (image_size // patch_size) ** 2,
         "hidden_act": "gelu_pytorch_tanh",
+        # Qwen4ExpVisionConfig de transformers ne le déclare pas, mais la tour
+        # Qwen4 lit `config.vision_config.deepstack_visual_indexes` au démarrage.
+        "deepstack_visual_indexes": [],
     }
 
 

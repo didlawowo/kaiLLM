@@ -194,7 +194,7 @@
     "third-party/tabulate-0.10.0.dist-info/licenses/LICENSE": "cdfab50d37d8ead06468fb76a3abafcd05c16749ec8a18eebfa50fd48c7cb2d2",
     "vllm_gguf_plugin/__init__.py": "fd9e08eee19ecf28d02d299722704ab0cfa421026004b2aa1a08176d80174fa6",
     "vllm_gguf_plugin/config_parser.py": "9c410c3132c4d7349cd89b98852ccd940fd41b0f8b75c7b6347d0721dd4938a0",
-    "vllm_gguf_plugin/gguf_utils.py": "96db156184ba9a1dd449067362670ffc83dbc1e606f1365b168e7c1487c56fde",
+    "vllm_gguf_plugin/gguf_utils.py": "45f5e2e9419add0d25d161cd564da464df9876073884360ee4c5d561ffca1b09",
     "vllm_gguf_plugin/lfm3_metadata.py": "11a6785cfe17dd019b66cf816ce86a2e3026db19a51258605c8a8bfcaf6edc85",
     "vllm_gguf_plugin/lfm3_registration.py": "99c2ad562dda39ed93efa746161bab63eec7ad7442f5a3fabaf7fa7349643e98",
     "vllm_gguf_plugin/loader.py": "4512729ab286093ce63e6a04f45b8c1e25a554f8b3d1a5b36c8c1a566129707e",
@@ -597,7 +597,7 @@
     "vllm_gguf_plugin/qwen4/moe.py": "81b77bf3a9ab202dff2763db0c60dfcda02b884b0871d44c265cb59c6cd02a5f",
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
     "vllm_gguf_plugin/qwen4/runtime_patches.py": "734933b6198dc62657677845543db2fd767b4b813ca0561dbb6c8670af967aa2",
-    "vllm_gguf_plugin/qwen4_metadata.py": "eedf2f0a829424fe11e54bc60cd6b312a8382213ba6b50439b441dc4e6031911",
+    "vllm_gguf_plugin/qwen4_metadata.py": "226b369749f195a38f985da73fabc28216c3cc67f851f7eae3b826fde6045c26",
     "vllm_gguf_plugin/weights_adapter/qwen4.py": "872081d6091ee84a9005a5dc5ad105f509af8b4eadbd00c7352cccccb1cc00b7",
     "vllm_gguf_plugin/consensus.py": "6aa0f26b5fef562e7b11dd3ad0376927ac8b1dfca1a1c0e8060d7a6856b22b96",
     "vllm-overrides/vllm/model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
@@ -607,6 +607,6 @@
     "vllm_gguf_plugin/nanbeige_registration.py": "4e7274a7aeab0a69dd0757134e020e471415a73ce264149b4c8746081454c6a5",
     "vllm_gguf_plugin/native/kernels/nanbeige_bf16_cuda.cu": "c71268b8c9668b18a48bcad57b004859feb8ad4f5b5696d0889cf22e0269342e",
     "vllm_gguf_plugin/weights_adapter/nanbeige.py": "2e7d17a0235c96a9fcf82ef905fdc7f82e18b669f9b2912afe88a6b053caba9d",
-    "vllm_gguf_plugin/qwen4_vision.py": "0dba866d0079ddd54fee81508ec2c4a94c537ff8a7a264e9390c42a6082434a8"
+    "vllm_gguf_plugin/qwen4_vision.py": "db0eb2c7a5cf08d0472780168dd1e1959a5573d5d22f2fa4113ce414ac4ac26f"
   }
 }

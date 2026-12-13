@@ -379,17 +379,6 @@ def maybe_patch_hf_config_from_gguf(
                 new_hf_config.text_config.update({"vocab_size": vocab_size})
             hf_config = new_hf_config
 
-    # Qwen4-VL: the multimodal config comes from the GGUF metadata directory
-    # (vision_config + preprocessor_config.json), so only the tower's deepstack
-    # declaration is missing on transformers' vision config.
-    qwen4_vision_config = getattr(hf_config, "vision_config", None)
-    if (
-        qwen4_vision_config is not None
-        and hf_config.model_type in ("qwen4_exp", "qwen4_moe")
-        and not hasattr(qwen4_vision_config, "deepstack_visual_indexes")
-    ):
-        qwen4_vision_config.deepstack_visual_indexes = []
-
     return hf_config
 
 
