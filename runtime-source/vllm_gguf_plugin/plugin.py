@@ -399,9 +399,9 @@ def _patch_mtp_draft_config() -> None:
             # A multimodal target hands its projector to the drafter, which only
             # predicts text: point the drafter at the text-only metadata.
             try:
-                from .qwen4_metadata import prepare_qwen4_metadata
+                from .qwen4_metadata import text_only_metadata_dir
 
-                text_only = prepare_qwen4_metadata(weights, vision=False)
+                text_only = text_only_metadata_dir(self.model)
             except Exception:  # pragma: no cover - other families stay untouched
                 text_only = None
             if text_only is not None:

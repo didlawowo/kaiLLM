@@ -556,6 +556,42 @@ def resolve_qwen4_shards(model: str | Path) -> list[Path]:
     return resolve_gguf_shards(path)
 
 
+def text_only_metadata_dir(metadata_dir: str | Path) -> str:
+    """Return a text-only twin of a multimodal GGUF metadata directory.
+
+    A speculative drafter inherits the target's metadata directory; with a
+    projector beside the checkpoint that directory is multimodal, and the MTP
+    head predicts text only.
+    """
+    source = Path(metadata_dir)
+    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+    if "vision_config" not in config:
+        return str(source)
+    destination = source.with_name(source.name + "-text")
+    if (destination / "complete.json").is_file():
+        return str(destination)
+    text_config = dict(config.get("text_config") or config)
+    text_config.pop("architectures", None)
+    text_config["architectures"] = ["Qwen4ExpForCausalLM"]
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        path = Path(tmp)
+        for entry in source.iterdir():
+            if entry.name in ("config.json", "complete.json"):
+                continue
+            (path / entry.name).symlink_to(entry.resolve())
+        (path / "config.json").write_text(
+            json.dumps(text_config, ensure_ascii=False), encoding="utf-8"
+        )
+        (path / "complete.json").write_text(
+            json.dumps(
+                {"source": str(source), "version": _CACHE_VERSION, "text_only": True}
+            ),
+            encoding="utf-8",
+        )
+        path.rename(destination)
+    return str(destination)
+
+
 def prepare_qwen4_metadata(
     model: str | Path,
     cache_dir: str | Path | None = None,
