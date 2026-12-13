@@ -29,6 +29,7 @@ import re
 import sys
 from functools import wraps
 
+import numpy as np
 import torch
 
 from .engram import Qwen4GGUFHostNGramEmbedding, Qwen4HostEngramTable
@@ -241,6 +242,43 @@ def _resolve_standalone_mtp_vllm_config(vllm_config):
     return draft_vcfg
 
 
+def _load_qwen4_residual_perm_tensors(
+    vllm_config,
+    hidden_size: int,
+    hc_count: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Return `(perm, inv_perm, inv_p4)` int64 tensors when a permuted Qwen4 target GGUF
+    is paired with an unpermuted standalone MTP draft (so MTP sees the unpermuted residual
+    stream and `embed_tokens`, and its output is re-permuted for the shared `lm_head`).
+    """
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is None or _is_gguf_draft_load(vllm_config):
+        return (None, None, None)
+
+    perm_arr = None
+    mc = getattr(vllm_config, "model_config", None)
+    hf_cfg = getattr(mc, "hf_config", None) if mc is not None else None
+    text_cfg = hf_cfg.get_text_config() if (hf_cfg is not None and hasattr(hf_cfg, "get_text_config")) else hf_cfg
+    meta_perm = getattr(text_cfg, "qwen4_residual_perm", None)
+    if meta_perm is not None:
+        perm_arr = np.asarray(meta_perm, dtype=np.int64)
+    else:
+        env_p = os.environ.get("KAILLM_QWEN4_RESIDUAL_PERM", "").strip()
+        if env_p and os.path.isfile(env_p):
+            perm_arr = np.load(env_p).astype(np.int64)
+    if perm_arr is None or perm_arr.ndim != 1 or perm_arr.size != hidden_size:
+        return (None, None, None)
+
+    inv_p = np.argsort(perm_arr).astype(np.int64)
+    inv_p4 = np.concatenate([c * hidden_size + inv_p for c in range(hc_count)], axis=0)
+    dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    return (
+        torch.from_numpy(perm_arr.copy()).to(dev),
+        torch.from_numpy(inv_p.copy()).to(dev),
+        torch.from_numpy(inv_p4.copy()).to(dev),
+    )
+
+
 def _patch_quant_embed_and_hc_dtype() -> None:
     from vllm.models.qwen4_exp.nvidia import model as model_mod
     from vllm.models.qwen4_exp.nvidia import mtp as mtp_mod
@@ -413,6 +451,18 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                 model_mod.VocabParallelEmbedding = orig_vpe
                 model_mod.HyperConnectionConfig = prev_hc
             self._kaillm_vllm_config = vllm_config
+            tcfg = vllm_config.model_config.hf_text_config
+            _, _, inv_p4 = _load_qwen4_residual_perm_tensors(
+                vllm_config,
+                int(getattr(tcfg, "hidden_size", 0) or 0),
+                int(getattr(tcfg, "hc_count", 4) or 4),
+            )
+            self._kaillm_mtp_inv_p4 = inv_p4
+            if inv_p4 is not None:
+                logger.info(
+                    "Qwen4 residual-stream permutation detected: enabled standalone MTP hidden-state bridge (%d dims).",
+                    inv_p4.numel(),
+                )
             if any(
                 isinstance(m, Qwen4GGUFHostNGramEmbedding) and m.supports_prefetch
                 for m in self.modules()
@@ -422,6 +472,23 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     "demand-paged host-mmap Engram active (UVA unavailable/disabled)",
                 )
             return result
+
+        orig_model_forward = getattr(model_mod.Qwen4ExpModel, "forward", None)
+        if orig_model_forward is not None:
+            @wraps(orig_model_forward)
+            def model_forward_with_mtp_unperm(self, *args, **kwargs):
+                out = orig_model_forward(self, *args, **kwargs)
+                inv_p4 = getattr(self, "_kaillm_mtp_inv_p4", None)
+                buf = getattr(self, "_mtp_hidden_buffer", None)
+                if inv_p4 is not None and buf is not None and torch.is_tensor(out):
+                    if inv_p4.device != buf.device:
+                        inv_p4 = inv_p4.to(buf.device)
+                        self._kaillm_mtp_inv_p4 = inv_p4
+                    n = out.shape[0]
+                    buf[:n].copy_(buf[:n].index_select(-1, inv_p4))
+                return out
+
+            model_mod.Qwen4ExpModel.forward = model_forward_with_mtp_unperm
 
         @wraps(orig_causal_init)
         def causal_init(self, *, vllm_config, prefix=""):
@@ -471,6 +538,7 @@ def _patch_quant_embed_and_hc_dtype() -> None:
 
         @wraps(orig_pred_init)
         def pred_init(self, *, vllm_config, prefix=""):
+            target_vllm_config = vllm_config
             vllm_config = _resolve_standalone_mtp_vllm_config(vllm_config)
             dtype = vllm_config.model_config.dtype
             quant_config = vllm_config.quant_config
@@ -496,13 +564,37 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     return orig_mtp_hc(*a, **kw)
                 mtp_mod.HyperConnectionConfig = _hc_cfg
             try:
-                return orig_pred_init(self, vllm_config=vllm_config, prefix=prefix)
+                res = orig_pred_init(self, vllm_config=vllm_config, prefix=prefix)
             finally:
                 mtp_mod._make_draft_vllm_config = orig_make_draft
                 mtp_mod.HyperConnectionConfig = prev_hc
+            tcfg = target_vllm_config.model_config.hf_text_config
+            _, inv_perm, _ = _load_qwen4_residual_perm_tensors(
+                target_vllm_config,
+                int(getattr(tcfg, "hidden_size", 0) or 0),
+                int(getattr(tcfg, "hc_count", 4) or 4),
+            )
+            self._kaillm_mtp_inv_perm = inv_perm
+            return res
+
+        orig_pred_embed = getattr(mtp_mod.Qwen4ExpMultiTokenPredictor, "embed_input_ids", None)
+        if orig_pred_embed is not None:
+            @wraps(orig_pred_embed)
+            def pred_embed_with_unperm(self, input_ids):
+                out = orig_pred_embed(self, input_ids)
+                inv_p = getattr(self, "_kaillm_mtp_inv_perm", None)
+                if inv_p is not None:
+                    if inv_p.device != out.device:
+                        inv_p = inv_p.to(out.device)
+                        self._kaillm_mtp_inv_perm = inv_p
+                    out = out.index_select(-1, inv_p)
+                return out
+
+            mtp_mod.Qwen4ExpMultiTokenPredictor.embed_input_ids = pred_embed_with_unperm
 
         @wraps(orig_mtp_init)
         def mtp_init(self, *, vllm_config, prefix=""):
+            target_vllm_config = vllm_config
             vllm_config = _resolve_standalone_mtp_vllm_config(vllm_config)
             quant_config = vllm_config.quant_config
             orig_lm = mtp_mod.ParallelLMHead
@@ -512,9 +604,34 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     return orig_lm(*a, **kw)
                 mtp_mod.ParallelLMHead = _gguf_lm
             try:
-                return orig_mtp_init(self, vllm_config=vllm_config, prefix=prefix)
+                res = orig_mtp_init(self, vllm_config=vllm_config, prefix=prefix)
             finally:
                 mtp_mod.ParallelLMHead = orig_lm
+            tcfg = target_vllm_config.model_config.hf_text_config
+            perm, _, _ = _load_qwen4_residual_perm_tensors(
+                target_vllm_config,
+                int(getattr(tcfg, "hidden_size", 0) or 0),
+                int(getattr(tcfg, "hc_count", 4) or 4),
+            )
+            self._kaillm_mtp_perm = perm
+            return res
+
+        orig_mtp_compute_logits = getattr(mtp_mod.Qwen4ExpMTP, "compute_logits", None)
+        if orig_mtp_compute_logits is not None:
+            @wraps(orig_mtp_compute_logits)
+            def mtp_compute_logits_with_perm_and_bias(self, hidden_states, spec_step_idx=0):
+                perm = getattr(self, "_kaillm_mtp_perm", None)
+                if perm is not None:
+                    if perm.device != hidden_states.device:
+                        perm = perm.to(hidden_states.device)
+                        self._kaillm_mtp_perm = perm
+                    hidden_states = hidden_states.index_select(-1, perm)
+                bias = getattr(getattr(self, "lm_head", None), "_kaillm_output_bias", None)
+                if bias is not None:
+                    return self.logits_processor(self.lm_head, hidden_states, embedding_bias=bias)
+                return orig_mtp_compute_logits(self, hidden_states, spec_step_idx=spec_step_idx)
+
+            mtp_mod.Qwen4ExpMTP.compute_logits = mtp_compute_logits_with_perm_and_bias
 
         mtp_mod.Qwen4ExpMultiTokenPredictor.__init__ = pred_init
         mtp_mod.Qwen4ExpMTP.__init__ = mtp_init

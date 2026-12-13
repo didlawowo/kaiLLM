@@ -488,6 +488,9 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
             text_config.qwen4_has_itq_moe = bool(main_itq_layers)
             text_config.qwen4_itq_moe_layers = main_itq_layers
             text_config.qwen4_has_comp = bool(comp_names)
+            rperm = metadata.get("qwen4.residual_perm")
+            if rperm is not None:
+                text_config.qwen4_residual_perm = [int(x) for x in rperm]
 
         # Ignore YAQA/ITQ components, ITQ tables, BF16 compensators, and host-mmap Engram table.
         ignored_raw = set(components) | comp_names | {"per_layer_token_embd.weight"}

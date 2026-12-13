@@ -499,7 +499,7 @@
     "vllm_gguf_plugin/qwen4/engram.py": "40f26cc8e62601acb25aae83388cc53e6de65790be46a5db3efa04d84576317d",
     "vllm_gguf_plugin/qwen4/moe.py": "e513b5e9e1a1f8e2cb48e48b493a0062e3aa57f8115d2ea64a99777bc76262c2",
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
-    "vllm_gguf_plugin/qwen4/runtime_patches.py": "b778e2b05b2c1d2369430ccbb22279d2ac51634f093177b001cbc5c23bb230aa",
+    "vllm_gguf_plugin/qwen4/runtime_patches.py": "20145e97ef96040820d1eb17d61dcf8f36b2cde88100720678f5c48558a083fe",
     "vllm_gguf_plugin/qwen4_metadata.py": "fda5e9b3ba717f3e5e2b1181d965671bad8c3f05bac04224d7dcbaaf8558f6bf",
     "vllm_gguf_plugin/serve.py": "60837ea991e5b78e3185a6be6125f78aef0d721e71d2e3d759117c74b85e5de3",
     "vllm_gguf_plugin/serving_defaults.py": "c2e8b8a9eb7688f210306c7add6b24c9aca9b8dce7a56b61dab11d231434bbf1",
@@ -607,7 +607,7 @@
     "vllm_gguf_plugin/weights_adapter/lfm3.py": "7b14b76326616f5539640eab1212f1246973eae95983a90bd95b85fdc55b091f",
     "vllm_gguf_plugin/weights_adapter/nanbeige.py": "2e7d17a0235c96a9fcf82ef905fdc7f82e18b669f9b2912afe88a6b053caba9d",
     "vllm_gguf_plugin/weights_adapter/qwen35.py": "4944bef26178e0ee59fc6ba796ccfdf5d154c62bd685bc6df40e1c0d94671707",
-    "vllm_gguf_plugin/weights_adapter/qwen4.py": "a36523b0846c826f7216751984a0346fbbcbf86797141fbeec97c4165aee535c",
+    "vllm_gguf_plugin/weights_adapter/qwen4.py": "0278f20b6c4a40d59a5f4f9adc69b07cda9c8b5f6e51d28414d2005046018fab",
     "vllm_gguf_plugin/yaqa_gguf.py": "ca50af1fe125a72ba0de5a4359a6c41218f09e61c7a7c92f0ed46cb9d7a28323"
   }
 }
