@@ -386,7 +386,12 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                     yield name, tensor
 
             loaded = orig_causal_load(self, _filter_output_bias())
-            if captured_bias and hasattr(self, "lm_head"):
+            text_cfg = (
+                self.config.get_text_config()
+                if hasattr(self.config, "get_text_config")
+                else self.config
+            )
+            if hasattr(self, "lm_head"):
                 first_param = next(self.lm_head.parameters(), None)
                 dev = first_param.device if first_param is not None else torch.device("cpu")
                 dtype = getattr(self.config, "dtype", None) or getattr(
@@ -394,20 +399,52 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                 )
                 if not isinstance(dtype, torch.dtype):
                     dtype = torch.bfloat16
-                bias_t = captured_bias[-1].to(device=dev, dtype=dtype).contiguous()
-                self.lm_head.register_buffer("_kaillm_output_bias", bias_t, persistent=False)
-                loaded.add("lm_head.bias")
-                logger.info(
-                    "Loaded optional Qwen4 GGUF output.bias (%d elems, %s, nonzero=%d)",
-                    int(bias_t.numel()),
-                    str(bias_t.dtype),
-                    int((bias_t != 0).sum().item()),
-                )
-            text_cfg = (
-                self.config.get_text_config()
-                if hasattr(self.config, "get_text_config")
-                else self.config
-            )
+                num_local = getattr(self.lm_head, "num_embeddings_per_partition", None)
+                if num_local is None and first_param is not None and first_param.ndim >= 1:
+                    num_local = int(first_param.shape[0])
+                if num_local is None:
+                    num_local = int(getattr(text_cfg, "vocab_size", 0) or 0)
+                v_start = int(getattr(self.lm_head, "vocab_start_index", 0) or 0)
+                v_end = getattr(self.lm_head, "vocab_end_index", None)
+                v_end_i = int(v_end) if v_end is not None else (v_start + int(num_local))
+
+                bias_t = None
+                if captured_bias:
+                    raw_bias = captured_bias[-1]
+                    if num_local and int(raw_bias.numel()) > int(num_local):
+                        raw_bias = raw_bias[v_start : v_start + int(num_local)]
+                    bias_t = raw_bias.to(device=dev, dtype=dtype).contiguous()
+                    loaded.add("lm_head.bias")
+                    logger.info(
+                        "Loaded optional Qwen4 GGUF output.bias (%d elems, %s, nonzero=%d)",
+                        int(bias_t.numel()),
+                        str(bias_t.dtype),
+                        int((bias_t != 0).sum().item()),
+                    )
+
+                lb_spec = os.getenv("KAILLM_LOOP_BREAKER", "").strip()
+                if lb_spec and num_local:
+                    from ..loop_breaker import apply_loop_breaker_to_bias
+
+                    bias_t, lb_info = apply_loop_breaker_to_bias(
+                        bias_t,
+                        num_embeddings_per_partition=int(num_local),
+                        vocab_start_index=v_start,
+                        vocab_end_index=v_end_i,
+                        spec=lb_spec,
+                        device=dev,
+                        dtype=dtype,
+                    )
+                    if lb_info is not None:
+                        logger.info(
+                            "Applied Qwen4 --loop-breaker %s (local_tokens=%d, merged_with_baked=%s)",
+                            lb_info["normalized"],
+                            lb_info["applied_local_tokens"],
+                            lb_info["merged_with_baked"],
+                        )
+
+                if bias_t is not None:
+                    self.lm_head.register_buffer("_kaillm_output_bias", bias_t, persistent=False)
             if _is_gguf_quant_config(getattr(self, "quant_config", None)) and (
                 getattr(text_cfg, "qwen4_has_itq_moe", False)
                 or getattr(text_cfg, "qwen4_has_comp", False)

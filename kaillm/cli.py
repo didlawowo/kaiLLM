@@ -557,6 +557,9 @@ def parser():
                        default=None,
                        help="Enable dynamic 8-bit activation quantization across Dondon, Chimachima, and Dokidoki "
                             "(overrides --plan; e.g. --act auto, --act i8, --act fp8, --act none)")
+    serve.add_argument("--loop-breaker", dest="loop_breaker", default=None,
+                       help="Zero-overhead reasoning hesitation loop-breaker via lm_head output bias "
+                            "(off, hmm3, mild, strong, hmm3:<lam>, or ids:<id1,id2,...>:<lam>)")
     serve.add_argument("--max-num-seqs", type=int, default=8)
     serve.add_argument("--max-model-len", type=int, default=8192)
     serve.add_argument("--kv-cache-memory-bytes", type=int,
@@ -646,6 +649,8 @@ def prepare_serve(args, forwarded):
         _has_flag(forwarded, "--activation-quant") or _has_flag(forwarded, "--act")
     ):
         command.extend(["--activation-quant", args.activation_quant])
+    if getattr(args, "loop_breaker", None) is not None and not _has_flag(forwarded, "--loop-breaker"):
+        command.extend(["--loop-breaker", args.loop_breaker])
     if ple is not None:
         command.extend(["--ple", ple])
     if stages > 1:

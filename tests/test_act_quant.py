@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from kaillm.models import resolve_model
-from vllm_gguf_plugin import act_quant, serve, serving_defaults
+from vllm_gguf_plugin import act_quant, loop_breaker, serve, serving_defaults
 
 
 def _make_mock_dokidoki_dir(root: Path, *, with_mtp: bool = False) -> Path:
@@ -305,6 +305,90 @@ class ActQuantTests(unittest.TestCase):
         prep_act = serve.prepare_command(args_act, selected, family=dondon)
         self.assertEqual(prep_act["activation_quant"], "i8_row")
         self.assertEqual(prep_act["plan"], "custom")
+
+    def test_loop_breaker_parsing_serve_and_tp_bias(self):
+        dondon = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": False}
+        doki = {"architecture": "qwen4exp", "format": "humming", "humming": True, "itq": False}
+        lfm3 = {"architecture": "lfm3", "format": "gguf", "humming": False, "itq": False}
+
+        # Off / disabled
+        for spec in (None, "", "off", "none", "0"):
+            self.assertIsNone(loop_breaker.parse_loop_breaker(spec))
+            self.assertEqual(loop_breaker.resolve_loop_breaker(spec, family=dondon), {"resolved": "off", "environment": {}})
+
+        # Presets and custom lambdas
+        for spec, expected in (
+            ("hmm3", "hmm3:2"),
+            ("auto", "hmm3:2"),
+            ("mild", "hmm3:1.5"),
+            ("strong", "hmm3:2.5"),
+            ("hmm3:1.75", "hmm3:1.75"),
+        ):
+            res = loop_breaker.resolve_loop_breaker(spec, family=doki)
+            self.assertEqual(res["resolved"], expected)
+            self.assertEqual(res["environment"], {"KAILLM_LOOP_BREAKER": expected})
+
+        # Custom IDs work on any architecture; hmm3 rejects non-Qwen4 architectures
+        custom = loop_breaker.resolve_loop_breaker("ids:10,20,10:1.5", family=lfm3)
+        self.assertEqual(custom["resolved"], "ids:10,20:1.5")
+        with self.assertRaises(ValueError):
+            loop_breaker.resolve_loop_breaker("hmm3", family=lfm3)
+        for bad in ("hmm3:0", "hmm3:-1", "hmm3:99", "bogus", "ids::2.0"):
+            with self.assertRaises(ValueError):
+                loop_breaker.parse_loop_breaker(bad)
+
+        # serve.py dry-run wires KAILLM_LOOP_BREAKER cleanly
+        p = serve.parser()
+        selected = {"environment": {"VLLM_GGUF_YAQA_CUDA_ARCH": "sm120"}, "conditional_adapter": None}
+        args = p.parse_args(["model.gguf", "--loop-breaker", "hmm3:2.0", "--compute-capability", "12.0", "--dry-run"])
+        prep = serve.prepare_command(args, selected, family=dondon)
+        self.assertEqual(prep["loop_breaker"], "hmm3:2")
+        self.assertEqual(prep["environment"]["KAILLM_LOOP_BREAKER"], "hmm3:2")
+
+        # Tensor creation, TP partitioning, and idempotency with baked output.bias
+        try:
+            import torch
+        except ImportError:
+            return
+        # TP=2 partition 0: [0, 124160) contains all 3 Qwen4 hmm3 IDs (77264, 84485, 85152)
+        b0, info0 = loop_breaker.apply_loop_breaker_to_bias(
+            None,
+            num_embeddings_per_partition=124160,
+            vocab_start_index=0,
+            vocab_end_index=124160,
+            spec="hmm3:2.0",
+            dtype=torch.float32,
+        )
+        self.assertEqual(info0["applied_local_tokens"], 3)
+        self.assertFalse(info0["merged_with_baked"])
+        for tid in loop_breaker.QWEN4_HMM3_TOKEN_IDS:
+            self.assertAlmostEqual(float(b0[tid].item()), -2.0, places=5)
+        self.assertEqual(int((b0 != 0).sum().item()), 3)
+
+        # Idempotent merge: applying hmm3:2.0 on already-baked -2.0 does NOT double to -4.0
+        b0_again, info_again = loop_breaker.apply_loop_breaker_to_bias(
+            b0,
+            num_embeddings_per_partition=124160,
+            vocab_start_index=0,
+            vocab_end_index=124160,
+            spec="hmm3:2.0",
+            dtype=torch.float32,
+        )
+        self.assertTrue(info_again["merged_with_baked"])
+        for tid in loop_breaker.QWEN4_HMM3_TOKEN_IDS:
+            self.assertAlmostEqual(float(b0_again[tid].item()), -2.0, places=5)
+
+        # TP=2 partition 1: [124160, 248320) contains 0 hmm3 IDs
+        b1, info1 = loop_breaker.apply_loop_breaker_to_bias(
+            None,
+            num_embeddings_per_partition=124160,
+            vocab_start_index=124160,
+            vocab_end_index=248320,
+            spec="hmm3:2.0",
+            dtype=torch.float32,
+        )
+        self.assertEqual(info1["applied_local_tokens"], 0)
+        self.assertEqual(int((b1 != 0).sum().item()), 0)
 
 
 if __name__ == "__main__":

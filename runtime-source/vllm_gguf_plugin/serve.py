@@ -152,6 +152,13 @@ def parser():
         help="Enable dynamic 8-bit activation quantization across Dondon, Chimachima, and Dokidoki "
              "(overrides --plan; e.g. --act auto, --act i8, --act fp8, --act none; fp8_* safely falls back to INT8 on Ampere)",
     )
+    result.add_argument(
+        "--loop-breaker",
+        dest="loop_breaker",
+        default=None,
+        help="Zero-overhead reasoning hesitation loop-breaker applied directly to lm_head output bias "
+             "(off, hmm3, mild, strong, hmm3:<lam>, or ids:<id1,id2,...>:<lam>; 100%% CUDA-graph & MTP compatible)",
+    )
     return result
 
 
@@ -377,6 +384,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         or family.get("architecture") == "qwen4exp"
     )
     from .act_quant import resolve_serving_plan
+    from .loop_breaker import resolve_loop_breaker
 
     cap_hint = getattr(args, "compute_capability", None)
     if not cap_hint:
@@ -392,6 +400,10 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         capability=cap_hint,
         model_path=args.model,
         dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    loop_breaker_info = resolve_loop_breaker(
+        getattr(args, "loop_breaker", None),
+        family=family,
     )
     if act_quant_info.get("fallback_reason") and not getattr(args, "dry_run", False):
         print(f"kaiLLM: {act_quant_info['fallback_reason']}", file=sys.stderr)
@@ -446,6 +458,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     environment = dict(selected["environment"])
     environment.update(family.get("environment", {}))
     environment.update(act_quant_info["environment"])
+    environment.update(loop_breaker_info["environment"])
     if getattr(args, "dspark", None) and chima_xs_verifier:
         environment["KAILLM_HUMMING_DETERMINISTIC"] = "1"
     if chima_xs_verifier:
@@ -487,6 +500,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         "model_format": family.get("format", "gguf"),
         "plan": act_quant_info["plan"],
         "activation_quant": act_quant_info["resolved"],
+        "loop_breaker": loop_breaker_info["resolved"],
         "consensus_streams": consensus_streams,
     }
 

@@ -141,9 +141,13 @@ class AutoKvCacheSizingTest(unittest.TestCase):
             model = Path(tmp) / "inkling.gguf"
             _write_inkling_gguf(model, pad_bytes=8 * 1024**3)
             gpu_3090 = {"compute_capability": "8.6", "total_memory_MiB": 24576, "name": "RTX 3090"}
-            cmd = self._prepare_cmd(["serve", str(model), "--plan", "balanced", "--act", "i8"], gpu_3090)
+            cmd = self._prepare_cmd(
+                ["serve", str(model), "--plan", "balanced", "--act", "i8", "--loop-breaker", "hmm3"],
+                gpu_3090,
+            )
             self.assertEqual(cmd[cmd.index("--plan") + 1], "balanced")
             self.assertEqual(cmd[cmd.index("--activation-quant") + 1], "i8")
+            self.assertEqual(cmd[cmd.index("--loop-breaker") + 1], "hmm3")
 
     def test_query_gpu_parses_four_column_free_memory(self):
         from types import SimpleNamespace
