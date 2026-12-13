@@ -74,6 +74,10 @@ def _downgrade_cudagraph_mode_for_eager_breaks(vllm_config, reason: str) -> bool
         target = CUDAGraphMode.PIECEWISE if breakable else CUDAGraphMode.NONE
     except ImportError:
         target = "PIECEWISE" if breakable else "NONE"
+    # Vision plus paged Engram can replay invalid CUDA addresses on the
+    # 3090 when the draft experts spill to host RAM. Opt in per deployment.
+    if os.getenv("KAILLM_QWEN4_VISION_EAGER") == "1":
+        target = type(mode).NONE
     prev_name = getattr(mode, "name", str(mode))
     new_name = getattr(target, "name", str(target))
     comp.cudagraph_mode = target

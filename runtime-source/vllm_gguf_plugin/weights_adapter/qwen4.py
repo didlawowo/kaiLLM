@@ -735,6 +735,13 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
 
         model.gguf_paths = list(self.load_spec.weights_source)
+        if self.mmproj is not None:
+            # The vision wrapper bypasses the standalone causal loader.
+            from ..qwen4.moe import load_qwen4_itq_and_comp
+
+            text = model.language_model
+            text.gguf_paths = [p for p in model.gguf_paths if p != str(self.mmproj)]
+            load_qwen4_itq_and_comp(text, next(text.parameters()).device)
         self._parameter_dtypes: dict[str, torch.dtype] = {}
         self._quantized_qkv_layers: set[str] = set()
         self._deferred_input_gathers: dict[str, torch.nn.Module] = {}
