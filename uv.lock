@@ -1,0 +1,8 @@
+version = 1
+revision = 5
+requires-python = "==3.12.*"
+
+[[package]]
+name = "kaillm"
+version = "0.1.0rc6"
+source = { editable = "." }

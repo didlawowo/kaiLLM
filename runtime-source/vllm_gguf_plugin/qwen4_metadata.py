@@ -568,6 +568,15 @@ def prepare_qwen4_metadata(
     shards = resolve_qwen4_shards(path)
     if peek_gguf_architecture(shards[0]) != "qwen4exp":
         return None
+    from .qwen4_vision import detect_mmproj
+
+    # A projector beside the checkpoint turns the text model into a VLM: its
+    # presence and mtime belong to the metadata identity.
+    mmproj = detect_mmproj(path)
+    mmproj_identity = None
+    if mmproj is not None:
+        stat = mmproj.stat()
+        mmproj_identity = (str(mmproj.resolve()), stat.st_size, stat.st_mtime_ns)
     fingerprint = repr(
         (
             "qwen4exp",
@@ -576,6 +585,7 @@ def prepare_qwen4_metadata(
                 (str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns)
                 for p in shards
             ],
+            mmproj_identity,
         )
     )
     key = hashlib.sha256(fingerprint.encode()).hexdigest()
@@ -602,6 +612,31 @@ def prepare_qwen4_metadata(
             return str(destination)
         config = qwen4_config_dict(metadata, tensor_names, tensor_shapes)
         tokenizer, tokenizer_config = qwen4_tokenizer_dicts(metadata)
+        extra_files: dict = {}
+        if mmproj is not None:
+            from .qwen4_vision import (
+                preprocessor_config_dict,
+                vision_config_dict,
+                vision_token_ids,
+            )
+
+            projector_metadata, projector_tensors, _ = read_gguf_header_full(mmproj)
+            projector_names = {t["name"] for t in projector_tensors}
+            text_config = dict(config)
+            text_config.pop("architectures", None)
+            config = {
+                "model_type": "qwen4_exp",
+                "architectures": ["Qwen4ExpForConditionalGeneration"],
+                "text_config": text_config,
+                "vision_config": vision_config_dict(
+                    projector_metadata, projector_names
+                ),
+                "tie_word_embeddings": bool(text_config.get("tie_word_embeddings", False)),
+                **vision_token_ids(metadata),
+            }
+            extra_files["preprocessor_config.json"] = preprocessor_config_dict(
+                projector_metadata, projector_names
+            )
         with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
             path = Path(tmp)
             files = {
@@ -616,6 +651,7 @@ def prepare_qwen4_metadata(
                     "source": str(Path(model).resolve()),
                     "version": _CACHE_VERSION,
                 },
+                **extra_files,
             }
             for name, value in files.items():
                 (path / name).write_text(
