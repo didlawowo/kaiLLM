@@ -396,6 +396,16 @@ def _patch_mtp_draft_config() -> None:
         )
         if gguf_target:
             self.model = target.model
+            # A multimodal target hands its projector to the drafter, which only
+            # predicts text: point the drafter at the text-only metadata.
+            try:
+                from .qwen4_metadata import prepare_qwen4_metadata
+
+                text_only = prepare_qwen4_metadata(weights, vision=False)
+            except Exception:  # pragma: no cover - other families stay untouched
+                text_only = None
+            if text_only is not None:
+                self.model = text_only
         original(self)
         if gguf_target and getattr(self, "draft_model_config", None) is not None:
             self.draft_model_config.model_weights = weights

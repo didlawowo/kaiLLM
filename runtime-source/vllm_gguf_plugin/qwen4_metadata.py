@@ -557,9 +557,17 @@ def resolve_qwen4_shards(model: str | Path) -> list[Path]:
 
 
 def prepare_qwen4_metadata(
-    model: str | Path, cache_dir: str | Path | None = None
+    model: str | Path,
+    cache_dir: str | Path | None = None,
+    *,
+    vision: bool = True,
 ) -> str | None:
-    """Create local HF metadata for `qwen4exp`; return None for other architectures."""
+    """Create local HF metadata for `qwen4exp`; return None for other architectures.
+
+    `vision=False` writes the text-only metadata (no projector, no multimodal
+    config), which is what a speculative drafter needs even when the target
+    serves images.
+    """
     path = Path(model)
     if not path.is_file():
         return None
@@ -572,7 +580,7 @@ def prepare_qwen4_metadata(
 
     # A projector beside the checkpoint turns the text model into a VLM: its
     # presence and mtime belong to the metadata identity.
-    mmproj = detect_mmproj(path)
+    mmproj = detect_mmproj(path) if vision else None
     mmproj_identity = None
     if mmproj is not None:
         stat = mmproj.stat()
@@ -581,6 +589,7 @@ def prepare_qwen4_metadata(
         (
             "qwen4exp",
             _CACHE_VERSION,
+            vision,
             [
                 (str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns)
                 for p in shards
