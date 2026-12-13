@@ -597,7 +597,7 @@
     "vllm_gguf_plugin/qwen4/moe.py": "81b77bf3a9ab202dff2763db0c60dfcda02b884b0871d44c265cb59c6cd02a5f",
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
     "vllm_gguf_plugin/qwen4/runtime_patches.py": "734933b6198dc62657677845543db2fd767b4b813ca0561dbb6c8670af967aa2",
-    "vllm_gguf_plugin/qwen4_metadata.py": "87536dd4cf0d7bf9009abe62332d24b2a2137d0195847450e4f284f247b4bcaf",
+    "vllm_gguf_plugin/qwen4_metadata.py": "eedf2f0a829424fe11e54bc60cd6b312a8382213ba6b50439b441dc4e6031911",
     "vllm_gguf_plugin/weights_adapter/qwen4.py": "872081d6091ee84a9005a5dc5ad105f509af8b4eadbd00c7352cccccb1cc00b7",
     "vllm_gguf_plugin/consensus.py": "6aa0f26b5fef562e7b11dd3ad0376927ac8b1dfca1a1c0e8060d7a6856b22b96",
     "vllm-overrides/vllm/model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",

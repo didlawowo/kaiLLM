@@ -613,6 +613,7 @@ def prepare_qwen4_metadata(
         config = qwen4_config_dict(metadata, tensor_names, tensor_shapes)
         tokenizer, tokenizer_config = qwen4_tokenizer_dicts(metadata)
         extra_files: dict = {}
+        generation_pad_id = config["pad_token_id"]
         if mmproj is not None:
             from .qwen4_vision import (
                 preprocessor_config_dict,
@@ -624,6 +625,7 @@ def prepare_qwen4_metadata(
             projector_names = {t["name"] for t in projector_tensors}
             text_config = dict(config)
             text_config.pop("architectures", None)
+            generation_pad_id = text_config["pad_token_id"]
             config = {
                 "model_type": "qwen4_exp",
                 "architectures": ["Qwen4ExpForConditionalGeneration"],
@@ -645,7 +647,7 @@ def prepare_qwen4_metadata(
                 "tokenizer_config.json": tokenizer_config,
                 "generation_config.json": {
                     "eos_token_id": qwen4_eog_ids(metadata),
-                    "pad_token_id": config["pad_token_id"],
+                    "pad_token_id": generation_pad_id,
                 },
                 "complete.json": {
                     "source": str(Path(model).resolve()),
