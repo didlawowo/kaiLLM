@@ -616,6 +616,17 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         # mapping checks above and join the map once it has been filtered.
         if self._vision_map:
             mapping.update(self._vision_map)
+            # The multimodal wrapper holds the text model under `language_model`
+            # (the tower sits beside it as `visual`), while the text-only classes
+            # take the bare `model.` / `lm_head.` prefixes.
+            mapping = {
+                source: (
+                    "language_model." + target
+                    if target.startswith(("model.", "lm_head."))
+                    else target
+                )
+                for source, target in mapping.items()
+            }
 
         unquantized = [
             mapping[name].removesuffix(".weight")
