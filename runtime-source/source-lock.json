@@ -499,7 +499,7 @@
     "vllm_gguf_plugin/qwen4/engram.py": "40f26cc8e62601acb25aae83388cc53e6de65790be46a5db3efa04d84576317d",
     "vllm_gguf_plugin/qwen4/moe.py": "e513b5e9e1a1f8e2cb48e48b493a0062e3aa57f8115d2ea64a99777bc76262c2",
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
-    "vllm_gguf_plugin/qwen4/runtime_patches.py": "20145e97ef96040820d1eb17d61dcf8f36b2cde88100720678f5c48558a083fe",
+    "vllm_gguf_plugin/qwen4/runtime_patches.py": "634925bf1b58894a57b99be7e04be9dee0217cadc7b14c6f455b5ee19ffa6e5b",
     "vllm_gguf_plugin/qwen4_metadata.py": "fda5e9b3ba717f3e5e2b1181d965671bad8c3f05bac04224d7dcbaaf8558f6bf",
     "vllm_gguf_plugin/serve.py": "60837ea991e5b78e3185a6be6125f78aef0d721e71d2e3d759117c74b85e5de3",
     "vllm_gguf_plugin/serving_defaults.py": "c2e8b8a9eb7688f210306c7add6b24c9aca9b8dce7a56b61dab11d231434bbf1",

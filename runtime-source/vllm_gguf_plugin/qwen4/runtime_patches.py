@@ -242,6 +242,23 @@ def _resolve_standalone_mtp_vllm_config(vllm_config):
     return draft_vcfg
 
 
+def _is_standalone_non_gguf_mtp(vllm_config) -> bool:
+    """Return True when a standalone non-GGUF MTP draft (e.g. BF16 safetensors) is configured."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is None:
+        return False
+    dlc = getattr(spec, "draft_load_config", None)
+    dfmt = getattr(dlc, "load_format", None) if dlc is not None else None
+    if dfmt is not None:
+        return str(dfmt).lower() != "gguf"
+    dmc = getattr(spec, "draft_model_config", None)
+    dmodel = str(getattr(dmc, "model", "") or "")
+    tmodel = str(getattr(getattr(vllm_config, "model_config", None), "model", "") or "")
+    if dmodel and not dmodel.lower().endswith(".gguf") and dmodel != tmodel:
+        return True
+    return not _is_gguf_draft_load(vllm_config)
+
+
 def _load_qwen4_residual_perm_tensors(
     vllm_config,
     hidden_size: int,
@@ -251,8 +268,7 @@ def _load_qwen4_residual_perm_tensors(
     is paired with an unpermuted standalone MTP draft (so MTP sees the unpermuted residual
     stream and `embed_tokens`, and its output is re-permuted for the shared `lm_head`).
     """
-    spec = getattr(vllm_config, "speculative_config", None)
-    if spec is None or _is_gguf_draft_load(vllm_config):
+    if not _is_standalone_non_gguf_mtp(vllm_config):
         return (None, None, None)
 
     perm_arr = None
