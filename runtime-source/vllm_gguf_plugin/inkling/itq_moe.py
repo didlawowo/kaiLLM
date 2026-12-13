@@ -549,8 +549,11 @@ class ITQExpertStage:
         if xin.dtype not in (torch.bfloat16, torch.float32):
             xin, bf16 = xin.float(), 0
         xr = torch.empty(rows_act, self.n, dtype=torch.bfloat16, device=dev)
-        _check(lib.itq_prep(xin.data_ptr(), bf16, pis_ptr, self.su.data_ptr(), None, None, xr.data_ptr(), rows_act,
-                            self.n, xin.stride(0), self.block_in, 0, None, 0, stream), "prep")
+        for r0 in range(0, rows_act, 32768):
+            rc = min(32768, rows_act - r0)
+            _check(lib.itq_prep(xin[r0].data_ptr(), bf16, pis_ptr, self.su.data_ptr(), None, None,
+                                xr[r0].data_ptr(), rc, self.n, xin.stride(0), self.block_in, 0, None, 0,
+                                stream), "prep")
         key = (dev.index, self.E, self.m, self.n)
         w8 = _WORKSPACE.get(key)
         if w8 is None:

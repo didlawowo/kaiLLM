@@ -364,12 +364,14 @@ def resolve_serving_plan(
                 extra_env["KAILLM_ITQ_PREFILL_E_CHUNK"] = "256"
         else:
             # Dondon / standard GGUF MoE: on Blackwell sm_120+, fused i8_row with MIN_R=256 peaks
-            # at +28.8% PP8k and +11.4% B=64 decode; on Hopper/Ada (8.9-9.0), fp8_row peaks highest.
+            # at +28.8% PP8k and +11.4% B=64 decode; on Hopper/Ada (8.9-9.0), fp8_row with MIN_R=384
+            # peaks highest (+65.4% PP8k, +12.2% B=8, +6.9% B=32) without regressing B=32 decode.
             if capability and (8, 9) <= cap_t < (10, 0):
                 plan_act = "fp8_row"
             else:
                 plan_act = "i8_row"
-            extra_env["KAILLM_ACT_QUANT_MOE_MIN_R"] = "256"
+            if capability and cap_t >= (12, 0):
+                extra_env["KAILLM_ACT_QUANT_MOE_MIN_R"] = "256"
         if canon_plan == "max-speed":
             trust_me_bro_default = 1
 

@@ -267,10 +267,11 @@ class ActQuantTests(unittest.TestCase):
 
         fast_sm90 = act_quant.resolve_serving_plan("fast", family=dondon, capability="9.0")
         self.assertEqual(fast_sm90["resolved"], "fp8_row")
-        self.assertEqual(fast_sm90["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "256")
+        self.assertEqual(fast_sm90["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "384")
 
         fast_sm86 = act_quant.resolve_serving_plan("fast", family=dondon, capability="8.6")
         self.assertEqual(fast_sm86["resolved"], "i8_row")
+        self.assertEqual(fast_sm86["environment"]["KAILLM_ACT_QUANT_MOE_MIN_R"], "384")
         self.assertIsNone(fast_sm86["fallback_reason"])
 
         # max-speed / ultra enables trust_me_bro_default=1
