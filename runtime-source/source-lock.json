@@ -598,7 +598,7 @@
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
     "vllm_gguf_plugin/qwen4/runtime_patches.py": "734933b6198dc62657677845543db2fd767b4b813ca0561dbb6c8670af967aa2",
     "vllm_gguf_plugin/qwen4_metadata.py": "dc1f0c885530e19ecc56a593a9bb44c7a5b7eebe64b33dfd0dba1f4595b81989",
-    "vllm_gguf_plugin/weights_adapter/qwen4.py": "467a251fc6ef8d1a990a1a08fc604528c76fc26b451d2234c57da95a579b2b18",
+    "vllm_gguf_plugin/weights_adapter/qwen4.py": "e757f42542f11670b1039892637b35563c8f46b495ee0d0a8c3cd16bcb3053bd",
     "vllm_gguf_plugin/consensus.py": "6aa0f26b5fef562e7b11dd3ad0376927ac8b1dfca1a1c0e8060d7a6856b22b96",
     "vllm-overrides/vllm/model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
     "vllm-overrides/vllm/transformers_utils/configs/nanbeige.py": "02b76bc9d56835e68d1ec5c9c41487b63bdd166236b80a602bf33f74ec997bfd",

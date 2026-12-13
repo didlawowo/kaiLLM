@@ -394,6 +394,14 @@ def _patch_mtp_draft_config() -> None:
             and _is_gguf_reference(weights)
             and not _is_gguf_reference(target.model)
         )
+        logger.warning(
+            "MTP draft hook: method=%s model=%s weights=%s target=%s gguf_target=%s",
+            getattr(self, "method", None),
+            self.model,
+            weights,
+            target is not None,
+            gguf_target,
+        )
         if gguf_target:
             self.model = target.model
             # A multimodal target hands its projector to the drafter, which only

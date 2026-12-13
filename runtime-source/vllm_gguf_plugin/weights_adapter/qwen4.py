@@ -397,7 +397,14 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
 
         paths = resolve_qwen4_shards(model_path)
         # A Qwen3-VL projector beside the checkpoint serves the same shards as a VLM.
-        self.mmproj = None if self.is_mtp else detect_mmproj(model_path)
+        # Only the model that owns a tower gets it: the MTP drafter reads the same
+        # GGUF but is a text model.
+        self.mmproj = None
+        if (
+            not self.is_mtp
+            and getattr(model_config.hf_config, "vision_config", None) is not None
+        ):
+            self.mmproj = detect_mmproj(model_path)
         metadata, _, _ = read_gguf_header_full(paths[0])
         self._vision_map: dict[str, str] = {}
         self._vision_modules: list[str] = []
