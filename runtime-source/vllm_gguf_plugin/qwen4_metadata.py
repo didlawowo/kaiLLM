@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import re
 import struct
 import tempfile
@@ -570,6 +571,8 @@ def text_only_metadata_dir(metadata_dir: str | Path) -> str:
     destination = source.with_name(source.name + "-text")
     if (destination / "complete.json").is_file():
         return str(destination)
+    # An interrupted earlier attempt can leave a partial directory behind.
+    shutil.rmtree(destination, ignore_errors=True)
     text_config = dict(config.get("text_config") or config)
     text_config.pop("architectures", None)
     text_config["architectures"] = ["Qwen4ExpForCausalLM"]
