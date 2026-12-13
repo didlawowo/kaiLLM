@@ -197,7 +197,7 @@
     "vllm_gguf_plugin/gguf_utils.py": "45f5e2e9419add0d25d161cd564da464df9876073884360ee4c5d561ffca1b09",
     "vllm_gguf_plugin/lfm3_metadata.py": "11a6785cfe17dd019b66cf816ce86a2e3026db19a51258605c8a8bfcaf6edc85",
     "vllm_gguf_plugin/lfm3_registration.py": "99c2ad562dda39ed93efa746161bab63eec7ad7442f5a3fabaf7fa7349643e98",
-    "vllm_gguf_plugin/loader.py": "4512729ab286093ce63e6a04f45b8c1e25a554f8b3d1a5b36c8c1a566129707e",
+    "vllm_gguf_plugin/loader.py": "20fb1fd0cbd47a86e9c9984847290b548a1505247092ce8385570646e60e6770",
     "vllm_gguf_plugin/ops.py": "85f3060f6bcc500cc97780840c43c9221d5ef2969948c78abced5c309979ef47",
     "vllm_gguf_plugin/plugin.py": "003ec32ba514a3e29802c6ddbfbab362fdfb80bee196c0838413f819f8416cf6",
     "vllm_gguf_plugin/qwen35_defaults.py": "37939108702cef4536449a8f1ad35d1a31869b939b0a952d70d7110af3a95997",

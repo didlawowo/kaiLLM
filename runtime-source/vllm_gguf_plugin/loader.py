@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+from copy import copy
 from typing import cast
 
 import torch
@@ -120,7 +121,12 @@ class GGUFModelLoader(BaseModelLoader):
         native_selected = activate_for_model(vllm_config, model_config)
         device_config = vllm_config.device_config
         adapter = self._prepare_adapter(model_config)
-        vllm_config.model_config.hf_config = model_config.hf_config
+        # A draft can share the target VllmConfig. Keep its HF architecture
+        # local so multimodal profiling still resolves the vision target.
+        if model_config is not vllm_config.model_config:
+            vllm_config = copy(vllm_config)
+            vllm_config.model_config = copy(vllm_config.model_config)
+            vllm_config.model_config.hf_config = model_config.hf_config
         logger.debug(
             "GGUF unquantized modules: %s", adapter.load_spec.unquantized_modules
         )
