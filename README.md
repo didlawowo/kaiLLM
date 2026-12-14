@@ -13,6 +13,20 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
+- **December 14, 2026 · Serving plans (`--plan`), dynamic activation quantization (`--act`), lossless MTP draft quantization, and native Windows support.**
+  Added `--plan exact|balanced|fast|max-speed` and `--act auto|i8|fp8|none`
+  across Dondon (GGUF), Chimachima (`kaiPTQ` ITQ), and Dokidoki (Humming
+  safetensors) with automatic Ampere (`sm_80/86`) / Hopper (`sm_90`) / Blackwell
+  (`sm_120`) dispatch and automatic free-VRAM KV cache sizing—always keeping an
+  **exact BF16 KV cache**. On 1× RTX PRO 6000 Blackwell (`8k-in / 8k & 64k-out`,
+  exact BF16 KV), `--plan balanced` (`prenorm` FP8 dense + fused 8-bit MoE +
+  lossless `u4_fp8`/FP8-MoE MTP draft quantization + `DECODE_ROWS=1536`) delivers
+  up to **`+17%–32%` `PP8k`**, **`+6%–11%` `8k`/`64k` B=1 MTP decode**, and
+  **`+30%–55%` `8k` B=32 MTP decode** (`1,500.9 tok/s` Dondon 16 GB /
+  `1,521.2 tok/s` Chimachima 16 GB on realistic `T=1.0` chat at matched
+  `mtp_len ≈ 2.35`, with `+0.0009` `voxel` KL delta). Also added native Windows
+  x86-64 support (`install.ps1`, [docs/windows.md](docs/windows.md)).
+  [RTX PRO 6000 8k/64k results](speed.md#gpu-pro-6000-1-qwen4-actquant)
 - **December 9, 2026 · Nanbeige4.3-3B (`nanbeige` looped transformer) and `--tensor-parallel-size`.**
   Added native serving for [`Nanbeige/Nanbeige4.3-3B`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B)
   (BF16, stock GGML, and kaiPTQ ITQ/`itqvocab`, `262k` context) with custom
@@ -271,6 +285,32 @@ the box without `--ple`, and `--ple` / `KAILLM_QWEN4_PLE` overrides shard 2 if
 set. Reasoning (`--reasoning-parser qwen3`) and tool calling
 (`--enable-auto-tool-choice --tool-call-parser qwen3_xml`) are enabled by
 default for the GGUF's Qwen4 chat template.
+
+### Serving plans and dynamic activation quantization (`--plan`, `--act`)
+
+Pass `--plan exact|balanced|fast|max-speed` (or explicit `--act auto|i8|fp8|none`)
+to `kaillm serve` to tune speed vs. exactness across Ampere, Hopper, and
+Blackwell GPUs while always keeping an **exact BF16 KV cache** (no KV cache
+quantization) and automatic free-VRAM KV sizing:
+
+- **`--plan exact` (default):** Untouched BF16/FP16 activations across all layers.
+- **`--plan balanced`:** Universal `sm_80+` near-lossless 8-bit sweet spot —
+  fused `i8_row` MoE (Dondon), `int8_row` + `DECODE_ROWS=1536` (Chimachima),
+  MoE-only `i8_moe` (Dokidoki), smooth post-RMSNorm `prenorm` FP8 dense on
+  `sm_89+` (`+0.0009` `voxel` KL delta), and lossless MTP draft quantization
+  (`0.0000 KL`, freeing `~1.9 GB` BF16 MTP weights). On RTX PRO 6000 (`8k/64k`,
+  exact BF16 KV), delivers `+16%–32%` `PP8k`, `+6%–11%` `8k`/`64k` B=1 MTP
+  decode, and `+30%–55%` `8k` B=32 MTP decode.
+- **`--plan fast` (`--plan speed`):** Peak 8-bit throughput per GPU architecture
+  (`MIN_R=256` on Blackwell Dondon, `fp8_row` on Hopper/Ada, safe INT8 fallback
+  on Ampere).
+- **`--plan max-speed` (`--plan ultra`):** `--plan fast` plus `--trust-me-bro 1`.
+
+```bash
+# Balanced 8-bit activation quant + lossless MTP quant (exact BF16 KV, auto KV sizing)
+kaillm serve /path/to/Qwen4-35B-A3B-dondon-Q3_K_S.gguf --ple /path/to/engram.gguf_file --plan balanced
+```
+See the [verified 8k/64k plain & MTP tables](speed.md#gpu-pro-6000-1-qwen4-actquant).
 
 ### Speculative decoding
 

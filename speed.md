@@ -1672,6 +1672,48 @@ Measured on a single 96 GiB NVIDIA RTX PRO 6000 Blackwell (`sm_120`) in kaiLLM w
 | Dondon `Q2_K_S` | 8/8 | 144,411 | 669.6 s | 215.7 | 208.1–235.1 |
 | Dondon `Q3_K_S` | 8/8 | 167,458 | 815.4 s | 205.4 | 198.6–233.2 |
 
+<a id="gpu-pro-6000-1-qwen4-actquant"></a>
+
+#### Dynamic activation quantization (`--plan balanced|fast`, `--act`, exact BF16 KV) — 8k / 64k validation (December 14)
+
+Measured end-to-end over HTTP on 1× RTX PRO 6000 Blackwell (`sm_120`, `max_model_len=262144`, **exact BF16 KV cache only — zero KV quantization**, `engram-BF16` at `0 MiB` VRAM, `--no-enable-prefix-caching`, `8,192`-token non-repeating Python stdlib code prompts). `--plan balanced` enables fused 8-bit MoE (`i8_row` for Dondon / `int8_row` + `DECODE_ROWS=1536` for Chimachima / `i8_moe` for Dokidoki), post-RMSNorm FP8 dense (`prenorm`, `M>=256`, `sm_89+`, auto-skipped on Ampere), and lossless standalone MTP draft quantization (`u4_fp8` linear/`lm_head` + FP8/INT8 MTP routed experts — `0.0000 KL` via exact target verification, freeing `1.90 GB` BF16 draft weights).
+
+**Official 8,192-input → 8,192 / 65,536-output sweep — Plain vs. MTP `K=3` (aggregate tok/s, exact BF16 KV)⁶**
+
+| Checkpoint | Mode | `PP8k` Prefill | `8k` B1 | `8k` B8 | `8k` B32 | `64k` B1 Decode | Fidelity (`hc2` / `voxel` KL@10)⁷ |
+|---|---|---:|---:|---:|---:|---:|---|
+| Dondon `Q3_K_S` (16 GB) | Plain exact | 11,432.6 | 163.8 | 758.7 | 1,356.9 | 171.5 | `0.0928` / `0.0425` |
+| Dondon `Q3_K_S` (16 GB) | Plain `--plan balanced` | **13,497.9** (+18.1%) | **165.0** (+0.7%) | **773.6** (+2.0%) | **1,382.0** (+1.9%) | **171.8** (+0.1%) | `0.0958` / `0.0434` (+0.0009) |
+| Dondon `Q3_K_S` (16 GB) | MTP `K=3` exact | 11,168.0 | 413.9 | 1,345.9 | 2,333.3 | 440.7 | exact target |
+| Dondon `Q3_K_S` (16 GB) | MTP `K=3` `--plan balanced` | **13,084.5** (+17.2%) | **445.6** (+7.7%) | **1,415.8** (+5.2%) | **3,035.8** (+30.1%) | **476.9** (+8.2%) | `0.0000` MTP KL (lossless) |
+| Dondon `IQ2_XXS` (8 GB) | Plain exact | 14,883.9 | 173.3 | 809.7 | 1,513.5 | 179.4 | — |
+| Dondon `IQ2_XXS` (8 GB) | Plain `--plan balanced` | **18,444.2** (+23.9%) | 166.3 (-4.0%) | 798.2 (-1.4%) | **1,538.0** (+1.6%) | 170.3 (-5.1%) | — |
+| Dondon `IQ2_XXS` (8 GB) | MTP `K=3` exact | 13,865.1 | 432.4 | 1,509.9 | 2,569.9 | 460.5 | exact target |
+| Dondon `IQ2_XXS` (8 GB) | MTP `K=3` `--plan balanced` | **18,251.4** (+31.6%) | **457.0** (+5.7%) | **1,567.7** (+3.8%) | **3,441.4** (+33.9%) | **476.9** (+3.6%) | `0.0000` MTP KL (lossless) |
+| Chimachima `Q3_K_S` (16 GB) | Plain exact | 12,237.5 | 153.3 | 741.4 | 1,666.1 | 155.2 | `0.0750` / `0.0365` |
+| Chimachima `Q3_K_S` (16 GB) | Plain `--plan balanced` | **12,885.2** (+5.3%) | 153.2 (-0.1%) | **741.6** (+0.0%) | **1,681.2** (+0.9%) | **155.4** (+0.2%) | `0.0774` (+0.0023) |
+| Chimachima `Q3_K_S` (16 GB) | MTP `K=3` exact | 11,891.6 | 377.0 | 1,618.4 | 1,764.9 | 396.6 | exact target |
+| Chimachima `Q3_K_S` (16 GB) | MTP `K=3` `--plan balanced` | **12,672.2** (+6.6%) | **393.9** (+4.5%) | **1,683.0** (+4.0%) | **2,714.9** (+53.8%) | **425.2** (+7.2%) | `-710 MiB` VRAM, lossless MTP |
+| Chimachima `IQ2_XXS` (8 GB) | Plain exact | 13,295.0 | 153.2 | 789.3 | 1,662.6 | 154.5 | — |
+| Chimachima `IQ2_XXS` (8 GB) | Plain `--plan balanced` | **14,277.8** (+7.4%) | **153.3** (+0.1%) | **791.5** (+0.3%) | **1,676.8** (+0.9%) | **154.9** (+0.3%) | — |
+| Chimachima `IQ2_XXS` (8 GB) | MTP `K=3` exact | 12,885.2 | 392.0 | 1,630.2 | 1,932.6 | 405.8 | exact target |
+| Chimachima `IQ2_XXS` (8 GB) | MTP `K=3` `--plan balanced` | **13,671.1** (+6.1%) | **407.5** (+4.0%) | **1,678.2** (+2.9%) | **2,509.2** (+29.8%) | **425.0** (+4.7%) | lossless MTP |
+| Dokidoki `24 GB` (Humming) | Plain exact (WNA16) | 21,100.8 | 179.0 | 1,020.0 | 2,564.3 | 180.8 | baseline |
+| Dokidoki `24 GB` (Humming) | Plain `--act i8_moe` | **21,657.9** (+2.6%) | 178.0 (-0.6%) | 1,014.7 (-0.5%) | **2,611.0** (+1.8%) | 179.6 (-0.7%) | MoE-only INT8 (`-0.01` pp EAR) |
+
+**Realistic natural-EOS chat `8,192-in / 8,192-out` — MTP `K=3` (`T=1.0, top_p=0.95, top_k=20`, exact BF16 KV, matched `mtp_len ≈ 2.24–2.36`)**
+
+| Checkpoint | Mode | `PP8k` Prefill | `8k` B1 (`mtp_len`) | `8k` B8 (`mtp_len`) | `8k` B32 (`mtp_len`) | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|
+| Dondon `Q3_K_S` (16 GB) | MTP `K=3` exact | 11,198.5 | 227.0 (`2.165`) | 777.8 (`2.310`) | 1,091.9 (`2.344`) | 89,419 MiB |
+| Dondon `Q3_K_S` (16 GB) | MTP `K=3` `--plan balanced` | **13,001.6** (+16.1%) | **251.0** (+10.6%, `2.239`) | **798.7** (+2.7%, `2.304`) | **1,500.9** (+37.4%, `2.331`) | 89,483 MiB |
+| Chimachima `Q3_K_S` (16 GB) | MTP `K=3` exact | 11,860.6 | 221.3 (`2.395`) | 851.5 (`2.375`) | 983.8 (`2.361`) | 89,779 MiB |
+| Chimachima `Q3_K_S` (16 GB) | MTP `K=3` `--plan balanced` | **12,782.8** (+7.8%) | **234.8** (+6.1%, `2.326`) | **871.8** (+2.4%, `2.348`) | **1,521.2** (+54.6%, `2.361`) | **89,069 MiB** (-710 MiB) |
+
+⁶ Forced-length `/v1/completions` (`ignore_eos=True`) drives `mtp_mean_len=4.0` identically across exact and `--plan balanced` runs (measuring steady-state step throughput at 8k and 64k lengths); the realistic `/v1/chat/completions` table below confirms even larger end-to-end gains at natural reasoning acceptance (`mtp_mean_len=2.24–2.36`). Plain `B=1`/`B=8` decode on 3B-active MoE is weight-bandwidth-bound (roofline-limited), so activation quantization primarily accelerates compute-bound prefill (`+5%–32%`) and batched MTP verification (`+30%–55%`), while lossless MTP draft quantization lifts `B=1`/`64k` MTP decode (`+4%–11%`).
+
+⁷ Teacher-forced `hc2` / `voxel-dev` KL@10 with exact BF16 KV. Restricting dense FP8 to smooth post-RMSNorm projections (`prenorm`: `qkv_proj`, `in_proj_qkvz`, `gate_up_proj`) eliminates `75%–80%` of dense FP8 KL error (`+0.0009` KL vs `+0.0040` for all-dense FP8) while keeping `98%` of peak prefill throughput.
+
 <a id="gpu-dgx-spark-1"></a>
 
 ## 1 × DGX Spark
