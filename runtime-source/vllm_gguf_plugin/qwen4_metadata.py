@@ -410,6 +410,8 @@ def qwen4_config_dict(
         config["gguf_ple_head_offsets"] = head_offsets
     if head_vocab_sizes is not None:
         config["gguf_ple_head_vocab_sizes"] = head_vocab_sizes
+    if (rperm := metadata.get("qwen4.residual_perm")) is not None:
+        config["qwen4_residual_perm"] = [int(x) for x in rperm]
 
     return config
 

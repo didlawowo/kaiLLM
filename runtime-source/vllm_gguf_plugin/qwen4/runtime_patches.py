@@ -276,12 +276,35 @@ def _load_qwen4_residual_perm_tensors(
     hf_cfg = getattr(mc, "hf_config", None) if mc is not None else None
     text_cfg = hf_cfg.get_text_config() if (hf_cfg is not None and hasattr(hf_cfg, "get_text_config")) else hf_cfg
     meta_perm = getattr(text_cfg, "qwen4_residual_perm", None)
-    if meta_perm is not None:
+    if isinstance(meta_perm, (list, tuple, np.ndarray)):
         perm_arr = np.asarray(meta_perm, dtype=np.int64)
     else:
         env_p = os.environ.get("KAILLM_QWEN4_RESIDUAL_PERM", "").strip()
         if env_p and os.path.isfile(env_p):
             perm_arr = np.load(env_p).astype(np.int64)
+        elif meta_perm is None:
+            # __init__ runs before load_weights(); read qwen4.residual_perm from the
+            # target GGUF header directly so standalone MTP auto-bridges with zero env vars.
+            tmodel = str(getattr(mc, "model", "") or "")
+            if tmodel and os.path.exists(tmodel):
+                try:
+                    import gguf
+                    from ..qwen35_metadata import read_gguf_metadata, resolve_gguf_shards
+
+                    shards = resolve_gguf_shards(tmodel)
+                    if shards:
+                        r = gguf.GGUFReader(str(shards[0]), "r")
+                        if "qwen4.residual_perm" in r.fields:
+                            md = read_gguf_metadata(r)
+                            rp = md.get("qwen4.residual_perm")
+                            if rp is not None:
+                                perm_arr = np.asarray(rp, dtype=np.int64)
+                                if text_cfg is not None:
+                                    text_cfg.qwen4_residual_perm = [int(x) for x in perm_arr]
+                        elif text_cfg is not None:
+                            text_cfg.qwen4_residual_perm = False
+                except Exception:
+                    pass
     if perm_arr is None or perm_arr.ndim != 1 or perm_arr.size != hidden_size:
         return (None, None, None)
 
