@@ -286,6 +286,14 @@ def _load_qwen4_residual_perm_tensors(
             # __init__ runs before load_weights(); read qwen4.residual_perm from the
             # target GGUF header directly so standalone MTP auto-bridges with zero env vars.
             tmodel = str(getattr(mc, "model", "") or "")
+            if tmodel and os.path.isdir(tmodel):
+                comp_p = os.path.join(tmodel, "complete.json")
+                if os.path.isfile(comp_p):
+                    try:
+                        import json as _json
+                        tmodel = str(_json.loads(open(comp_p, encoding="utf-8").read()).get("source") or "")
+                    except Exception:
+                        tmodel = ""
             if tmodel and os.path.exists(tmodel):
                 try:
                     import gguf

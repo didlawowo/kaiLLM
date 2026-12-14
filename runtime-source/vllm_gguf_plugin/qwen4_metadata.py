@@ -22,7 +22,7 @@ from .qwen35_metadata import (
     resolve_gguf_shards,
 )
 
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
 QWEN4_PRETOKENIZER = QWEN35_PRETOKENIZER
 
 _GGUF_SCALARS = {
