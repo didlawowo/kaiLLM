@@ -76,6 +76,11 @@ def parser():
         help="comma-separated layer indices or attention types kept at the model dtype (e.g. sliding_window)",
     )
     result.add_argument(
+        "--kv-parking-gib", type=float, metavar="GIB",
+        help="Qwen4-Exp: park finished prompts' KV blocks and GDN states in GIB of pinned host memory "
+             "(vLLM native KV offloading; needs --enable-prefix-caching, see docs/qwen4-kv-parking.md)",
+    )
+    result.add_argument(
         "--extra-vllm-args", metavar="JSON",
         help='raw vLLM arguments appended to the command, as a JSON list (e.g. ["--reasoning-parser", "qwen3"])',
     )
@@ -376,6 +381,13 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     prefix_flags = []
     if {"--enable-prefix-caching", "--no-enable-prefix-caching"}.isdisjoint(overrides):
         prefix_flags.append("--enable-prefix-caching" if prefix_caching else "--no-enable-prefix-caching")
+    parking_flags = []
+    if family.get("architecture") == "qwen4exp":
+        from .qwen4 import kv_parking
+
+        parking_flags = kv_parking.plan(args, forwarded, prefix_caching)
+    elif getattr(args, "kv_parking_gib", None) is not None:
+        raise ValueError("--kv-parking-gib is only available for Qwen4-Exp GGUFs")
     is_sm75 = (
         selected.get("environment", {}).get("VLLM_GGUF_YAQA_CUDA_ARCH") == "sm75"
         or getattr(args, "compute_capability", None) == "7.5"
@@ -457,7 +469,7 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         command += ["--speculative-config", json.dumps(spec)]
     if getattr(args, "kv_cache_dtype_skip_layers", None):
         command += ["--kv-cache-dtype-skip-layers", *args.kv_cache_dtype_skip_layers.split(",")]
-    command += chat_options(args, family, forwarded) + forwarded
+    command += parking_flags + chat_options(args, family, forwarded) + forwarded
     environment = dict(selected["environment"])
     environment.update(family.get("environment", {}))
     environment.update(act_quant_info["environment"])
