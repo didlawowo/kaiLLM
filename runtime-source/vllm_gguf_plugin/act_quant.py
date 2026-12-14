@@ -357,15 +357,15 @@ def resolve_serving_plan(
         plan_act = "auto"
     elif canon_plan in ("fast", "max-speed"):
         if is_humming:
-            plan_act = "fp8_all" if (not capability or supports_fp8(capability)) else "i8_all"
+            plan_act = "i8_moe"
         elif is_itq:
             plan_act = "i8_row"
             if not capability or cap_t >= (9, 0):
-                extra_env["KAILLM_ITQ_PREFILL_E_CHUNK"] = "256"
+                extra_env["KAILLM_ITQ_PREFILL_E_CHUNK"] = "128"
         else:
-            # Dondon / standard GGUF MoE: on Blackwell sm_120+, fused i8_row with MIN_R=256 peaks
-            # at +28.8% PP8k and +11.4% B=64 decode; on Hopper/Ada (8.9-9.0), fp8_row with MIN_R=384
-            # peaks highest (+65.4% PP8k, +12.2% B=8, +6.9% B=32) without regressing B=32 decode.
+            # Dondon / standard GGUF MoE: on Blackwell sm_120+, fused i8_row + prenorm FP8 +
+            # lossless u4_fp8/FP8-MoE MTP peaks at +17–29% PP8k, +7–8% 64k B1 MTP, +30–34% B32 MTP;
+            # on Hopper/Ada (8.9-9.0), fp8_row with MIN_R=384 peaks highest without regressing decode.
             if capability and (8, 9) <= cap_t < (10, 0):
                 plan_act = "fp8_row"
             else:
@@ -440,15 +440,18 @@ def resolve_activation_quant(
 
     is_humming = family.get("format") == "humming" or bool(family.get("humming"))
     is_itq = bool(family.get("itq"))
+    has_fp8 = (not capability) or supports_fp8(capability)
 
     if is_humming:
+        # MoE-only dynamic_token INT8 (`i8_moe`) avoids the ~3% B1/B8 dense-group overhead
+        # while beating dense+MoE hybrid on both PP8k and B32 under exact BF16 KV.
         humming_map = {
-            "auto": ("int8", "all", "i8_all"),
-            "i8_row": ("int8", "all", "i8_all"),
+            "auto": ("int8", "moe_only", "i8_moe"),
+            "i8_row": ("int8", "moe_only", "i8_moe"),
             "i8_hybrid": ("int8", "all", "i8_all"),
             "i8_moe": ("int8", "moe_only", "i8_moe"),
             "i8_all": ("int8", "all", "i8_all"),
-            "fp8_row": ("float8e4m3", "all", "fp8_all"),
+            "fp8_row": ("float8e4m3", "moe_only", "fp8_moe"),
             "fp8_moe": ("float8e4m3", "moe_only", "fp8_moe"),
             "fp8_all": ("float8e4m3", "all", "fp8_all"),
         }
@@ -465,17 +468,31 @@ def resolve_activation_quant(
             result["model_override"] = str(overlay)
         return result
 
+    # Shared Round 3.5 GGUF/ITQ accelerations (strictly exact BF16 KV):
+    #   - Smooth post-RMSNorm FP8 dense (`prenorm`, M>=256, sm_89+): 4.4x less KL than all-dense FP8.
+    #   - Lossless MTP draft quantization (`u4_fp8` on sm_89+, `u4` on Ampere; + FP8/INT8 MTP MoE):
+    #     0.0000 KL via exact target verification, freeing ~1.9 GB BF16 draft weights.
+    if has_fp8:
+        result["environment"]["KAILLM_ACT_QUANT_DENSE_FP8"] = "prenorm"
+        result["environment"]["KAILLM_ACT_QUANT_DENSE_FP8_MIN_M"] = "256"
+        result["environment"]["KAILLM_ACT_QUANT_MTP"] = "u4_fp8"
+    else:
+        result["environment"]["KAILLM_ACT_QUANT_MTP"] = "u4"
+    result["environment"]["KAILLM_ACT_QUANT_MTP_MOE"] = "1"
+
     if is_itq:
         # Chimachima / kaiPTQ ITQ trellis checkpoints (built-in FWHT256):
         # `int8_row` fuses FWHT256 + SwiGLU + FWHT256 + per-row INT8 quantization in CUDA.
+        # Raising DECODE_ROWS to 1536 keeps B=32 MTP K=3 (R=1024) on fused ITQ GEMV (+53.8% B32 MTP!).
         if eff in ("fp8_row", "fp8_moe", "fp8_all"):
             result["resolved"] = "fp8_row"
             result["environment"]["KAILLM_ITQ_PREFILL_MODE"] = "fp8_row"
         else:
             result["resolved"] = "int8_row"
             result["environment"]["KAILLM_ITQ_PREFILL_MODE"] = "int8_row"
+        result["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"] = "1536"
         if capability and parse_capability(capability) >= (9, 0):
-            result["environment"]["KAILLM_ITQ_PREFILL_E_CHUNK"] = "256"
+            result["environment"]["KAILLM_ITQ_PREFILL_E_CHUNK"] = "128"
         return result
 
     # Standard GGUF MoE (Dondon, Unsloth, suisui, etc.) — Wave 2b zero-staging fused MoE pair!

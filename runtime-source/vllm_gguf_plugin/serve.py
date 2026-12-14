@@ -140,7 +140,7 @@ def parser():
         default=None,
         help="High-level speed/fidelity serving preset: "
              "exact = BF16/FP16 activations (default), "
-             "balanced = universal sm_80+ INT8 activation quant (near-zero KL delta, +8% to +60% prefill & +8% B=64 decode), "
+             "balanced = universal sm_80+ 8-bit activation quant (near-zero KL delta, faster prefill & high-batch decode; exact BF16 KV), "
              "fast/speed = peak 8-bit throughput for the target GPU, "
              "max-speed/ultra = fast + --trust-me-bro 1",
     )

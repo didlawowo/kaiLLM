@@ -72,8 +72,10 @@ class ActQuantTests(unittest.TestCase):
 
     def test_dondon_gguf_dispatch_across_architectures(self):
         family = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": False}
-        # Auto selects universal i8_row + Wave 2b fused MoE pair (MIN_R=384) on Ampere, Hopper, and Blackwell
-        for cap in ("8.0", "8.6", "9.0", "12.0"):
+        # Auto selects universal i8_row + fused MoE pair (MIN_R=384) + lossless MTP quant;
+        # Hopper/Blackwell (sm_89+) also enable prenorm FP8 dense (M>=256) and u4_fp8 MTP,
+        # while Ampere (sm_80/86) cleanly uses u4 MTP and skips FP8 dense.
+        for cap in ("8.0", "8.6"):
             res = act_quant.resolve_activation_quant("auto", family=family, capability=cap)
             self.assertEqual(res["resolved"], "i8_row")
             self.assertEqual(
@@ -82,6 +84,24 @@ class ActQuantTests(unittest.TestCase):
                     "KAILLM_ACT_QUANT_MOE": "i8_row",
                     "KAILLM_ACT_QUANT_MOE_FUSED_PAIR": "1",
                     "KAILLM_ACT_QUANT_MOE_MIN_R": "384",
+                    "KAILLM_ACT_QUANT_MTP": "u4",
+                    "KAILLM_ACT_QUANT_MTP_MOE": "1",
+                },
+            )
+            self.assertIsNone(res["fallback_reason"])
+        for cap in ("9.0", "12.0"):
+            res = act_quant.resolve_activation_quant("auto", family=family, capability=cap)
+            self.assertEqual(res["resolved"], "i8_row")
+            self.assertEqual(
+                res["environment"],
+                {
+                    "KAILLM_ACT_QUANT_MOE": "i8_row",
+                    "KAILLM_ACT_QUANT_MOE_FUSED_PAIR": "1",
+                    "KAILLM_ACT_QUANT_MOE_MIN_R": "384",
+                    "KAILLM_ACT_QUANT_DENSE_FP8": "prenorm",
+                    "KAILLM_ACT_QUANT_DENSE_FP8_MIN_M": "256",
+                    "KAILLM_ACT_QUANT_MTP": "u4_fp8",
+                    "KAILLM_ACT_QUANT_MTP_MOE": "1",
                 },
             )
             self.assertIsNone(res["fallback_reason"])
@@ -91,29 +111,48 @@ class ActQuantTests(unittest.TestCase):
         self.assertEqual(hopper["resolved"], "fp8_row")
         self.assertEqual(hopper["environment"]["KAILLM_ACT_QUANT_MOE"], "fp8_row")
         self.assertEqual(hopper["environment"]["KAILLM_ACT_QUANT_MOE_FUSED_PAIR"], "1")
+        self.assertEqual(hopper["environment"]["KAILLM_ACT_QUANT_DENSE_FP8"], "prenorm")
         self.assertIsNone(hopper["fallback_reason"])
 
         ampere = act_quant.resolve_activation_quant("fp8_row", family=family, capability="8.6")
         self.assertEqual(ampere["resolved"], "i8_row")
         self.assertEqual(ampere["environment"]["KAILLM_ACT_QUANT_MOE"], "i8_row")
+        self.assertNotIn("KAILLM_ACT_QUANT_DENSE_FP8", ampere["environment"])
         self.assertIn("8.6", ampere["fallback_reason"])
 
     def test_chimachima_itq_dispatch(self):
         family = {"architecture": "qwen4exp", "format": "gguf", "humming": False, "itq": True}
         auto_sm86 = act_quant.resolve_activation_quant("auto", family=family, capability="8.6")
         self.assertEqual(auto_sm86["resolved"], "int8_row")
-        self.assertEqual(auto_sm86["environment"], {"KAILLM_ITQ_PREFILL_MODE": "int8_row"})
+        self.assertEqual(
+            auto_sm86["environment"],
+            {
+                "KAILLM_ITQ_PREFILL_MODE": "int8_row",
+                "KAILLM_ITQ_MOE_DECODE_ROWS": "1536",
+                "KAILLM_ACT_QUANT_MTP": "u4",
+                "KAILLM_ACT_QUANT_MTP_MOE": "1",
+            },
+        )
 
         fp8_sm80 = act_quant.resolve_activation_quant("fp8_row", family=family, capability="8.0")
         self.assertEqual(fp8_sm80["resolved"], "int8_row")
-        self.assertEqual(fp8_sm80["environment"], {"KAILLM_ITQ_PREFILL_MODE": "int8_row"})
+        self.assertEqual(fp8_sm80["environment"]["KAILLM_ITQ_PREFILL_MODE"], "int8_row")
+        self.assertEqual(fp8_sm80["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"], "1536")
         self.assertIsNotNone(fp8_sm80["fallback_reason"])
 
         fp8_sm120 = act_quant.resolve_activation_quant("fp8_row", family=family, capability="12.0")
         self.assertEqual(fp8_sm120["resolved"], "fp8_row")
         self.assertEqual(
             fp8_sm120["environment"],
-            {"KAILLM_ITQ_PREFILL_MODE": "fp8_row", "KAILLM_ITQ_PREFILL_E_CHUNK": "256"},
+            {
+                "KAILLM_ITQ_PREFILL_MODE": "fp8_row",
+                "KAILLM_ITQ_PREFILL_E_CHUNK": "128",
+                "KAILLM_ITQ_MOE_DECODE_ROWS": "1536",
+                "KAILLM_ACT_QUANT_DENSE_FP8": "prenorm",
+                "KAILLM_ACT_QUANT_DENSE_FP8_MIN_M": "256",
+                "KAILLM_ACT_QUANT_MTP": "u4_fp8",
+                "KAILLM_ACT_QUANT_MTP_MOE": "1",
+            },
         )
 
     def test_dokidoki_inspection_config_patching_and_overlay(self):
@@ -254,10 +293,11 @@ class ActQuantTests(unittest.TestCase):
 
         bal_c = act_quant.resolve_serving_plan("balanced", family=chima, capability="12.0")
         self.assertEqual(bal_c["resolved"], "int8_row")
-        self.assertEqual(bal_c["environment"]["KAILLM_ITQ_PREFILL_E_CHUNK"], "256")
+        self.assertEqual(bal_c["environment"]["KAILLM_ITQ_PREFILL_E_CHUNK"], "128")
+        self.assertEqual(bal_c["environment"]["KAILLM_ITQ_MOE_DECODE_ROWS"], "1536")
 
         bal_k = act_quant.resolve_serving_plan("balanced", family=doki, capability="12.0")
-        self.assertEqual(bal_k["resolved"], "i8_all")
+        self.assertEqual(bal_k["resolved"], "i8_moe")
 
         # fast / speed -> Blackwell Dondon MIN_R=256; Hopper Dondon fp8_row; Ampere Dondon i8_row
         fast_sm120 = act_quant.resolve_serving_plan("speed", family=dondon, capability="12.0")

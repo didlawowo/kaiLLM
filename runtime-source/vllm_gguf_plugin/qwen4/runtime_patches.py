@@ -705,7 +705,7 @@ def _patch_quant_embed_and_hc_dtype() -> None:
             @wraps(orig_mtp_compute_logits)
             def mtp_compute_logits_with_perm_and_bias(self, hidden_states, spec_step_idx=0):
                 perm = getattr(self, "_kaillm_mtp_perm", None)
-                if perm is not None:
+                if perm is not None and not getattr(self, "_kaillm_mtp_own_lm_head", False):
                     if perm.device != hidden_states.device:
                         perm = perm.to(hidden_states.device)
                         self._kaillm_mtp_perm = perm
@@ -716,6 +716,40 @@ def _patch_quant_embed_and_hc_dtype() -> None:
                 return orig_mtp_compute_logits(self, hidden_states, spec_step_idx=spec_step_idx)
 
             mtp_mod.Qwen4ExpMTP.compute_logits = mtp_compute_logits_with_perm_and_bias
+
+        orig_mtp_load_weights = getattr(mtp_mod.Qwen4ExpMTP, "load_weights", None)
+        if orig_mtp_load_weights is not None:
+            @wraps(orig_mtp_load_weights)
+            def mtp_load_weights_with_quant(self, weights):
+                loaded = orig_mtp_load_weights(self, weights)
+                from .mtp_quant import maybe_quantize_qwen4_mtp
+
+                maybe_quantize_qwen4_mtp(self)
+                return loaded
+
+            mtp_mod.Qwen4ExpMTP.load_weights = mtp_load_weights_with_quant
+
+        # Allow quantized standalone MTP draft heads to keep their own quantized lm_head
+        # without triggering torch.equal(draft.weight, target.weight) on GGUF ParallelLMHead.
+        try:
+            from vllm.v1.worker.gpu.spec_decode.eagle import utils as _eagle_utils
+
+            if not getattr(_eagle_utils, "_kaillm_should_share_patched", False):
+                _orig_should_share = _eagle_utils._should_share
+
+                @wraps(_orig_should_share)
+                def _kaillm_should_share(eagle, flag, draft, target):
+                    if flag == "has_own_lm_head" and getattr(eagle, "_kaillm_mtp_own_lm_head", False):
+                        return False
+                    if draft is not None and target is not None:
+                        if not hasattr(draft, "weight") or not hasattr(target, "weight"):
+                            return not getattr(eagle, flag, False)
+                    return _orig_should_share(eagle, flag, draft, target)
+
+                _eagle_utils._should_share = _kaillm_should_share
+                _eagle_utils._kaillm_should_share_patched = True
+        except Exception:
+            pass
 
         mtp_mod.Qwen4ExpMultiTokenPredictor.__init__ = pred_init
         mtp_mod.Qwen4ExpMTP.__init__ = mtp_init

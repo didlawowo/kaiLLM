@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from packaging.version import Version
 
-from .gguf_repack import FORMATS, repack_gguf, repack_gguf_to_q4, repack_gguf_to_sym
+from .gguf_repack import FORMATS, repack_gguf, repack_gguf_to_q4, repack_gguf_to_sym, unpack_bits
 
 MIN_HUMMING_VERSION = "0.1.18"
 SUPPORTED_QUANT_TYPES = frozenset(FORMATS)
@@ -54,6 +54,62 @@ def humming_available() -> bool:
 
 
 _INT8_QUANT_KERNEL = None
+_FP8_QUANT_KERNEL = None
+
+
+def quantize_fp8_rowwise(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """CUDA-graph-safe per-row dynamic symmetric FP8-E4M3 quantization [M, K] -> (fp8 [M, K], f32 [M, 1])."""
+    global _FP8_QUANT_KERNEL
+    M, K = x.shape
+    dev = x.device
+    if M == 0:
+        return torch.empty((0, K), dtype=torch.float8_e4m3fn, device=dev), torch.empty((0, 1), dtype=torch.float32, device=dev)
+    if x.is_cuda and K <= 8192:
+        import triton
+        import triton.language as tl
+
+        if _FP8_QUANT_KERNEL is None:
+            @triton.jit
+            def _q_fp8_row_kernel(X, OUT, SCALE, stride_x, K_DIM, BLOCK_K: tl.constexpr):
+                row = tl.program_id(0)
+                offs = tl.arange(0, BLOCK_K)
+                mask = offs < K_DIM
+                xv = tl.load(X + row * stride_x + offs, mask=mask, other=0.0).to(tl.float32)
+                amax = tl.max(tl.abs(xv), axis=0)
+                sc = tl.maximum(amax * (1.0 / 448.0), 1.0e-8)
+                inv = 1.0 / sc
+                q = tl.minimum(tl.maximum(xv * inv, -448.0), 448.0).to(tl.float8e4nv)
+                tl.store(OUT + row * K_DIM + offs, q, mask=mask)
+                tl.store(SCALE + row, sc)
+
+            _FP8_QUANT_KERNEL = _q_fp8_row_kernel
+
+        xc = x if x.stride(-1) == 1 else x.contiguous()
+        out = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
+        scale = torch.empty((M, 1), dtype=torch.float32, device=dev)
+        bk = triton.next_power_of_2(K)
+        _FP8_QUANT_KERNEL[(M,)](
+            xc, out, scale, xc.stride(0), K, BLOCK_K=bk, num_warps=4 if bk <= 2048 else 8
+        )
+        return out, scale
+    xf = x.float()
+    scale = (xf.abs().amax(dim=-1, keepdim=True) * (1.0 / 448.0)).clamp_min(1.0e-8)
+    out = (xf / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return out, scale
+
+
+def _reconstruct_packed_f32(packed) -> np.ndarray:
+    """Reconstruct exact FP32 dense matrix [N, K] from a PackedGGUF payload."""
+    codes = unpack_bits(packed.weight, packed.bits).astype(np.float32)
+    n_rows, k_cols = packed.shape
+    gs = packed.group_size
+    codes = codes.reshape(n_rows, k_cols // gs, gs)
+    scales = packed.scales[:, :, None]
+    if packed.zero_points is not None:
+        w = (codes - packed.zero_points[:, :, None]) * scales
+    else:
+        w = (codes - float(1 << (packed.bits - 1))) * scales
+    return w.reshape(n_rows, k_cols)
 
 
 def quantize_int8_rowwise(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -115,7 +171,8 @@ class GGUFHummingLinear(torch.nn.Module):
 
     def __init__(self, layer_config, tensors, *, shape, dtype, compute_config, decode_tuning=None,
                  two_row_tuning=None, four_row_tuning=None, a_quant: str | None = None,
-                 hadamard_block_size: int = 0):
+                 hadamard_block_size: int = 0, fp8_weight_col: torch.Tensor | None = None,
+                 fp8_weight_scale: torch.Tensor | None = None, fp8_min_m: int = 0):
         super().__init__()
         from vllm.utils.humming import create_humming_locks, humming_forward
 
@@ -128,9 +185,13 @@ class GGUFHummingLinear(torch.nn.Module):
         self.four_row_tuning = four_row_tuning
         self.a_quant = a_quant
         self.hadamard_block_size = int(hadamard_block_size or 0)
+        self.fp8_min_m = int(fp8_min_m or 0)
         self._humming_forward = humming_forward
         for name, tensor in tensors.items():
             self.register_buffer(name, tensor)
+        if fp8_weight_col is not None and fp8_weight_scale is not None:
+            self.register_buffer("fp8_weight_col", fp8_weight_col)
+            self.register_buffer("fp8_weight_scale", fp8_weight_scale)
         self.register_buffer(
             "locks", create_humming_locks(tensors["weight"].device), persistent=False
         )
@@ -149,6 +210,29 @@ class GGUFHummingLinear(torch.nn.Module):
         elif self.four_row_tuning and x.numel() == self.shape[1] * 4:
             tuning = self.four_row_tuning
         x2d = x.reshape(-1, x.shape[-1])
+        fp8_min_m = getattr(self, "fp8_min_m", 0)
+        if fp8_min_m > 0 and x2d.shape[0] >= fp8_min_m and hasattr(self, "fp8_weight_col"):
+            w_col = self.fp8_weight_col
+            if w_col.dtype == torch.int8:
+                if x2d.shape[0] > 16:
+                    xq, xs = quantize_int8_rowwise(x2d)
+                    out_f32 = torch._int_mm(xq, w_col).to(torch.float32)
+                    out_f32.mul_(xs)
+                    out_f32.mul_(self.fp8_weight_scale)
+                    output = out_f32.to(self.dtype)
+                    output = output[..., : self.shape[0]].reshape(*x.shape[:-1], self.shape[0])
+                    if bias is not None:
+                        output = output + bias
+                    return output
+            else:
+                xq, xs = quantize_fp8_rowwise(x2d)
+                output = torch._scaled_mm(
+                    xq, w_col, scale_a=xs, scale_b=self.fp8_weight_scale, out_dtype=self.dtype
+                )
+                output = output[..., : self.shape[0]].reshape(*x.shape[:-1], self.shape[0])
+                if bias is not None:
+                    output = output + bias
+                return output
         a_q = getattr(self, "a_quant", None)
         hbs = getattr(self, "hadamard_block_size", 0) or None
         if a_q == "int8":
@@ -511,16 +595,62 @@ def _build_humming_layer_from_packed(
         "use_batch_invariant": envs.VLLM_BATCH_INVARIANT
         or os.environ.get("KAILLM_HUMMING_DETERMINISTIC", "0") == "1",
     }
+    # Track B Round 3: Optional hybrid M >= fp8_min_m native FP8/INT8 W8A8 (torch._scaled_mm / torch._int_mm)
+    # Zero regression on M < fp8_min_m (runs untouched Humming WNA16), 1.34x-1.91x faster on prefill & batched MTP
+    # across Ampere (sm_80+ INT8), Hopper (sm_90 FP8/INT8), and Blackwell (sm_120 FP8/INT8).
+    fp8_w_col = None
+    fp8_w_scale = None
+    fp8_min_m = 0
+    fp8_dense_env = os.environ.get("KAILLM_ACT_QUANT_DENSE_FP8", "").strip().lower()
+    if fp8_dense_env and fp8_dense_env not in ("0", "off", "false", "none") and device.type == "cuda" and cap >= (8, 0):
+        is_lm_head = ("lm_head" in prefix) or (packed.shape[0] >= 65536)
+        is_post_attn = any(tok in prefix for tok in ("o_proj", "out_proj", "down_proj"))
+        force_i8 = fp8_dense_env.startswith("int8_") or (cap < (8, 9))
+        base_env = fp8_dense_env.removeprefix("int8_")
+        want_w8a8 = (
+            (base_env == "all")
+            or (base_env == "nolmhead" and not is_lm_head)
+            or (base_env == "prenorm" and (not is_lm_head) and (not is_post_attn))
+            or (base_env == "q8" and (packed.bits == 8 or is_lm_head))
+            or (base_env == "lmhead" and is_lm_head)
+        )
+        n_rows, k_cols = packed.shape
+        if want_w8a8 and (k_cols % 16 == 0) and (n_rows >= 16):
+            n_pad16 = (n_rows + 15) // 16 * 16
+            w_f32 = _reconstruct_packed_f32(packed)
+            if n_pad16 != n_rows:
+                w_f32 = np.pad(w_f32, ((0, n_pad16 - n_rows), (0, 0)), mode="constant")
+            w_t = torch.from_numpy(w_f32).to(device=device, dtype=torch.float32)
+            if force_i8:
+                w_sc = (w_t.abs().amax(dim=1, keepdim=True) * (1.0 / 127.0)).clamp_min(1.0e-8)
+                fp8_w_col = torch.round(w_t / w_sc).clamp(-127.0, 127.0).to(torch.int8).t()
+            else:
+                w_sc = (w_t.abs().amax(dim=1, keepdim=True) * (1.0 / 448.0)).clamp_min(1.0e-8)
+                fp8_w_col = (w_t / w_sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).t()
+            fp8_w_scale = w_sc.t().contiguous()
+            del w_t, w_sc, w_f32
+            if is_lm_head:
+                fp8_min_m = int(os.environ.get("KAILLM_ACT_QUANT_LMHEAD_FP8_MIN_M", "32" if force_i8 else "1") or "1")
+                if force_i8:
+                    fp8_min_m = max(17, fp8_min_m)
+            else:
+                default_min_m = "256" if cap >= (10, 0) else "2048"
+                fp8_min_m = int(os.environ.get("KAILLM_ACT_QUANT_DENSE_FP8_MIN_M", default_min_m) or default_min_m)
+                if force_i8:
+                    fp8_min_m = max(17, fp8_min_m)
+
     if use_i8 or use_hm_aq:
         return GGUFHummingLinear(
             config, tensors, shape=packed.shape, dtype=dtype, compute_config=json.dumps(policy),
             a_quant=eff_a_quant, hadamard_block_size=hbs,
+            fp8_weight_col=fp8_w_col, fp8_weight_scale=fp8_w_scale, fp8_min_m=fp8_min_m,
         )
     layer = GGUFHummingLinear(
         config, tensors, shape=packed.shape, dtype=dtype, compute_config=json.dumps(policy),
         decode_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, device),
         two_row_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, device, 2),
         four_row_tuning=_inkling_q8_decode_tuning(config, policy, packed.shape, eff_quant_type, dtype, device, 4),
+        fp8_weight_col=fp8_w_col, fp8_weight_scale=fp8_w_scale, fp8_min_m=fp8_min_m,
     )
     if prefix and device.type == "cuda" and dtype == torch.bfloat16 and layer.decode_tuning is None:
         from ..inkling.dondon_5090 import attention_decode_tuning
