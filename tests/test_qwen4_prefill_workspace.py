@@ -546,9 +546,12 @@ class TestPrefillWorkspace(unittest.TestCase):
                 pw.DEFAULT_ALLOC_CONF,
             )
 
-        # With --kv-offloading-size, expandable_segments is NOT added.
+        # With --kv-offloading-size, expandable_segments is NOT added. Le parking du depot
+        # (kaiLLM#1/#2) prend ce drapeau pour une demande de parking et exige alors le cache de
+        # prefixes : on le passe, sinon plan() refuse le demarrage (comportement voulu).
         args_offload = serve.parser().parse_args(
-            ["model.gguf", "--extra-vllm-args", '["--kv-offloading-size","8"]']
+            ["model.gguf", "--enable-prefix-caching",
+             "--extra-vllm-args", '["--kv-offloading-size","8"]']
         )
         with patch.object(serve, "IS_WINDOWS", False):
             prep_off = serve.prepare_command(args_offload, selected, family=family)
