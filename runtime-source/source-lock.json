@@ -498,7 +498,7 @@
     "vllm_gguf_plugin/qwen35_metadata.py": "71841d124570b43aa1b4beceb11ca91ff84b4dfa2ad64c3aaaafbb71403f0da0",
     "vllm_gguf_plugin/qwen4/__init__.py": "3e9e3d50f87635389b9a39b9727545551657f9c5b971f0a348378e5ca529b415",
     "vllm_gguf_plugin/qwen4/engram.py": "40f26cc8e62601acb25aae83388cc53e6de65790be46a5db3efa04d84576317d",
-    "vllm_gguf_plugin/qwen4/kv_parking.py": "55481d68cdea080ed5d12ceac0db05d5f4ffd3e0ec642c9176dd00345b3d7ad4",
+    "vllm_gguf_plugin/qwen4/kv_parking.py": "c709bf0e37b671e55de4340e087af4adb1880b29527342742816ad3027b92b30",
     "vllm_gguf_plugin/qwen4/moe.py": "e513b5e9e1a1f8e2cb48e48b493a0062e3aa57f8115d2ea64a99777bc76262c2",
     "vllm_gguf_plugin/qwen4/mtp_quant.py": "680bdbd4c7b757b6042a4e1ed097cc98124e2c6917f6223da14aaee3558735cf",
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",

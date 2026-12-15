@@ -29,6 +29,10 @@ kaillm serve MODEL.gguf --enable-prefix-caching --kv-parking-gib 6.5 ...
 - prefix caching is off (parking reloads blocks on a prefix-cache hit, and GDN states are only kept in `align` mode);
 - `VLLM_USE_SIMPLE_KV_OFFLOAD` is set (SimpleCPUOffloadConnector is not verified on hybrid groups);
 - the backend is not `native`;
+- the requested size does not fit the container memory (Engram table + engine + parking + one
+  conversation in flight + margin, against the cgroup limit or 26 GiB when unreadable);
+- a `--kv-cache-dtype` forwarded in `--extra-vllm-args` is not a QSA dtype (it would override the
+  plugin's own flag in vLLM), or `--kv-offloading-size` is forwarded without a positive value;
 - the model is not Qwen4-Exp.
 
 Keep `prefix_cache_retention_interval` at its default (0): only the semantic checkpoints are kept, so one or
