@@ -45,10 +45,28 @@ two GDN states per conversation are parked.
   other `cache_dtype`, and for a `kv_cache_scheme` (`models/qwen4_exp/nvidia/qsa.py`). TurboQuant's layer
   selection also needs `layer_types` in the config (`turboquant/config.py`). `kaillm serve` now refuses these
   dtypes for Qwen4-Exp before vLLM starts.
-- **fp8 (`--kv-cache-dtype fp8`): supported by the QSA path.** Below sm_89 (RTX 30xx) the cache is stored as
-  bytes and decoded by the kernel; from sm_89 it is viewed as `float8_e4m3fn`. The indexer follows the dtype;
-  the GDN states keep their own dtype. The scales are the defaults (1.0): values above 448 saturate, so the
-  quality cost must be measured before use. `--kv-cache-dtype-skip-layers` keeps chosen layers in BF16.
+- **fp8 (`--kv-cache-dtype fp8`): supported by the QSA path, checked by reading the code (not measured).**
+  - Below sm_89 (RTX 3090 is sm_86) the cache is a `uint8` tensor: `reshape_and_cache_flash` writes e4m3
+    bytes (saturating conversion of `x / scale`) and the QSA kernel decodes each byte in registers
+    (`_maybe_dequant` in `nvidia/ops/qsa.py`, exact for normal and subnormal values, scale folded into the
+    softmax and output scales). From sm_89 the cache is viewed as `float8_e4m3fn`.
+  - Only the main K/V of the 10 QSA layers change. **The indexer does not follow `--kv-cache-dtype`**: its
+    cache dtype comes from `attention_config.indexer_kv_dtype` (`auto` = BF16 for Qwen4-Exp). Keep it at
+    `auto` on a 3090: an fp8 indexer cache uses `torch.float8_e4m3fn`, which Triton cannot lower below sm_89.
+    This is why fp8 saves 10,240 bytes per token, not 12,288.
+  - The GDN states keep their own dtype (`mamba_ssm_cache_dtype`); the `align` prefix-caching mode and the
+    parking copy the fp8 blocks as raw bytes, so both are dtype-agnostic.
+  - Speed: on sm_86 with a `uint8` cache the fused QSA prepare kernel is disabled
+    (`use_fused_qsa_prepare`), so each QSA layer runs the unfused norm + RoPE + cache-write path. The decode
+    speed must be measured against BF16.
+  - `--kv-cache-dtype-skip-layers` keeps chosen layers in BF16 (by layer index).
+- **fp8 scales.** vLLM has no option to set or compute KV scales in this build: scales come only from a
+  checkpoint `kv_cache_scheme`, which the QSA path refuses, so every layer runs with 1.0. K is normalized
+  (`k_norm`) and stays well below 448, so saturation is unlikely for K; the risk is precision on small V
+  values (e4m3 resolution near 0 at scale 1.0 is about 0.002). A per-layer calibration needs no new kernel:
+  the write takes the layer buffers `_k_scale` / `_v_scale` and the kernel takes `_k_scale_float` /
+  `_v_scale_float`, both per layer. It needs measured amax per QSA layer (amax / 448) on real prompts, set
+  after weight loading and before graph capture. Not done here: no measurement is available.
 
 ## Memory cost
 
@@ -72,4 +90,19 @@ Pinned host memory counts against the container memory limit. Four conversations
 - Parked blocks travel over the same PCIe link as Engram rows.
 - Speculative decoding (MTP) with offloading: the ring capacity grows with the draft tokens; hits still land on
   block boundaries, but this combination has not been exercised.
-- fp8 quality with default scales.
+- fp8 quality with default scales, and decode speed without the fused QSA prepare on sm_86.
+
+## MTP draft (speculative decoding)
+
+The draft's CUDA graph capture failed on the 3090 with vision and the pinned Engram table. Probable cause,
+from the code (to confirm on a GPU): the draft loads after the target, the automatic GGUF expert offload sees
+little free VRAM and sends the draft's routed experts to host RAM, and that MoE path copies expert ids to
+the CPU inside the captured graph. Details and the fix: `runtime-source/vllm_gguf_plugin/qwen4/draft_graphs.py`.
+
+- The draft's experts now stay in VRAM when they fit (free VRAM >= experts + 512 MiB). They come out of the
+  KV pool. `KAILLM_QWEN4_MTP_EXPERT_OFFLOAD=1` restores the old placement;
+  `KAILLM_QWEN4_MTP_EXPERT_MARGIN_MIB` changes the margin.
+- If the draft's experts are in host RAM anyway, the draft runs eager (prefill and decode) instead of failing
+  the capture; the target keeps its graphs. The log says `MTP draft CUDA graphs -> none`.
+- `KAILLM_QWEN4_DRAFT_GRAPHS` overrides this: `auto` (default), `all` (stock vLLM), `decode` (draft prefill
+  eager, draft decode captured), `none` (draft fully eager). Use `decode` then `none` if capture still fails.

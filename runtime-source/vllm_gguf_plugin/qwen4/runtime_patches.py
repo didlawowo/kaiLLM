@@ -1008,6 +1008,72 @@ def _patch_gdn_sm75() -> None:
         pass
 
 
+def _is_qwen4_draft(model) -> bool:
+    return type(model).__name__ == "Qwen4ExpMTP"
+
+
+def _apply_draft_graph_policy(speculator, cudagraph_mode) -> str | None:
+    """Downgrade the draft's CUDA graph managers per `draft_graphs.draft_graph_policy`.
+
+    Only the Qwen4-Exp MTP draft is touched; the target model runner keeps its graphs.
+    Returns the policy applied, or None when the speculator is not a Qwen4 draft.
+    """
+    from .draft_graphs import (
+        CAPTURE_ALL,
+        DRAFT_EAGER,
+        draft_graph_policy,
+        module_has_host_experts,
+    )
+
+    model = getattr(speculator, "model", None)
+    if model is None or not _is_qwen4_draft(model):
+        return None
+    policy, reason = draft_graph_policy(module_has_host_experts(model))
+    if policy == CAPTURE_ALL or not cudagraph_mode:
+        return policy
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import (
+        SpeculatorCudaGraphManager,
+    )
+
+    speculator.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
+        speculator.vllm_config,
+        speculator.device,
+        CUDAGraphMode.NONE,
+        speculator.num_speculative_steps + 1,
+    )
+    if policy == DRAFT_EAGER:
+        speculator.decode_cudagraph_manager = SpeculatorCudaGraphManager(
+            speculator.vllm_config, speculator.device, CUDAGraphMode.NONE, decode_query_len=1
+        )
+    msg = (
+        f"kaiLLM qwen4: MTP draft CUDA graphs -> {policy} "
+        f"(draft prefill eager{', draft decode eager' if policy == DRAFT_EAGER else ''}; "
+        f"target graphs unchanged): {reason}"
+    )
+    print(msg, file=sys.stderr, flush=True)
+    logger.info("%s", msg)
+    return policy
+
+
+def _patch_mtp_draft_cudagraphs() -> None:
+    """Hook the target-dependent AR speculator so the Qwen4 MTP draft cannot break capture."""
+    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as spec_mod
+
+    cls = spec_mod.TargetDependentARSpeculator
+    if getattr(cls, "_kaillm_qwen4_draft_graphs", False):
+        return
+    orig_init_cg = cls.init_cudagraph_manager
+
+    @wraps(orig_init_cg)
+    def init_cudagraph_manager(self, cudagraph_mode):
+        orig_init_cg(self, cudagraph_mode)
+        _apply_draft_graph_policy(self, cudagraph_mode)
+
+    cls.init_cudagraph_manager = init_cudagraph_manager
+    cls._kaillm_qwen4_draft_graphs = True
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -1021,4 +1087,9 @@ def install() -> None:
     except ImportError:
         # Older vLLM builds without vllm.models.qwen4_exp (e.g. CPU unit-test env).
         return
+    try:
+        _patch_mtp_draft_cudagraphs()
+    except ImportError:
+        # vLLM without the model runner v2 target-dependent speculator.
+        pass
     _INSTALLED = True

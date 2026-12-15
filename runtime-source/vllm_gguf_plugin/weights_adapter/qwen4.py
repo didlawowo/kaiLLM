@@ -807,6 +807,19 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         if total_exp <= 0:
             return
         free_bytes, total_bytes = torch.cuda.mem_get_info()
+        if getattr(self, "is_mtp", False) and not force:
+            # The draft loads after the target: host-RAM experts would put a host sync in
+            # the draft's CUDA graphs (see qwen4/draft_graphs.py). Keep them when they fit.
+            from ..qwen4.draft_graphs import mtp_keeps_experts_in_vram
+
+            if mtp_keeps_experts_in_vram(free_bytes, total_exp):
+                print(
+                    f"kaiLLM qwen4: MTP draft experts kept in VRAM "
+                    f"({total_exp / (1 << 20):.0f} MiB, GPU free={free_bytes / (1 << 30):.2f} GiB)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
         # Reserve space for remaining non-expert weights (~1.7 GiB on 6 GB, ~3.0 GiB on >=8 GB)
         # + exact KV cache + runtime scratch. On <=6 GB Turing GPUs (5.62 GiB usable), reserve
         # 5120 MiB so all 40/40 routed expert layers offload cleanly to CPU RAM, keeping VRAM
