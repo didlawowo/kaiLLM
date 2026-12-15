@@ -25,6 +25,13 @@ from ..qwen4_metadata import (
     read_gguf_header_full,
     resolve_qwen4_shards,
 )
+from ..qwen4_vision import (
+    PATCH_EMBED_PROJ,
+    PATCH_EMBED_SLICES,
+    detect_mmproj,
+    fuse_patch_embed,
+    name_map as qwen4_vision_name_map,
+)
 from ..weight_utils import (
     SCALAR_GGUF_TYPES,
     _evict_gguf_reader_pages,
@@ -66,6 +73,15 @@ _SCALAR_DTYPE_TO_QTYPE = {
     torch.float16: int(gguf.GGMLQuantizationType.F16),
     torch.bfloat16: int(gguf.GGMLQuantizationType.BF16),
 }
+
+
+def _module_name(target: str) -> str:
+    """Module owning a mapped parameter (`visual.merger.norm`, `visual.patch_embed.proj`)."""
+    for slice_suffix in (".t0", ".t1"):
+        if target.endswith(slice_suffix):
+            target = target[: -len(slice_suffix)]
+            break
+    return target.rsplit(".", 1)[0]
 
 _COMMON_LAYER_SUFFIXES = {
     "hc_attn_norm.weight": "attn_hyper_connection.hc_norm.weight",
@@ -382,6 +398,43 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         paths = resolve_qwen4_shards(model_path)
         metadata, _, _ = read_gguf_header_full(paths[0])
 
+        # A Qwen3-VL projector beside the checkpoint serves the same shards as a VLM.
+        # Only the multimodal target owns a tower: the MTP drafter is always text-only,
+        # and `--language-model-only` skips loading projector weights while keeping the
+        # `language_model.` prefix expected by `Qwen4ExpForConditionalGeneration`.
+        is_multimodal = (
+            not self.is_mtp
+            and getattr(model_config.hf_config, "vision_config", None) is not None
+        )
+        mm_cfg = getattr(model_config, "multimodal_config", None)
+        language_model_only = bool(getattr(mm_cfg, "language_model_only", False))
+        self.mmproj = None
+        if is_multimodal and not language_model_only:
+            text_hidden = metadata.get("qwen4exp.embedding_length")
+            self.mmproj = detect_mmproj(
+                model_path,
+                hidden_size=int(text_hidden) if text_hidden is not None else None,
+            )
+        self._vision_map: dict[str, str] = {}
+        self._vision_modules: list[str] = []
+        if self.mmproj is not None:
+            projector_metadata, projector_tensors, _ = read_gguf_header_full(self.mmproj)
+            projector_names = {t["name"] for t in projector_tensors}
+            self._vision_map = qwen4_vision_name_map(projector_metadata, projector_names)
+            self._vision_modules = [
+                _module_name(target)
+                for entry in projector_tensors
+                if entry["name"] in self._vision_map
+                and entry["tensor_type"].name in SCALAR_GGUF_TYPES
+                for target in (self._vision_map[entry["name"]],)
+            ]
+            logger.info(
+                "Qwen4-VL: %d projector tensors of %s served with %s",
+                len(self._vision_map),
+                self.mmproj.name,
+                model_path,
+            )
+
         # Fast header scan across all shards (avoids opening 11.52 GB shard-2 via gguf.GGUFReader).
         tensor_meta: dict[str, dict] = {}
         shard_tensor_names: dict[Path, set[str]] = {}
@@ -582,6 +635,23 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 raise ValueError(f"Unmapped Qwen4 GGUF tensors: {unexpected}")
             mapping = {name: target for name, target in mapping.items() if name in virtual_names}
 
+        # Projector tensors live in their own file: they are outside the text
+        # mapping checks above and join the map once it has been filtered.
+        if self._vision_map:
+            mapping.update(self._vision_map)
+        if is_multimodal:
+            # The multimodal wrapper (`Qwen4ExpForConditionalGeneration`) holds
+            # the text model under `language_model` (even with `--language-model-only`),
+            # while text-only classes take bare `model.` / `lm_head.` prefixes.
+            mapping = {
+                source: (
+                    "language_model." + target
+                    if target.startswith(("model.", "lm_head."))
+                    else target
+                )
+                for source, target in mapping.items()
+            }
+
         unquantized = [
             mapping[name].removesuffix(".weight")
             for name, qtype in virtual_types.items()
@@ -601,6 +671,10 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                             f"mtp.layers.{text_config.num_hidden_layers + int(parts[2])}.{parts[3]}"
                         )
             unquantized.extend(extra_unq)
+
+        # The vision tower is stored unquantized (BF16 weights, F32 norms): register its
+        # modules so the GGUF path allocates them as plain parameters.
+        unquantized.extend(self._vision_modules)
 
         # GDN V-head grouped->tiled inverse permutation (matches llama.cpp qwen35/qwen4exp GDN export).
         rows_perm: dict[str, torch.Tensor] = {}
@@ -660,7 +734,8 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
             compact_override = False
 
         self.load_spec = GGUFLoadSpec(
-            weights_source=[str(p) for p in active_shards],
+            weights_source=[str(p) for p in active_shards]
+            + ([str(self.mmproj)] if self.mmproj is not None else []),
             unquantized_modules=unquantized,
             gguf_to_hf_name_map=mapping,
             gguf_row_permutations=rows_perm or None,
@@ -677,13 +752,21 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
 
         model.gguf_paths = list(self.load_spec.weights_source)
+        # Under `Qwen4ExpForConditionalGeneration`, unwrap `language_model` so
+        # `causal_load_weights` loads ITQ stages + compensators once, QSA layers
+        # share `topk_indices_buffer` (saving 1.21 GiB VRAM), and CPU expert
+        # offload inspects the language model's decoder layers.
+        text_model = getattr(model, "language_model", model)
+        if text_model is not model:
+            mmproj_str = str(self.mmproj) if self.mmproj is not None else None
+            text_model.gguf_paths = [p for p in model.gguf_paths if p != mmproj_str]
         self._parameter_dtypes: dict[str, torch.dtype] = {}
         self._quantized_qkv_layers: set[str] = set()
         self._deferred_input_gathers: dict[str, torch.nn.Module] = {}
 
         # Share one QSA topk_indices_buffer across QSA layers (saves 9 x 134 MiB = 1.21 GiB VRAM).
         shared_topk = None
-        for layer in getattr(getattr(model, "model", None), "layers", ()):
+        for layer in getattr(getattr(text_model, "model", None), "layers", ()):
             sa = getattr(layer, "self_attn", None)
             if sa is not None and hasattr(sa, "topk_indices_buffer"):
                 buf = sa.topk_indices_buffer
@@ -735,13 +818,27 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         if env in ("0", "false", "no", "off") or not torch.cuda.is_available():
             return
         force = env in ("1", "true", "yes", "on")
-        layers_list = getattr(getattr(model, "model", None), "layers", None)
+        text_model = getattr(model, "language_model", model)
+        layers_list = getattr(getattr(text_model, "model", None), "layers", None)
         if layers_list is None or not len(layers_list):
             return
         total_exp = sum(self._layer_expert_bytes.values())
         if total_exp <= 0:
             return
         free_bytes, total_bytes = torch.cuda.mem_get_info()
+        if getattr(self, "is_mtp", False) and not force:
+            # The draft loads after the target: host-RAM experts would put a host sync in
+            # the draft's CUDA graphs (see qwen4/draft_graphs.py). Keep them when they fit.
+            from ..qwen4.draft_graphs import mtp_keeps_experts_in_vram
+
+            if mtp_keeps_experts_in_vram(free_bytes, total_exp):
+                print(
+                    f"kaiLLM qwen4: MTP draft experts kept in VRAM "
+                    f"({total_exp / (1 << 20):.0f} MiB, GPU free={free_bytes / (1 << 30):.2f} GiB)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
         # Reserve space for remaining non-expert weights (~1.7 GiB on 6 GB, ~3.0 GiB on >=8 GB)
         # + exact KV cache + runtime scratch. On <=6 GB Turing GPUs (5.62 GiB usable), reserve
         # 5120 MiB so all 40/40 routed expert layers offload cleanly to CPU RAM, keeping VRAM
@@ -830,6 +927,17 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         pending_hc_types: dict[str, int] = {}
         pending_qtypes: dict[str, int] = {}
         exp_yields = 0
+        patch_slices: dict[str, torch.Tensor] = {}
+
+        def _cast_patch_embed(fused: torch.Tensor) -> torch.Tensor:
+            target_dtype = getattr(self, "_parameter_dtypes", {}).get(PATCH_EMBED_PROJ)
+            if (
+                fused.is_floating_point()
+                and target_dtype is not None
+                and target_dtype.is_floating_point
+            ):
+                return fused.to(dtype=target_dtype)
+            return fused
 
         for name, weight in gguf_quant_weights_iterator_multi(
             self.load_spec.weights_source,
@@ -839,6 +947,16 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
             col_splits=self.load_spec.gguf_col_splits,
             evict_page_cache=bool(getattr(self, "_cpu_expert_offload_active", False)),
         ):
+            # The vision tower's Conv3d weight arrives as two temporal slices: hold them
+            # and emit the fused parameter once both are read.
+            if name in PATCH_EMBED_SLICES:
+                patch_slices[name] = weight
+                if len(patch_slices) == len(PATCH_EMBED_SLICES):
+                    fused = fuse_patch_embed(patch_slices)
+                    patch_slices.clear()
+                    if fused is not None:
+                        yield PATCH_EMBED_PROJ, _cast_patch_embed(fused)
+                continue
             is_type = name.endswith(".qweight_type")
             base = (
                 name.removesuffix(".qweight_type") + ".weight"
@@ -932,6 +1050,11 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 continue
 
             yield name, weight
+
+        if patch_slices:
+            fused = fuse_patch_embed(patch_slices)
+            if fused is not None:
+                yield PATCH_EMBED_PROJ, _cast_patch_embed(fused)
 
         if getattr(self, "_cpu_expert_offload_active", False):
             _drop_file_page_cache(self.load_spec.weights_source)

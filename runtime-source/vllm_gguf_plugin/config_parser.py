@@ -60,7 +60,13 @@ class GGUFConfigParser(ConfigParserBase):
         elif config.model_type == "nanbeige":
             model_type = "NanbeigeForCausalLM"
         elif config.model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
-            model_type = "Qwen4ExpForCausalLM"
+            # `qwen4_exp` is the multimodal metadata written when a projector sits
+            # beside the checkpoint; a text-only checkpoint keeps `qwen4_exp_text`.
+            model_type = (
+                "Qwen4ExpForConditionalGeneration"
+                if getattr(config, "vision_config", None) is not None
+                else "Qwen4ExpForCausalLM"
+            )
         elif config.model_type == "qwen4_exp_mtp":
             model_type = "Qwen4ExpMTP"
         elif config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:

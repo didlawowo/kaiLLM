@@ -3,12 +3,15 @@
 
 import argparse
 import json
+import logging
 import os
 import sys
 from pathlib import Path
 
 from . import serving_defaults, serving_policy as policy
-from .native.platform_compat import exec_or_run
+from .native.platform_compat import IS_WINDOWS, exec_or_run
+
+logger = logging.getLogger(__name__)
 
 
 def positive(value):
@@ -464,6 +467,27 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     if chima_xs_verifier:
         environment["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         environment["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    if family.get("architecture") == "qwen4exp":
+        # Validate QSA prefill workspace env vars at CLI startup rather than inside the engine.
+        from .qwen4.prefill_workspace import (
+            minimum_budget_mib,
+            prefill_workspace_mode,
+            set_default_allocator_conf,
+        )
+
+        prefill_workspace_mode()
+        minimum_budget_mib()
+        has_kv_connector = not {
+            "--kv-offloading-size",
+            "--kv-transfer-config",
+            "--kv-offloading-backend",
+        }.isdisjoint(overrides)
+        if has_kv_connector:
+            logger.info("qwen4exp with KV connector/offloading: keeping stock PyTorch allocator")
+        elif not IS_WINDOWS:
+            # Reduce PyTorch reserve fragmentation on tight-VRAM GPUs unless the user
+            # already configured PYTORCH_CUDA_ALLOC_CONF / PYTORCH_ALLOC_CONF (even empty).
+            set_default_allocator_conf(environment)
     if getattr(args, "dspine", None):
         # The paths of the DSpine measurements, unless set: one GDN state per request with the deferred commit
         # kernel, CUDA split-KV verification attention, and KV groups sized for the drafter's layers.

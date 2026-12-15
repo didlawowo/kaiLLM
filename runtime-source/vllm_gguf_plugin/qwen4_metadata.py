@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import tempfile
 from pathlib import Path
@@ -22,7 +23,7 @@ from .qwen35_metadata import (
     resolve_gguf_shards,
 )
 
-_CACHE_VERSION = 2
+_CACHE_VERSION = 3
 QWEN4_PRETOKENIZER = QWEN35_PRETOKENIZER
 
 _GGUF_SCALARS = {
@@ -558,10 +559,102 @@ def resolve_qwen4_shards(model: str | Path) -> list[Path]:
     return resolve_gguf_shards(path)
 
 
+def text_only_metadata_dir(metadata_dir: str | Path) -> str:
+    """Return a text-only twin of a multimodal GGUF metadata directory.
+
+    A speculative drafter inherits the target's metadata directory; with a
+    projector beside the checkpoint that directory is multimodal, while the MTP
+    head predicts text only. Propagates the original GGUF file path in
+    ``complete.json["source"]`` so MTP residual-permutation auto-detection keeps
+    working.
+    """
+    source = Path(metadata_dir)
+    config_path = source / "config.json"
+    if not config_path.is_file():
+        return str(source)
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if "vision_config" not in config:
+        return str(source)
+    destination = source.with_name(source.name + "-text")
+
+    def _is_valid_twin(path: Path) -> bool:
+        marker = path / "complete.json"
+        if not marker.is_file():
+            return False
+        try:
+            info = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (
+            isinstance(info, dict)
+            and info.get("version") == _CACHE_VERSION
+            and info.get("text_only") is True
+            and (path / "config.json").is_file()
+        )
+
+    if _is_valid_twin(destination):
+        return str(destination)
+
+    gguf_source = str(source)
+    src_complete = source / "complete.json"
+    if src_complete.is_file():
+        try:
+            src_info = json.loads(src_complete.read_text(encoding="utf-8"))
+            if isinstance(src_info, dict) and src_info.get("source"):
+                gguf_source = str(src_info["source"])
+        except (OSError, ValueError):
+            pass
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(destination) + ".lock"):
+        if _is_valid_twin(destination):
+            return str(destination)
+        # An interrupted earlier attempt or older cache version can leave a partial dir behind.
+        shutil.rmtree(destination, ignore_errors=True)
+        text_config = dict(config.get("text_config") or config)
+        text_config["architectures"] = ["Qwen4ExpForCausalLM"]
+        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+            path = Path(tmp)
+            for entry in source.iterdir():
+                if entry.name in ("config.json", "complete.json", "preprocessor_config.json"):
+                    continue
+                target_entry = path / entry.name
+                try:
+                    target_entry.symlink_to(entry.resolve())
+                except OSError:
+                    if entry.is_dir():
+                        shutil.copytree(entry, target_entry)
+                    else:
+                        shutil.copy2(entry, target_entry)
+            (path / "config.json").write_text(
+                json.dumps(text_config, ensure_ascii=False), encoding="utf-8"
+            )
+            (path / "complete.json").write_text(
+                json.dumps(
+                    {
+                        "source": gguf_source,
+                        "metadata_source": str(source),
+                        "version": _CACHE_VERSION,
+                        "text_only": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            path.rename(destination)
+    return str(destination)
+
+
 def prepare_qwen4_metadata(
-    model: str | Path, cache_dir: str | Path | None = None
+    model: str | Path,
+    cache_dir: str | Path | None = None,
+    *,
+    vision: bool = True,
 ) -> str | None:
-    """Create local HF metadata for `qwen4exp`; return None for other architectures."""
+    """Create local HF metadata for `qwen4exp`; return None for other architectures.
+
+    `vision=False` writes text-only metadata (no projector, no multimodal config),
+    which a speculative drafter can use even when the target serves images.
+    """
     path = Path(model)
     if not path.is_file():
         return None
@@ -570,14 +663,25 @@ def prepare_qwen4_metadata(
     shards = resolve_qwen4_shards(path)
     if peek_gguf_architecture(shards[0]) != "qwen4exp":
         return None
+    from .qwen4_vision import detect_mmproj
+
+    # Read shard 0 header once when needed, or check embedding_length to avoid
+    # pairing a projector from a different hidden_size model in a shared folder.
+    mmproj = detect_mmproj(path) if vision else None
+    mmproj_identity = None
+    if mmproj is not None:
+        st = mmproj.stat()
+        mmproj_identity = (str(mmproj.resolve()), st.st_size, st.st_mtime_ns)
     fingerprint = repr(
         (
             "qwen4exp",
             _CACHE_VERSION,
+            vision,
             [
                 (str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns)
                 for p in shards
             ],
+            mmproj_identity,
         )
     )
     key = hashlib.sha256(fingerprint.encode()).hexdigest()
@@ -586,6 +690,34 @@ def prepare_qwen4_metadata(
     if (destination / "complete.json").is_file():
         return str(destination)
     metadata, shard0_tensors, _ = read_gguf_header_full(shards[0])
+    # Re-validate mmproj against exact text hidden_size once shard0 metadata is read.
+    if mmproj is not None:
+        text_hidden = metadata.get("qwen4exp.embedding_length")
+        if text_hidden is not None:
+            validated = detect_mmproj(path, hidden_size=int(text_hidden))
+            if validated != mmproj:
+                mmproj = validated
+                mmproj_identity = (
+                    (str(mmproj.resolve()), mmproj.stat().st_size, mmproj.stat().st_mtime_ns)
+                    if mmproj is not None
+                    else None
+                )
+                fingerprint = repr(
+                    (
+                        "qwen4exp",
+                        _CACHE_VERSION,
+                        vision,
+                        [
+                            (str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns)
+                            for p in shards
+                        ],
+                        mmproj_identity,
+                    )
+                )
+                key = hashlib.sha256(fingerprint.encode()).hexdigest()
+                destination = root / "vllm-gguf" / key
+                if (destination / "complete.json").is_file():
+                    return str(destination)
     tensor_names: set[str] = {t["name"] for t in shard0_tensors}
     tensor_shapes: dict[str, tuple[int, ...]] = {
         t["name"]: t["shape"] for t in shard0_tensors
@@ -604,6 +736,33 @@ def prepare_qwen4_metadata(
             return str(destination)
         config = qwen4_config_dict(metadata, tensor_names, tensor_shapes)
         tokenizer, tokenizer_config = qwen4_tokenizer_dicts(metadata)
+        extra_files: dict = {}
+        generation_pad_id = config["pad_token_id"]
+        if mmproj is not None:
+            from .qwen4_vision import (
+                preprocessor_config_dict,
+                vision_config_dict,
+                vision_token_ids,
+            )
+
+            projector_metadata, projector_tensors, _ = read_gguf_header_full(mmproj)
+            projector_names = {t["name"] for t in projector_tensors}
+            text_config = dict(config)
+            text_config.pop("architectures", None)
+            generation_pad_id = text_config["pad_token_id"]
+            config = {
+                "model_type": "qwen4_exp",
+                "architectures": ["Qwen4ExpForConditionalGeneration"],
+                "text_config": text_config,
+                "vision_config": vision_config_dict(
+                    projector_metadata, projector_names
+                ),
+                "tie_word_embeddings": bool(text_config.get("tie_word_embeddings", False)),
+                **vision_token_ids(metadata),
+            }
+            extra_files["preprocessor_config.json"] = preprocessor_config_dict(
+                projector_metadata, projector_names
+            )
         with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
             path = Path(tmp)
             files = {
@@ -612,12 +771,13 @@ def prepare_qwen4_metadata(
                 "tokenizer_config.json": tokenizer_config,
                 "generation_config.json": {
                     "eos_token_id": qwen4_eog_ids(metadata),
-                    "pad_token_id": config["pad_token_id"],
+                    "pad_token_id": generation_pad_id,
                 },
                 "complete.json": {
                     "source": str(Path(model).resolve()),
                     "version": _CACHE_VERSION,
                 },
+                **extra_files,
             }
             for name, value in files.items():
                 (path / name).write_text(

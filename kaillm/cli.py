@@ -114,7 +114,42 @@ def _is_host_engram_only_shard(path: Path) -> bool:
         return False
 
 
-def _gguf_vram_weight_bytes(model_path: Path, arch: str | None) -> int:
+def _find_qwen4_mmproj(model_path: Path, hidden_size: int | None = None) -> Path | None:
+    """Locate an adjacent compatible Qwen3-VL mmproj GGUF for auto-KV weight sizing."""
+    override = os.environ.get("KAILLM_QWEN4_MMPROJ", "").strip()
+    if override:
+        if override.lower() in ("0", "false", "no", "off", "none"):
+            return None
+        cand = Path(override).expanduser()
+        return cand if cand.is_file() else None
+    seen_dirs: set[Path] = set()
+    for directory in (model_path.parent, model_path.parent.parent):
+        resolved_dir = directory.resolve()
+        if resolved_dir in seen_dirs:
+            continue
+        seen_dirs.add(resolved_dir)
+        for cand in sorted(directory.glob("*mmproj*.gguf")):
+            if not cand.is_file():
+                continue
+            md = _read_gguf_kv_header(cand)
+            if md.get("general.type") != "mmproj":
+                continue
+            if not str(md.get("clip.projector_type") or "").startswith("qwen3vl"):
+                continue
+            proj_dim = md.get("clip.vision.projection_dim")
+            if hidden_size is not None and proj_dim is not None and int(proj_dim) != int(hidden_size):
+                continue
+            return cand
+    return None
+
+
+def _gguf_vram_weight_bytes(
+    model_path: Path,
+    arch: str | None,
+    *,
+    hidden_size: int | None = None,
+    language_model_only: bool = False,
+) -> int:
     total = 0
     for shard in _gguf_shards(model_path):
         if not shard.is_file():
@@ -122,6 +157,10 @@ def _gguf_vram_weight_bytes(model_path: Path, arch: str | None) -> int:
         if arch == "qwen4exp" and _is_host_engram_only_shard(shard):
             continue
         total += shard.stat().st_size
+    if arch == "qwen4exp" and not language_model_only:
+        mmproj = _find_qwen4_mmproj(model_path, hidden_size=hidden_size)
+        if mmproj is not None and mmproj.is_file():
+            total += mmproj.stat().st_size
     return total
 
 
@@ -407,7 +446,12 @@ def _auto_kv_cache_bytes(model: str, max_model_len: int, gpu: dict | None, stage
         md = _read_gguf_kv_header(model_path)
         arch = md.get("general.architecture")
         estimate = _estimate_kv_bytes(model_path, max_model_len, has_dspark=_has_flag(forwarded, "--dspark"))
-        raw_weights = _gguf_vram_weight_bytes(model_path, arch)
+        extra_raw = _flag_value(forwarded, "--extra-vllm-args") or ""
+        lm_only = _has_flag(forwarded, "--language-model-only") or "--language-model-only" in extra_raw
+        hidden_size = _first_int(md, "qwen4exp.embedding_length", 0) or None
+        raw_weights = _gguf_vram_weight_bytes(
+            model_path, arch, hidden_size=hidden_size, language_model_only=lm_only
+        )
     elif model_path.is_dir() and (model_path / "config.json").is_file():
         estimate, arch = _estimate_humming_kv_bytes(model_path, max_model_len)
         raw_weights = _safetensors_vram_weight_bytes(model_path)

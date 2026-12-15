@@ -75,6 +75,10 @@ def _downgrade_cudagraph_mode_for_eager_breaks(vllm_config, reason: str) -> bool
         target = CUDAGraphMode.PIECEWISE if breakable else CUDAGraphMode.NONE
     except ImportError:
         target = "PIECEWISE" if breakable else "NONE"
+    # Vision plus paged Engram can need full eager mode when draft experts spill
+    # to host RAM on tight-VRAM GPUs. Opt-in per deployment.
+    if os.getenv("KAILLM_QWEN4_VISION_EAGER") == "1":
+        target = getattr(type(mode), "NONE", "NONE")
     prev_name = getattr(mode, "name", str(mode))
     new_name = getattr(target, "name", str(target))
     comp.cudagraph_mode = target
@@ -804,6 +808,55 @@ def _bind_qsa_prefill_args(
     )
 
 
+class _LogitsBudgetEnvs:
+    """`vllm.envs` seen by `qsa_indexer` with a smaller `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`.
+
+    `vllm.envs` is cached after start-up, so changing `os.environ` would not reach the
+    indexer: its module-level `envs` name is swapped for the duration of one call.
+    """
+
+    def __init__(self, base, max_logits_mb: int) -> None:
+        self._base = base
+        self.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB = int(max_logits_mb)
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+def _make_prefill_workspace_guard(idx_ops):
+    """Build the OOM policy of `qsa_select_paged_prefill` from the environment."""
+    from .prefill_workspace import (
+        PrefillWorkspaceGuard,
+        minimum_budget_mib,
+        prefill_workspace_mode,
+        stock_budget_mib,
+    )
+
+    def capturing() -> bool:
+        return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+    def empty_cache() -> None:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    oom = getattr(torch, "OutOfMemoryError", None) or torch.cuda.OutOfMemoryError
+    guard = PrefillWorkspaceGuard(
+        prefill_workspace_mode(),
+        stock_budget_mib(idx_ops.envs),
+        minimum_budget_mib(),
+        empty_cache=empty_cache,
+        oom_types=(oom,),
+        capturing=capturing,
+    )
+    logger.info(
+        "Qwen4 QSA prefill workspace: mode=%s, stock budget %d MiB, minimum %d MiB",
+        guard.mode,
+        guard.default_mib,
+        guard.min_mib,
+    )
+    return guard
+
+
 def _patch_qsa_sm75() -> None:
     """Allow FP16 & TU116 NO_TC execution in QSA attention, indexer, and caches."""
     from vllm.models.qwen4_exp.common import qsa_cache as cache_mod
@@ -1157,11 +1210,41 @@ def _patch_qsa_sm75() -> None:
         if k_eff < block_topk:
             block_indices[:, k_eff:].fill_(-1)
 
+    prefill_guard = _make_prefill_workspace_guard(idx_ops)
+
+    # `qsa_select_paged_prefill` allocates its two workspaces (logits and top-k) before
+    # writing any rows of `block_indices`, so a failed allocation leaves the output buffer
+    # untouched and the call can be replayed cleanly with a smaller budget.
+    # Re-entrancy guard falls back to the stock budget if a nested call ever occurs.
+    prefill_in_flight = False
+
+    def select_prefill_with_budget(budget_mib, args, kwargs):
+        nonlocal prefill_in_flight
+        if budget_mib is None:
+            return orig_select_prefill(*args, **kwargs)
+        if prefill_in_flight:
+            logger.warning(
+                "Qwen4 QSA prefill: re-entrant call, keeping the stock logits workspace"
+            )
+            return orig_select_prefill(*args, **kwargs)
+        stock_envs = idx_ops.envs
+        prefill_in_flight = True
+        idx_ops.envs = _LogitsBudgetEnvs(stock_envs, budget_mib)
+        try:
+            return orig_select_prefill(*args, **kwargs)
+        finally:
+            idx_ops.envs = stock_envs
+            prefill_in_flight = False
+
     @wraps(orig_select_prefill)
     def select_prefill_safe(*args, **kwargs):
         q = args[0] if args else kwargs["q"]
         if q.dtype != torch.float16 and (not q.is_cuda or torch.cuda.get_device_capability(q.device) >= (8, 0)):
-            return orig_select_prefill(*args, **kwargs)
+            if prefill_guard.mode == "strict":
+                return orig_select_prefill(*args, **kwargs)
+            return prefill_guard.run(
+                lambda budget_mib: select_prefill_with_budget(budget_mib, args, kwargs)
+            )
         (
             q,
             k_cache,
@@ -1276,6 +1359,75 @@ def _patch_gdn_sm75() -> None:
         pass
 
 
+def _is_qwen4_draft(model) -> bool:
+    return type(model).__name__ == "Qwen4ExpMTP"
+
+
+def _apply_draft_graph_policy(speculator, cudagraph_mode) -> str | None:
+    """Downgrade the draft's CUDA graph managers per `draft_graphs.draft_graph_policy`.
+
+    Only the Qwen4-Exp MTP draft is touched; the target model runner keeps its graphs.
+    Returns the policy applied, or None when the speculator is not a Qwen4 draft.
+    """
+    from .draft_graphs import (
+        CAPTURE_ALL,
+        DRAFT_EAGER,
+        draft_graph_policy,
+        module_has_host_experts,
+    )
+
+    model = getattr(speculator, "model", None)
+    if model is None or not _is_qwen4_draft(model):
+        return None
+    policy, reason = draft_graph_policy(module_has_host_experts(model))
+    if policy == CAPTURE_ALL or not cudagraph_mode:
+        return policy
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import (
+        SpeculatorCudaGraphManager,
+    )
+
+    speculator.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
+        speculator.vllm_config,
+        speculator.device,
+        CUDAGraphMode.NONE,
+        speculator.num_speculative_steps + 1,
+    )
+    if policy == DRAFT_EAGER:
+        speculator.decode_cudagraph_manager = SpeculatorCudaGraphManager(
+            speculator.vllm_config,
+            speculator.device,
+            CUDAGraphMode.NONE,
+            decode_query_len=1,
+        )
+    msg = (
+        f"kaiLLM qwen4: MTP draft CUDA graphs -> {policy} "
+        f"(draft prefill eager{', draft decode eager' if policy == DRAFT_EAGER else ''}; "
+        f"target graphs unchanged): {reason}"
+    )
+    print(msg, file=sys.stderr, flush=True)
+    logger.info("%s", msg)
+    return policy
+
+
+def _patch_mtp_draft_cudagraphs() -> None:
+    """Hook the target-dependent AR speculator so the Qwen4 MTP draft cannot break capture."""
+    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as spec_mod
+
+    cls = spec_mod.TargetDependentARSpeculator
+    if getattr(cls, "_kaillm_qwen4_draft_graphs", False):
+        return
+    orig_init_cg = cls.init_cudagraph_manager
+
+    @wraps(orig_init_cg)
+    def init_cudagraph_manager(self, cudagraph_mode):
+        orig_init_cg(self, cudagraph_mode)
+        _apply_draft_graph_policy(self, cudagraph_mode)
+
+    cls.init_cudagraph_manager = init_cudagraph_manager
+    cls._kaillm_qwen4_draft_graphs = True
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -1289,4 +1441,15 @@ def install() -> None:
     except ImportError:
         # Older vLLM builds without vllm.models.qwen4_exp (e.g. CPU unit-test env).
         return
+    try:
+        _patch_mtp_draft_cudagraphs()
+    except ImportError:
+        # vLLM without the model runner v2 target-dependent speculator.
+        pass
+    try:
+        from . import prefill_metrics
+
+        prefill_metrics.install()
+    except Exception:  # noqa: BLE001 - a metric must never stop the server from starting
+        logger.exception("Qwen4 QSA prefill workspace: metrics not installed")
     _INSTALLED = True

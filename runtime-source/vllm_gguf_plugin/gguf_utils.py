@@ -361,23 +361,22 @@ def maybe_patch_hf_config_from_gguf(
         text_config = hf_config.get_text_config()
         text_config.update({"tie_word_embeddings": not has_lm_head})
 
-    # Patch multimodal config if mmproj.gguf exists
-    mmproj_path = detect_gguf_multimodal(model)
-    if mmproj_path is not None:
-        vision_config = extract_vision_config_from_gguf(str(mmproj_path))
-
-        # Create HF config for Gemma3 multimodal
-        text_config = hf_config.get_text_config()
-        is_gemma3 = hf_config.model_type in ("gemma3", "gemma3_text")
-        if vision_config is not None and is_gemma3:
-            new_hf_config = Gemma3Config(
-                text_config=text_config,
-                vision_config=vision_config,
-                architectures=["Gemma3ForConditionalGeneration"],
-            )
-            if vocab_size is not None:
-                new_hf_config.text_config.update({"vocab_size": vocab_size})
-            hf_config = new_hf_config
+    # Patch multimodal config for Gemma3 if mmproj.gguf exists (Qwen4-VL builds
+    # its multimodal config directly in `qwen4_metadata.prepare_qwen4_metadata`).
+    if hf_config.model_type in ("gemma3", "gemma3_text"):
+        mmproj_path = detect_gguf_multimodal(model)
+        if mmproj_path is not None:
+            vision_config = extract_vision_config_from_gguf(str(mmproj_path))
+            text_config = hf_config.get_text_config()
+            if vision_config is not None:
+                new_hf_config = Gemma3Config(
+                    text_config=text_config,
+                    vision_config=vision_config,
+                    architectures=["Gemma3ForConditionalGeneration"],
+                )
+                if vocab_size is not None:
+                    new_hf_config.text_config.update({"vocab_size": vocab_size})
+                hf_config = new_hf_config
 
     return hf_config
 
