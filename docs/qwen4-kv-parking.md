@@ -120,11 +120,12 @@ had 469 MiB free and 531 MiB reserved but unused by PyTorch. Details:
   the same selection. A lowered budget stays lowered; each recovery logs a WARNING with a counter. An OOM
   during a CUDA graph capture is never retried. `strict` restores the old behaviour (an OOM kills the
   engine), `off` uses the minimum budget from the start. Any other value stops the server at start-up.
-- For `qwen4exp`, `kaillm serve` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` before the server
-  starts, unless the container already sets `PYTORCH_CUDA_ALLOC_CONF` or `PYTORCH_ALLOC_CONF` (even empty).
-  The Inkling notes advise against expandable segments with `--kv-offloading-size`, and parking uses the same
-  offload connector: if parking misbehaves, set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` in the
-  container to turn it off without a new image. Not yet measured on the 3090.
+- The allocator default is only set when **no parking** is in use: with `--kv-offloading-size` the server
+  leaves `PYTORCH_CUDA_ALLOC_CONF` alone, because the kaiLLM notes advise against expandable segments with
+  the offload connector parking uses, and that combination is not measured yet. Without parking,
+  `kaillm serve` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` before the server's first CUDA
+  call, unless the container already sets `PYTORCH_CUDA_ALLOC_CONF` or `PYTORCH_ALLOC_CONF` (even empty).
+  An invalid `KAILLM_QWEN4_PREFILL_WORKSPACE` now fails at the CLI, before the server starts.
 - The stock budget is read with a fallback (`prefill_workspace.stock_budget_mib`): a release that renames
   `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` must not stop the server from starting, this path being a safety net.
 - Metrics of the fallback, served through the engine process registry (vLLM collects it in `/metrics` with

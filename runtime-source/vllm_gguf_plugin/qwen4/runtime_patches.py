@@ -557,6 +557,7 @@ def _make_prefill_workspace_guard(idx_ops):
         PrefillWorkspaceGuard,
         minimum_budget_mib,
         prefill_workspace_mode,
+        stock_budget_mib,
     )
 
     def capturing() -> bool:
@@ -569,7 +570,7 @@ def _make_prefill_workspace_guard(idx_ops):
     oom = getattr(torch, "OutOfMemoryError", None) or torch.cuda.OutOfMemoryError
     guard = PrefillWorkspaceGuard(
         prefill_workspace_mode(),
-        int(idx_ops.envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB),
+        stock_budget_mib(idx_ops.envs),
         minimum_budget_mib(),
         empty_cache=empty_cache,
         oom_types=(oom,),
@@ -937,15 +938,35 @@ def _patch_qsa_sm75() -> None:
 
     prefill_guard = _make_prefill_workspace_guard(idx_ops)
 
+    # `qsa_select_paged_prefill` allocates its two workspaces (the logits one and the top-k one)
+    # before it writes a single row of `block_indices` (release v0.1.0rc6,
+    # `models/qwen4_exp/nvidia/ops/qsa_indexer.py`, lines 620-628, then the chunk loop). A failed
+    # allocation therefore leaves the output buffer untouched and the call can be replayed with a
+    # smaller budget: nothing half-written is published.
+    #
+    # The model forward runs on the engine core's single thread (vLLM v1 executes the batch in one
+    # thread per engine process, no data-parallel replica here), so the temporary swap of
+    # `idx_ops.envs` below cannot be observed by a concurrent prefill. Should that ever change, the
+    # re-entrancy guard falls back to the stock budget instead of handing a wrong one to a nested call.
+    prefill_in_flight = False
+
     def select_prefill_with_budget(budget_mib, args, kwargs):
+        nonlocal prefill_in_flight
         if budget_mib is None:
             return orig_select_prefill(*args, **kwargs)
+        if prefill_in_flight:
+            logger.warning(
+                "Qwen4 QSA prefill: re-entrant call, keeping the stock logits workspace"
+            )
+            return orig_select_prefill(*args, **kwargs)
         stock_envs = idx_ops.envs
+        prefill_in_flight = True
         idx_ops.envs = _LogitsBudgetEnvs(stock_envs, budget_mib)
         try:
             return orig_select_prefill(*args, **kwargs)
         finally:
             idx_ops.envs = stock_envs
+            prefill_in_flight = False
 
     @wraps(orig_select_prefill)
     def select_prefill_safe(*args, **kwargs):

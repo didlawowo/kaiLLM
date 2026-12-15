@@ -419,6 +419,39 @@ class TestPrefillWorkspace(unittest.TestCase):
         self.assertEqual(guard.run(call), "ok")
         self.assertEqual(guard.recoveries, 1)
 
+    def test_repli_collant_redescend_si_le_budget_memorise_echoue(self):
+        # Un budget de repli memorise qui echoue encore doit redescendre, pas remonter au stock.
+        guard = pw.PrefillWorkspaceGuard(
+            pw.AUTO,
+            512,
+            64,
+            empty_cache=lambda: None,
+            oom_types=(FakeOOM,),
+        )
+        premiers = []
+
+        def premier_appel(budget_mib):
+            premiers.append(budget_mib)
+            if budget_mib is None or budget_mib > 128:
+                raise FakeOOM("plein")
+            return "ok"
+
+        self.assertEqual(guard.run(premier_appel), "ok")
+        self.assertEqual(guard.budget_mib, 128)
+        self.assertEqual(premiers, [None, None, 256, 128])
+
+        seconds = []
+
+        def second_appel(budget_mib):
+            seconds.append(budget_mib)
+            if budget_mib is None or budget_mib > 64:
+                raise FakeOOM("plein")
+            return "ok"
+
+        self.assertEqual(guard.run(second_appel), "ok")
+        self.assertEqual(guard.budget_mib, 64)
+        self.assertEqual(seconds, [128, 64])
+
     def test_install_des_metriques_est_idempotent(self):
         from vllm_gguf_plugin.qwen4 import prefill_metrics
 
