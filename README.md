@@ -410,17 +410,18 @@ exact-copy prose recall moves from `100%` (Exact / L1) to `76.6%` (L2) and
 
 Pass `--consensus [N]` (default `N=5`) to `kaillm serve` to fan out each
 `/v1/chat/completions` request into `N` diverse parallel streams in a single
-batched GPU pass (sharing prompt prefill and working alongside `--dspark`),
-returning one selected answer via confidence-weighted voting (structured/MC
-outputs) or AST-guarded code MBR (code/open-ended outputs). This feature is
-**experimental** and has **not been tested with an external standardized
-benchmark or agent harness**; see **[consensus.md](consensus.md)** for full
-details, flags, caveats, and all GPQA Diamond (`N=75`), SciCode 10%, and
-LiveCodeBench 10% results.
+batched GPU pass (sharing prompt prefill and working alongside `--dspark`/MTP),
+returning one selected answer via a unified zero-execution selector (confidence-weighted
+voting for structured/MC outputs, AST-guarded code MBR for coding, and static
+HTML/WebGL hygiene + framing selection for long HTML artifacts). On Qwen4-35B-A3B
+LiveCodeBench `v6` (`175` problems, zero execution), `--consensus` lifts BF16
+`76.57% → 85.14%` (`+8.57 pp` at `N=8`) and 8 GB `dondon` `54.29% → 60.57%`
+(`+6.29 pp` already at `N=2`), with `6/6` clean 3D Voxel HTML scenes. See
+**[consensus.md](consensus.md)** for full details, flags, and caveats.
 
 ```bash
-kaillm serve /path/to/Inkling-2-Mini-dondon-Q2_K_XXS.gguf --max-model-len 49152 \
-  --consensus 5 --dspark /path/to/dspark-Inkling-2-Mini-Q8_0.gguf
+kaillm serve /path/to/Qwen4-35B-A3B-dondon-IQ2_XXS.gguf \
+  --ple /path/to/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file --consensus 2
 ```
 
 ### Inkling chat parsers, auto-KV sizing, and prefix caching
