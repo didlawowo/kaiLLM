@@ -15,7 +15,14 @@ COUNTER = struct.Struct('<Q')
 DRAFT_FIELDS = ('proposals', 'completed_proposals', 'graph_replays', 'eager_steps', 'unclassified_steps')
 
 
-from .native.platform_compat import load_cuda_driver
+try:
+    from .native.platform_compat import load_cuda_driver
+except ImportError:
+    try:
+        from vllm_gguf_plugin.native.platform_compat import load_cuda_driver
+    except ImportError:
+        def load_cuda_driver():
+            return ctypes.CDLL('nvcuda.dll' if os.name == 'nt' else 'libcuda.so.1')
 
 def physical_gpu_uuid(device):
     import torch

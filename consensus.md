@@ -96,4 +96,26 @@ To bypass consensus for an individual request on a `--consensus` server, pass `{
 - **Clear coding reliability & pass-rate improvements:** Across all `226` quantized coding checks (`dondon` + `Q1_0_XS`), `--consensus` improves pass@1 from `62.8%` to **`66.4%`** (`+3.5 pp`, `22W / 14L`), cuts `32k` truncations by **38%** (`45 → 28`), raises clean-stop rate from `80.1%` to **`87.6%`** (higher than 20 GB BF16's `85.0%`), improves LiveCodeBench Python AST validity from `80.7–81.8%` to **`87.5–88.6%`** (`79.6–80.5%` → `86.7–87.6%` combined), and achieves **`56 / 56` (`100.0%`)** on Easy LiveCodeBench across both 1–2-bit checkpoints. On `5.0 GB Q1_0_XS`, `--consensus 7` reaches `73.9%` on LiveCodeBench—within `2.3 pp` of the 20 GB unquantized BF16 reference (`76.1%`).
 - **GPQA Diamond (`N = 75`, `262k`) stays near baseline noise:** At true `T=1.0, top_p=1.0`, both quantized checkpoints already perform close to or at the 20 GB BF16 baseline (`85.3%` and `89.3%` vs `89.3%`), so `--consensus` gives a small gain on `dondon` (`+1.33 pp`, `4W/3L`, `p = 1.000`, eliminating the lone truncation) and a small dip on `Q1_0_XS` (`-4.00 pp`, `1W/4L`, `p = 0.375`), while consistently selecting shorter winning reasoning traces (`-15%` to `-28%` mean winner tokens).
 - **Latency & memory cost:** Batched single-pass execution avoids paying a full `K×` latency multiplier (`1.59×` for `K=5` and `2.14×` for `K=7` on GPQA; `~2.7–3.1×` on coding), but it still costs more wall time and requires `K×` decode KV-cache capacity.
-- **Scope limits:** These results only cover `Inkling-2-Mini` (`dondon Q2_K_XXS` and `chimachima Q1_0_XS`) on custom scripts without an external standardized harness; behavior on other model families, full-dataset benchmarks, and multi-turn agent harnesses remains untested.
+- **Scope limits:** Inkling 2 Mini results above come from custom in-repo scripts on fixed slices; Qwen4-35B-A3B results below cover LiveCodeBench `v6` (`175` problems) and 3D Voxel Pirate Cove (`Three.js` HTML) under the exact same zero-execution consensus strategy.
+
+---
+
+## Qwen4-35B-A3B unified zero-execution results (`N = 1, 2, 4, 8`)
+
+Updated December 12–13, 2026 (`consensus.py` unified zero-execution selector: `diverse` portfolio + live loop guard + `continuous_usage_stats=True` + code-MBR for coding/general turns + static HTML/WebGL hygiene, DeepConf-v2, and framing selector for long HTML/Three.js artifacts + `N = 2` straggler guard — **zero server-side code execution**).
+
+### LiveCodeBench `v6` (`N = 175`, zero execution)
+
+| Checkpoint | `N = 1` (Single Stream) | `--consensus 2` | `--consensus 4` | `--consensus 8` | Best Δ vs `N = 1` |
+|---|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B BF16** (`69.1 GB`) | `76.57%` (`134/175`) | `80.00%` (`140/175`, `+3.43 pp`) | `82.29%` (`144/175`, `+5.71 pp`) | **`85.14%`** (`149/175`, **`+8.57 pp`**) | **`+8.57 pp`** |
+| **Qwen4-35B-A3B `dondon` 8 GB (`IQ2_XXS`)** | `54.29%` (`95/175`) | **`60.57%`** (`106/175`, **`+6.29 pp`**) | `59.43%` (`104/175`, `+5.14 pp`) | **`60.57%`** (`106/175`, **`+6.29 pp`**) | **`+6.29 pp`** |
+
+### 3D Voxel Pirate Cove (`Three.js` HTML, same unified zero-execution selector)
+
+| Checkpoint | `--consensus 2` | `--consensus 4` | `--consensus 8` | Console / Blank Failures |
+|---|---|---|---|---:|
+| **Qwen4-35B-A3B BF16** | `49,565 B` (`22,494` voxels, `16m 22s`) | `59,928 B` (`26,217` voxels, `30m 17s`) | `46,448 B` (`19,962` voxels, `36m 40s`) | **`0 / 3`** (`err=0`, `blank=False`) |
+| **Qwen4-35B-A3B `dondon` 8 GB (`IQ2_XXS`)** | `30,039 B` (`18m 32s`) | `31,070 B` (`50,605` voxels, `32m 57s`) | `22,680 B` (`18m 13s`) | **`0 / 3`** (`err=0`, `blank=False`) |
+
+- **Practical takeaway:** On Qwen4-35B-A3B, `--consensus 2` already captures the full `+6.29 pp` LiveCodeBench gain on `dondon` 8 GB (`54.3% → 60.6%`) and `+3.43 pp` on BF16 (`76.6% → 80.0%`), while BF16 continues scaling monotonically all the way to **`85.14%` (`+8.57 pp`)** at `N = 8`, with `6/6` clean rendered 3D HTML scenes (`0` JS/WebGL errors, `0` blank frames).
