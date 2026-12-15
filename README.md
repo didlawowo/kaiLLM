@@ -13,20 +13,16 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
-- **December 14, 2026 · Serving plans (`--plan`), dynamic activation quantization (`--act`), lossless MTP draft quantization, and native Windows support.**
-  Added `--plan exact|balanced|fast|max-speed` and `--act auto|i8|fp8|none`
-  across Dondon (GGUF), Chimachima (`kaiPTQ` ITQ), and Dokidoki (Humming
-  safetensors) with automatic Ampere (`sm_80/86`) / Hopper (`sm_90`) / Blackwell
-  (`sm_120`) dispatch and automatic free-VRAM KV cache sizing—always keeping an
-  **exact BF16 KV cache**. On 1× RTX PRO 6000 Blackwell (`8k-in / 8k & 64k-out`,
-  exact BF16 KV), `--plan balanced` (`prenorm` FP8 dense + fused 8-bit MoE +
-  lossless `u4_fp8`/FP8-MoE MTP draft quantization + `DECODE_ROWS=1536`) delivers
-  up to **`+17%–32%` `PP8k`**, **`+6%–11%` `8k`/`64k` B=1 MTP decode**, and
-  **`+30%–55%` `8k` B=32 MTP decode** (`1,500.9 tok/s` Dondon 16 GB /
-  `1,521.2 tok/s` Chimachima 16 GB on realistic `T=1.0` chat at matched
-  `mtp_len ≈ 2.35`, with `+0.0009` `voxel` KL delta). Also added native Windows
-  x86-64 support (`install.ps1`, [docs/windows.md](docs/windows.md)).
-  [RTX PRO 6000 8k/64k results](speed.md#gpu-pro-6000-1-qwen4-actquant)
+- **December 14, 2026 · Serving plans (`--plan`), activation quantization (`--act`), unified `--consensus`, and native Windows support.**
+  Added `--plan exact|balanced|fast|max-speed`, `--act auto|i8|fp8|none`,
+  lossless MTP draft quantization, and automatic free-VRAM KV sizing across
+  Dondon, Chimachima, and Dokidoki (exact BF16 KV cache only; up to `+32%`
+  prefill and `+55%` batched MTP decode on RTX PRO 6000). Updated `--consensus`
+  with a unified zero-execution selector for coding and long HTML artifacts, and
+  added experimental native Windows x86-64 support (`install.ps1`).
+  [8k/64k benchmarks](speed.md#gpu-pro-6000-1-qwen4-actquant) ·
+  [Consensus results](consensus.md) ·
+  [Windows guide](docs/windows.md)
 - **December 9, 2026 · Nanbeige4.3-3B (`nanbeige` looped transformer) and `--tensor-parallel-size`.**
   Added native serving for [`Nanbeige/Nanbeige4.3-3B`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B)
   (BF16, stock GGML, and kaiPTQ ITQ/`itqvocab`, `262k` context) with custom
