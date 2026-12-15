@@ -48,10 +48,10 @@ Evaluated with the exact same unified zero-execution selector across both benchm
 
 ### 2. 3D Voxel Pirate Cove (`Three.js` HTML)
 
-| Checkpoint | `--consensus 2` | `--consensus 4` | `--consensus 8` | Console / Blank Failures |
-|---|---|---|---|---:|
-| **Qwen4-35B-A3B BF16** | `49,565 B` (`22,494` voxels, `16m 22s`) | `59,928 B` (`26,217` voxels, `30m 17s`) | `46,448 B` (`19,962` voxels, `36m 40s`) | **`0 / 3`** (`err=0`, `blank=False`) |
-| **Qwen4-35B-A3B `dondon` 8 GB (`IQ2_XXS`)** | `30,039 B` (`18m 32s`) | `31,070 B` (`50,605` voxels, `32m 57s`) | `22,680 B` (`18m 13s`) | **`0 / 3`** (`err=0`, `blank=False`) |
+| Checkpoint | `--consensus 2` | `--consensus 4` | `--consensus 8` | Console / Blank Failures | Interactive 4-Way Compare (`N = 1, 2, 4, 8`) |
+|---|---|---|---|---:|---|
+| **Qwen4-35B-A3B BF16** | `49,565 B` (`22,494` voxels, `16m 22s`) | `59,928 B` (`26,217` voxels, `30m 17s`) | `46,448 B` (`19,962` voxels, `36m 40s`) | **`0 / 3`** (`err=0`, `blank=False`) | [HTML file](docs/consensus/qwen4-bf16-pirate-cove-consensus-compare.html) · [Live preview](https://htmlpreview.github.io/?https://github.com/the-kaitchup/kaiLLM/blob/main/docs/consensus/qwen4-bf16-pirate-cove-consensus-compare.html) |
+| **Qwen4-35B-A3B `dondon` 8 GB (`IQ2_XXS`)** | `30,039 B` (`18m 32s`) | `31,070 B` (`50,605` voxels, `32m 57s`) | `22,680 B` (`18m 13s`) | **`0 / 3`** (`err=0`, `blank=False`) | [HTML file](docs/consensus/qwen4-dondon-8gb-pirate-cove-consensus-compare.html) · [Live preview](https://htmlpreview.github.io/?https://github.com/the-kaitchup/kaiLLM/blob/main/docs/consensus/qwen4-dondon-8gb-pirate-cove-consensus-compare.html) |
 
 ## Takeaways and caveats
 
