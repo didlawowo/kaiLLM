@@ -101,8 +101,48 @@ class ParkingCommandTests(unittest.TestCase):
 
     def test_simple_offload_refused(self):
         args = gguf_serve.parser().parse_args(["m.gguf", "--kv-cache-memory-bytes", "1", "--kv-parking-gib", "6"])
-        with self.assertRaisesRegex(ValueError, "VLLM_USE_SIMPLE_KV_OFFLOAD"):
-            kv_parking.plan(args, [], True, environ={"VLLM_USE_SIMPLE_KV_OFFLOAD": "1"})
+        for value in ("1", "true", "TRUE", "yes"):
+            with self.assertRaisesRegex(ValueError, "VLLM_USE_SIMPLE_KV_OFFLOAD"):
+                kv_parking.plan(args, [], True, environ={"VLLM_USE_SIMPLE_KV_OFFLOAD": value})
+        # false in any case is accepted (vLLM reads it as false)
+        self.assertTrue(kv_parking.plan(args, [], True, environ={"VLLM_USE_SIMPLE_KV_OFFLOAD": "FALSE"}, limit_gib=26.0))
+
+    def test_oversized_parking_is_refused_at_start(self):
+        with self.assertRaisesRegex(ValueError, "container limit"):
+            kv_parking.plan(
+                gguf_serve.parser().parse_args(["m.gguf", "--kv-cache-memory-bytes", "1", "--kv-parking-gib", "40"]),
+                [], True, environ={}, limit_gib=26.0,
+            )
+        with self.assertRaisesRegex(ValueError, "container limit"):
+            kv_parking.plan(
+                gguf_serve.parser().parse_args(["m.gguf", "--kv-cache-memory-bytes", "1"]),
+                ["--kv-offloading-size", "40"], True, environ={}, limit_gib=26.0,
+            )
+        # 6.5 GiB fits in the 26 GiB container
+        self.assertEqual(
+            kv_parking.plan(
+                gguf_serve.parser().parse_args(["m.gguf", "--kv-cache-memory-bytes", "1", "--kv-parking-gib", "6.5"]),
+                [], True, environ={}, limit_gib=26.0,
+            ),
+            ["--kv-offloading-size", "6.5", "--kv-offloading-backend", "native"],
+        )
+
+    def test_forwarded_kv_cache_dtype_cannot_bypass_the_refusal(self):
+        with self.assertRaisesRegex(ValueError, "--kv-cache-dtype fp8"):
+            _prepare("--extra-vllm-args", json.dumps(["--kv-cache-dtype", "turboquant_k8v4"]))
+        with self.assertRaisesRegex(ValueError, "--kv-cache-dtype fp8"):
+            _prepare("--extra-vllm-args", json.dumps(["--kv-cache-dtype=turboquant_4bit_nc"]))
+        # fp8 forwarded is accepted
+        cmd = _prepare("--extra-vllm-args", json.dumps(["--kv-cache-dtype", "fp8"]))
+        self.assertIn("--kv-cache-dtype", cmd)
+
+    def test_forwarded_offload_size_without_value_is_refused(self):
+        for raw in (["--kv-offloading-size"], ["--kv-offloading-size", "abc"], ["--kv-offloading-size", "0"]):
+            with self.assertRaises(ValueError):
+                _prepare("--enable-prefix-caching", "--extra-vllm-args", json.dumps(raw))
+        # an empty list is simply no parking
+        cmd = _prepare("--enable-prefix-caching", "--extra-vllm-args", json.dumps([]))
+        self.assertNotIn("--kv-offloading-size", cmd)
 
     def test_non_positive_size_and_other_families_refused(self):
         with self.assertRaises(ValueError):

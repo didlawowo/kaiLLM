@@ -146,6 +146,42 @@ def require_budget(budget: HostBudget) -> HostBudget:
     return budget
 
 
+def container_memory_limit_gib(path: str | None = None) -> float | None:
+    """Container memory limit (cgroup v2 memory.max), or None when unreadable or unbounded."""
+    candidates = [path] if path else ["/sys/fs/cgroup/memory.max",
+                                      "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
+    for candidate in candidates:
+        try:
+            raw = open(candidate, encoding="ascii").read().strip()
+        except OSError:
+            continue
+        if raw == "max":
+            return None
+        try:
+            value = int(raw)
+        except ValueError:
+            continue
+        if value > 0 and value < (1 << 60):
+            return round(value / GIB, 2)
+    return None
+
+
+def check_parking_size(size_gib: float, limit_gib: float | None = None,
+                       in_flight_tokens: int = 65_536) -> float:
+    """Refuse a parking size that cannot fit in the container next to the Engram table and engine."""
+    limit = limit_gib if limit_gib is not None else (container_memory_limit_gib() or DEFAULT_LIMIT_GIB)
+    in_flight = in_flight_tokens * MEASURED_BF16_BYTES_PER_TOKEN / GIB
+    total = DEFAULT_ENGRAM_GIB + DEFAULT_ENGINE_GIB + float(size_gib) + in_flight + DEFAULT_MARGIN_GIB
+    if total > limit:
+        logger.error("qwen4exp kv parking size refused",
+                     extra={"size_gib": size_gib, "total_gib": round(total, 1), "limit_gib": limit})
+        raise ValueError(
+            f"--kv-parking-gib {size_gib:g} needs about {total:.1f} GiB of host memory with the Engram "
+            f"table, the engine and one conversation in flight, over the {limit} GiB container limit"
+        )
+    return round(total, 1)
+
+
 def parking_arguments(size_gib: float) -> list[str]:
     """vLLM arguments that turn on native KV offloading to pinned host memory."""
     if not size_gib > 0:
@@ -162,32 +198,52 @@ def _forwarded_value(forwarded: list[str], flag: str) -> str | None:
     return None
 
 
-def plan(args, forwarded: list[str], prefix_caching: bool, environ=None) -> list[str]:
+def plan(args, forwarded: list[str], prefix_caching: bool, environ=None,
+         limit_gib: float | None = None) -> list[str]:
     """Checks for a qwen4exp command; returns the vLLM arguments to append (parking), possibly none.
 
     Parking comes from --kv-parking-gib or from a raw --kv-offloading-size in --extra-vllm-args; both
-    go through the same checks.
+    go through the same checks, including the container memory budget.
     """
     environ = os.environ if environ is None else environ
     check_kv_cache_dtype(getattr(args, "kv_cache_dtype", "auto"))
+    # A raw --kv-cache-dtype in --extra-vllm-args is appended after the plugin's own flag and would
+    # win in vLLM: run it through the same QSA check.
+    forwarded_dtype = _forwarded_value(forwarded, "--kv-cache-dtype")
+    if forwarded_dtype is not None:
+        if not forwarded_dtype:
+            raise ValueError("--kv-cache-dtype in --extra-vllm-args needs a value")
+        check_kv_cache_dtype(forwarded_dtype)
     requested = getattr(args, "kv_parking_gib", None)
     raw = _forwarded_value(forwarded, OFFLOAD_SIZE_FLAG)
     if requested is None and raw is None:
         return []
     if requested is not None and raw is not None:
         raise ValueError(f"Use either --kv-parking-gib or {OFFLOAD_SIZE_FLAG} in --extra-vllm-args")
+    if raw is not None:
+        if not raw:
+            raise ValueError(f"{OFFLOAD_SIZE_FLAG} in --extra-vllm-args needs a positive size in GiB")
+        try:
+            raw_size = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"{OFFLOAD_SIZE_FLAG} needs a number of GiB, not {raw!r}") from exc
+        if not raw_size > 0:
+            raise ValueError(f"{OFFLOAD_SIZE_FLAG} must be positive, not {raw!r}")
     if not prefix_caching:
         raise ValueError(
             "Qwen4-Exp KV parking reloads blocks on a prefix-cache hit and keeps GDN states only in "
             "vLLM's align mamba mode: add --enable-prefix-caching"
         )
-    if environ.get("VLLM_USE_SIMPLE_KV_OFFLOAD", "0") not in ("", "0", "false", "False"):
+    if environ.get("VLLM_USE_SIMPLE_KV_OFFLOAD", "0").strip().lower() not in ("", "0", "false", "no", "off"):
         raise ValueError("VLLM_USE_SIMPLE_KV_OFFLOAD is not verified on Qwen4-Exp hybrid groups: unset it")
     backend = _forwarded_value(forwarded, OFFLOAD_BACKEND_FLAG)
     if backend not in (None, "native"):
         raise ValueError(f"Qwen4-Exp KV parking is verified with {OFFLOAD_BACKEND_FLAG} native only")
+    size = float(requested) if requested is not None else raw_size
+    check_parking_size(size, limit_gib=limit_gib)
     if raw is not None:
-        logger.info("qwen4exp kv parking from extra vLLM args", extra={"size_gib": raw})
+        logger.info("qwen4exp kv parking from extra vLLM args",
+                    extra={"size_gib": raw_size, "outcome": "success"})
         return [] if backend else [OFFLOAD_BACKEND_FLAG, "native"]
     assert requested is not None
     command = parking_arguments(float(requested))

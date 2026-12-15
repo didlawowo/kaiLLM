@@ -594,7 +594,7 @@
     "vllm_gguf_plugin/native/kernels/inkling_offload_cuda.cu": "e112e9784cd29428c60f71851dec8a5af14627a8cafe42a2785c993e8894fbe0",
     "vllm_gguf_plugin/qwen4/__init__.py": "3e9e3d50f87635389b9a39b9727545551657f9c5b971f0a348378e5ca529b415",
     "vllm_gguf_plugin/qwen4/engram.py": "e5b15caa96d7f4ee58d91ea5c2fd9a2dae95286b395cfe23c83f5d3bd01c82b7",
-    "vllm_gguf_plugin/qwen4/kv_parking.py": "55481d68cdea080ed5d12ceac0db05d5f4ffd3e0ec642c9176dd00345b3d7ad4",
+    "vllm_gguf_plugin/qwen4/kv_parking.py": "c709bf0e37b671e55de4340e087af4adb1880b29527342742816ad3027b92b30",
     "vllm_gguf_plugin/qwen4/moe.py": "81b77bf3a9ab202dff2763db0c60dfcda02b884b0871d44c265cb59c6cd02a5f",
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
     "vllm_gguf_plugin/qwen4/runtime_patches.py": "4956e00c4531a75d65c58ec5151a0e5f90db65d0f1cb9bd76efbc19a6852be62",
