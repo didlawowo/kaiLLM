@@ -404,6 +404,12 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     if chima_xs_verifier:
         environment["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         environment["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    if family.get("architecture") == "qwen4exp":
+        # Set before the server's first CUDA call: the 3090 OOMs with ~500 MiB reserved but unused
+        # (docs/qwen4-kv-parking.md). A value given by the container, even empty, is kept.
+        from .qwen4.prefill_workspace import set_default_allocator_conf
+
+        set_default_allocator_conf(environment)
     if getattr(args, "dspine", None):
         # The paths of the DSpine measurements, unless set: one GDN state per request with the deferred commit
         # kernel, CUDA split-KV verification attention, and KV groups sized for the drafter's layers.

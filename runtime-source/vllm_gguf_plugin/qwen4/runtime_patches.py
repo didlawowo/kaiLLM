@@ -536,6 +536,52 @@ def _bind_qsa_prefill_args(
     )
 
 
+class _LogitsBudgetEnvs:
+    """`vllm.envs` seen by `qsa_indexer` with a smaller `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`.
+
+    `vllm.envs` is cached after start-up, so changing `os.environ` would not reach the
+    indexer: its module-level `envs` name is swapped for the duration of one call.
+    """
+
+    def __init__(self, base, max_logits_mb: int) -> None:
+        self._base = base
+        self.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB = int(max_logits_mb)
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+def _make_prefill_workspace_guard(idx_ops):
+    """Build the OOM policy of `qsa_select_paged_prefill` from the environment (see prefill_workspace)."""
+    from .prefill_workspace import (
+        PrefillWorkspaceGuard,
+        minimum_budget_mib,
+        prefill_workspace_mode,
+    )
+
+    def capturing() -> bool:
+        return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+    def empty_cache() -> None:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    oom = getattr(torch, "OutOfMemoryError", None) or torch.cuda.OutOfMemoryError
+    guard = PrefillWorkspaceGuard(
+        prefill_workspace_mode(),
+        int(idx_ops.envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB),
+        minimum_budget_mib(),
+        empty_cache=empty_cache,
+        oom_types=(oom,),
+        capturing=capturing,
+    )
+    logger.info(
+        "Qwen4 QSA prefill workspace: mode=%s, stock budget %d MiB, minimum %d MiB",
+        guard.mode, guard.default_mib, guard.min_mib,
+    )
+    return guard
+
+
 def _patch_qsa_sm75() -> None:
     """Allow FP16 & TU116 NO_TC execution in QSA attention, indexer, and caches."""
     from vllm.models.qwen4_exp.common import qsa_cache as cache_mod
@@ -889,11 +935,25 @@ def _patch_qsa_sm75() -> None:
         if k_eff < block_topk:
             block_indices[:, k_eff:].fill_(-1)
 
+    prefill_guard = _make_prefill_workspace_guard(idx_ops)
+
+    def select_prefill_with_budget(budget_mib, args, kwargs):
+        if budget_mib is None:
+            return orig_select_prefill(*args, **kwargs)
+        stock_envs = idx_ops.envs
+        idx_ops.envs = _LogitsBudgetEnvs(stock_envs, budget_mib)
+        try:
+            return orig_select_prefill(*args, **kwargs)
+        finally:
+            idx_ops.envs = stock_envs
+
     @wraps(orig_select_prefill)
     def select_prefill_safe(*args, **kwargs):
         q = args[0] if args else kwargs["q"]
         if q.dtype != torch.float16 and (not q.is_cuda or torch.cuda.get_device_capability(q.device) >= (8, 0)):
-            return orig_select_prefill(*args, **kwargs)
+            if prefill_guard.mode == "strict":
+                return orig_select_prefill(*args, **kwargs)
+            return prefill_guard.run(lambda budget_mib: select_prefill_with_budget(budget_mib, args, kwargs))
         (
             q,
             k_cache,
