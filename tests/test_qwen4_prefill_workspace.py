@@ -338,6 +338,96 @@ class TestPrefillWorkspace(unittest.TestCase):
 
         self.assertIn(pw.PREFILL_WORKSPACE_ENV, str(cm.exception))
 
+    def test_budget_stock_absent_prend_la_valeur_de_repli(self):
+        from types import SimpleNamespace
+
+        # Une release qui renomme la variable ne doit pas empecher le serveur de demarrer.
+        self.assertEqual(pw.stock_budget_mib(SimpleNamespace()), pw.DEFAULT_STOCK_MIB)
+
+        present = SimpleNamespace(VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=768)
+        self.assertEqual(pw.stock_budget_mib(present), 768)
+
+        illisible = SimpleNamespace(VLLM_SPARSE_INDEXER_MAX_LOGITS_MB="beaucoup")
+        self.assertEqual(pw.stock_budget_mib(illisible), pw.DEFAULT_STOCK_MIB)
+
+    def test_hook_de_repli_appele_une_fois_par_repli(self):
+        seen = []
+
+        def hook(budget_mib, how):
+            seen.append((budget_mib, how))
+
+        pw.set_recovery_hook(hook)
+        try:
+            guard = pw.PrefillWorkspaceGuard(
+                pw.AUTO,
+                512,
+                64,
+                empty_cache=lambda: None,
+                oom_types=(FakeOOM,),
+            )
+
+            def call(budget_mib):
+                if budget_mib is None or budget_mib > 128:
+                    raise FakeOOM("plein")
+                return "ok"
+
+            self.assertEqual(guard.run(call), "ok")
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0], 128)
+        finally:
+            pw.set_recovery_hook(None)
+
+    def test_hook_en_erreur_ne_casse_pas_le_prefill(self):
+        def hook(budget_mib, how):
+            raise RuntimeError("metrique indisponible")
+
+        pw.set_recovery_hook(hook)
+        try:
+            guard = pw.PrefillWorkspaceGuard(
+                pw.AUTO,
+                512,
+                64,
+                empty_cache=lambda: None,
+                oom_types=(FakeOOM,),
+            )
+
+            def call(budget_mib):
+                if budget_mib is None:
+                    raise FakeOOM("plein")
+                return "ok"
+
+            self.assertEqual(guard.run(call), "ok")
+            self.assertEqual(guard.recoveries, 1)
+        finally:
+            pw.set_recovery_hook(None)
+
+    def test_hook_absent_ne_change_rien(self):
+        pw.set_recovery_hook(None)
+        guard = pw.PrefillWorkspaceGuard(
+            pw.AUTO,
+            512,
+            64,
+            empty_cache=lambda: None,
+            oom_types=(FakeOOM,),
+        )
+
+        def call(budget_mib):
+            if budget_mib is None:
+                raise FakeOOM("plein")
+            return "ok"
+
+        self.assertEqual(guard.run(call), "ok")
+        self.assertEqual(guard.recoveries, 1)
+
+    def test_install_des_metriques_est_idempotent(self):
+        from vllm_gguf_plugin.qwen4 import prefill_metrics
+
+        # Sans prometheus_client (banc CPU) l'installation ne fait rien et rend False ;
+        # avec lui, le second appel ne doit pas lever (metrique deja enregistree).
+        first = prefill_metrics.install()
+        self.assertEqual(prefill_metrics.install(), first)
+        self.assertIn(prefill_metrics.RECOVERIES_METRIC, "kaillm_qwen4_prefill_workspace_recoveries_total")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,9 @@ logger = logging.getLogger(__name__)
 PREFILL_WORKSPACE_ENV = "KAILLM_QWEN4_PREFILL_WORKSPACE"
 PREFILL_WORKSPACE_MIN_ENV = "KAILLM_QWEN4_PREFILL_WORKSPACE_MIN_MIB"
 DEFAULT_MIN_MIB = 64
+# Stock logits workspace of `qsa_select_paged_prefill` when the release exposes no
+# `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`; 512 MiB is the value of the pinned release.
+DEFAULT_STOCK_MIB = 512
 
 AUTO = "auto"
 STRICT = "strict"
@@ -71,6 +74,29 @@ def minimum_budget_mib(environ: Mapping[str, str] | None = None) -> int:
     except ValueError as exc:
         raise ValueError(f"{PREFILL_WORKSPACE_MIN_ENV} must be an integer number of MiB") from exc
     return max(1, value)
+
+
+def stock_budget_mib(envs, fallback_mib: int = DEFAULT_STOCK_MIB) -> int:
+    """Stock logits budget read from the release's `vllm.envs`, or ``fallback_mib``.
+
+    The release exposes ``VLLM_SPARSE_INDEXER_MAX_LOGITS_MB``. A later release that renames or
+    drops it must not stop the server from starting: this is a fallback path, not a hard
+    dependency. Nothing here imports vLLM, so ``envs`` can be any object with attributes.
+    """
+    raw = getattr(envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", None)
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return fallback_mib
+
+
+_recovery_hook: Callable[[int | None, str], None] | None = None
+
+
+def set_recovery_hook(hook: Callable[[int | None, str], None] | None) -> None:
+    """Register what to do on each recovery (metrics, for instance); ``None`` removes it."""
+    global _recovery_hook
+    _recovery_hook = hook
 
 
 def fallback_budgets_mib(start_mib: int, min_mib: int) -> Iterator[int]:
@@ -165,6 +191,11 @@ class PrefillWorkspaceGuard:
             self.recoveries,
             PREFILL_WORKSPACE_ENV,
         )
+        if _recovery_hook is not None:
+            try:
+                _recovery_hook(self.budget_mib, how)
+            except Exception:  # noqa: BLE001 - a metric must never break a prefill
+                logger.exception("QSA prefill workspace: recovery hook failed")
 
 
 def set_default_allocator_conf(environment: MutableMapping[str, str]) -> bool:

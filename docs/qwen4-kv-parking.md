@@ -125,3 +125,11 @@ had 469 MiB free and 531 MiB reserved but unused by PyTorch. Details:
   The Inkling notes advise against expandable segments with `--kv-offloading-size`, and parking uses the same
   offload connector: if parking misbehaves, set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` in the
   container to turn it off without a new image. Not yet measured on the 3090.
+- The stock budget is read with a fallback (`prefill_workspace.stock_budget_mib`): a release that renames
+  `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` must not stop the server from starting, this path being a safety net.
+- Metrics of the fallback, served through the engine process registry (vLLM collects it in `/metrics` with
+  `PROMETHEUS_MULTIPROC_DIR`, see `vllm/v1/metrics/prometheus.py`):
+  `kaillm_qwen4_prefill_workspace_recoveries_total{kind}` (`kind=retry` when freeing PyTorch's reserve was
+  enough, `kind=smaller` when a smaller workspace was used) and
+  `kaillm_qwen4_prefill_workspace_budget_mib` (workspace in use after the last recovery). Without
+  `prometheus_client` the module is inert; a metric never breaks a prefill.

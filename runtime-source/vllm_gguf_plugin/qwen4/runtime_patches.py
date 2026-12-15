@@ -1152,4 +1152,10 @@ def install() -> None:
     except ImportError:
         # vLLM without the model runner v2 target-dependent speculator.
         pass
+    try:
+        from . import prefill_metrics
+
+        prefill_metrics.install()
+    except Exception:  # noqa: BLE001 - a metric must never stop the server from starting
+        logger.exception("Qwen4 QSA prefill workspace: metrics not installed")
     _INSTALLED = True
