@@ -106,3 +106,31 @@ the CPU inside the captured graph. Details and the fix: `runtime-source/vllm_ggu
   the capture; the target keeps its graphs. The log says `MTP draft CUDA graphs -> none`.
 - `KAILLM_QWEN4_DRAFT_GRAPHS` overrides this: `auto` (default), `all` (stock vLLM), `decode` (draft prefill
   eager, draft decode captured), `none` (draft fully eager). Use `decode` then `none` if capture still fails.
+
+## Prefill workspace and allocator (r12)
+
+With the MTP draft loaded, the 3090 died at the first request: the QSA prefill indexer allocates its
+worst-case logits workspace (`VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`, 512 MiB) on every prefill, while the card
+had 469 MiB free and 531 MiB reserved but unused by PyTorch. Details:
+`runtime-source/vllm_gguf_plugin/qwen4/prefill_workspace.py`.
+
+- `KAILLM_QWEN4_PREFILL_WORKSPACE=auto` (default): the stock call first; on a CUDA OOM, free PyTorch's
+  unused reserve and retry, then halve the workspace down to `KAILLM_QWEN4_PREFILL_WORKSPACE_MIN_MIB`
+  (64 by default). The workspace only sets how many query rows are scored per chunk, so a smaller one gives
+  the same selection. A lowered budget stays lowered; each recovery logs a WARNING with a counter. An OOM
+  during a CUDA graph capture is never retried. `strict` restores the old behaviour (an OOM kills the
+  engine), `off` uses the minimum budget from the start. Any other value stops the server at start-up.
+- The allocator default is only set when **no parking** is in use: with `--kv-offloading-size` the server
+  leaves `PYTORCH_CUDA_ALLOC_CONF` alone, because the kaiLLM notes advise against expandable segments with
+  the offload connector parking uses, and that combination is not measured yet. Without parking,
+  `kaillm serve` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` before the server's first CUDA
+  call, unless the container already sets `PYTORCH_CUDA_ALLOC_CONF` or `PYTORCH_ALLOC_CONF` (even empty).
+  An invalid `KAILLM_QWEN4_PREFILL_WORKSPACE` now fails at the CLI, before the server starts.
+- The stock budget is read with a fallback (`prefill_workspace.stock_budget_mib`): a release that renames
+  `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` must not stop the server from starting, this path being a safety net.
+- Metrics of the fallback, served through the engine process registry (vLLM collects it in `/metrics` with
+  `PROMETHEUS_MULTIPROC_DIR`, see `vllm/v1/metrics/prometheus.py`):
+  `kaillm_qwen4_prefill_workspace_recoveries_total{kind}` (`kind=retry` when freeing PyTorch's reserve was
+  enough, `kind=smaller` when a smaller workspace was used) and
+  `kaillm_qwen4_prefill_workspace_budget_mib` (workspace in use after the last recovery). Without
+  `prometheus_client` the module is inert; a metric never breaks a prefill.

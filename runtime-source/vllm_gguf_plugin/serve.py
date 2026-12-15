@@ -3,11 +3,14 @@
 
 import argparse
 import json
+import logging
 import os
 import sys
 from pathlib import Path
 
 from . import serving_defaults, serving_policy as policy
+
+logger = logging.getLogger(__name__)
 
 
 def positive(value):
@@ -404,6 +407,25 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     if chima_xs_verifier:
         environment["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         environment["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    if family.get("architecture") == "qwen4exp":
+        # Fail here, with the CLI, rather than inside the plugin once the server is starting.
+        from .qwen4.prefill_workspace import (
+            minimum_budget_mib,
+            prefill_workspace_mode,
+            set_default_allocator_conf,
+        )
+
+        prefill_workspace_mode()
+        minimum_budget_mib()
+        if parking_flags:
+            # The kaiLLM notes advise against expandable segments with `--kv-offloading-size`, and
+            # parking goes through that connector: leave the allocator alone until it is measured
+            # with parking on a card. The prefill workspace fallback is what keeps the engine up.
+            logger.info("qwen4exp with KV parking: keeping the stock PyTorch allocator")
+        else:
+            # No parking: the 3090 OOMs with ~500 MiB reserved but unused (docs/qwen4-kv-parking.md).
+            # A value given by the container, even empty, is kept.
+            set_default_allocator_conf(environment)
     if getattr(args, "dspine", None):
         # The paths of the DSpine measurements, unless set: one GDN state per request with the deferred commit
         # kernel, CUDA split-KV verification attention, and KV groups sized for the drafter's layers.

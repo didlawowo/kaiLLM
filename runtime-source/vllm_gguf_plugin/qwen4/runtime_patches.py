@@ -536,6 +536,53 @@ def _bind_qsa_prefill_args(
     )
 
 
+class _LogitsBudgetEnvs:
+    """`vllm.envs` seen by `qsa_indexer` with a smaller `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`.
+
+    `vllm.envs` is cached after start-up, so changing `os.environ` would not reach the
+    indexer: its module-level `envs` name is swapped for the duration of one call.
+    """
+
+    def __init__(self, base, max_logits_mb: int) -> None:
+        self._base = base
+        self.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB = int(max_logits_mb)
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+def _make_prefill_workspace_guard(idx_ops):
+    """Build the OOM policy of `qsa_select_paged_prefill` from the environment (see prefill_workspace)."""
+    from .prefill_workspace import (
+        PrefillWorkspaceGuard,
+        minimum_budget_mib,
+        prefill_workspace_mode,
+        stock_budget_mib,
+    )
+
+    def capturing() -> bool:
+        return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+    def empty_cache() -> None:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    oom = getattr(torch, "OutOfMemoryError", None) or torch.cuda.OutOfMemoryError
+    guard = PrefillWorkspaceGuard(
+        prefill_workspace_mode(),
+        stock_budget_mib(idx_ops.envs),
+        minimum_budget_mib(),
+        empty_cache=empty_cache,
+        oom_types=(oom,),
+        capturing=capturing,
+    )
+    logger.info(
+        "Qwen4 QSA prefill workspace: mode=%s, stock budget %d MiB, minimum %d MiB",
+        guard.mode, guard.default_mib, guard.min_mib,
+    )
+    return guard
+
+
 def _patch_qsa_sm75() -> None:
     """Allow FP16 & TU116 NO_TC execution in QSA attention, indexer, and caches."""
     from vllm.models.qwen4_exp.common import qsa_cache as cache_mod
@@ -889,11 +936,45 @@ def _patch_qsa_sm75() -> None:
         if k_eff < block_topk:
             block_indices[:, k_eff:].fill_(-1)
 
+    prefill_guard = _make_prefill_workspace_guard(idx_ops)
+
+    # `qsa_select_paged_prefill` allocates its two workspaces (the logits one and the top-k one)
+    # before it writes a single row of `block_indices` (release v0.1.0rc6,
+    # `models/qwen4_exp/nvidia/ops/qsa_indexer.py`, lines 620-628, then the chunk loop). A failed
+    # allocation therefore leaves the output buffer untouched and the call can be replayed with a
+    # smaller budget: nothing half-written is published.
+    #
+    # The model forward runs on the engine core's single thread (vLLM v1 executes the batch in one
+    # thread per engine process, no data-parallel replica here), so the temporary swap of
+    # `idx_ops.envs` below cannot be observed by a concurrent prefill. Should that ever change, the
+    # re-entrancy guard falls back to the stock budget instead of handing a wrong one to a nested call.
+    prefill_in_flight = False
+
+    def select_prefill_with_budget(budget_mib, args, kwargs):
+        nonlocal prefill_in_flight
+        if budget_mib is None:
+            return orig_select_prefill(*args, **kwargs)
+        if prefill_in_flight:
+            logger.warning(
+                "Qwen4 QSA prefill: re-entrant call, keeping the stock logits workspace"
+            )
+            return orig_select_prefill(*args, **kwargs)
+        stock_envs = idx_ops.envs
+        prefill_in_flight = True
+        idx_ops.envs = _LogitsBudgetEnvs(stock_envs, budget_mib)
+        try:
+            return orig_select_prefill(*args, **kwargs)
+        finally:
+            idx_ops.envs = stock_envs
+            prefill_in_flight = False
+
     @wraps(orig_select_prefill)
     def select_prefill_safe(*args, **kwargs):
         q = args[0] if args else kwargs["q"]
         if q.dtype != torch.float16 and (not q.is_cuda or torch.cuda.get_device_capability(q.device) >= (8, 0)):
-            return orig_select_prefill(*args, **kwargs)
+            if prefill_guard.mode == "strict":
+                return orig_select_prefill(*args, **kwargs)
+            return prefill_guard.run(lambda budget_mib: select_prefill_with_budget(budget_mib, args, kwargs))
         (
             q,
             k_cache,
@@ -1092,4 +1173,10 @@ def install() -> None:
     except ImportError:
         # vLLM without the model runner v2 target-dependent speculator.
         pass
+    try:
+        from . import prefill_metrics
+
+        prefill_metrics.install()
+    except Exception:  # noqa: BLE001 - a metric must never stop the server from starting
+        logger.exception("Qwen4 QSA prefill workspace: metrics not installed")
     _INSTALLED = True
