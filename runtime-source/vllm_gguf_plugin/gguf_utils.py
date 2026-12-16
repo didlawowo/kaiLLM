@@ -308,8 +308,17 @@ def extract_lm_head_from_gguf(model_path: str | Path) -> bool:
         resolve_qwen4_shards,
     )
 
-    if peek_gguf_architecture(model_path) == "qwen4exp":
+    arch = peek_gguf_architecture(model_path)
+    if arch == "qwen4exp":
         for path in resolve_qwen4_shards(model_path):
+            _, tensors, _ = read_gguf_header_full(path)
+            if any(t["name"] == "output.weight" for t in tensors):
+                return True
+        return False
+    if arch == "deepseek41":
+        from .deepseek41_metadata import resolve_deepseek41_shards
+
+        for path in resolve_deepseek41_shards(model_path):
             _, tensors, _ = read_gguf_header_full(path)
             if any(t["name"] == "output.weight" for t in tensors):
                 return True

@@ -180,6 +180,10 @@ class ITQExpertStage:
         self.wscale = components["wscale"].reshape(-1).float().to(dev)
         self.su = components["su"].to(torch.int8).to(dev)
         self.sv = components["sv"].to(torch.int8).to(dev)
+        self.per_expert_su = self.su.dim() == 2
+        self.per_expert_sv = self.sv.dim() == 2
+        self._su_kernel = torch.ones((n,), dtype=torch.int8, device=dev) if self.per_expert_su else self.su
+        self._sv_kernel = torch.ones((m,), dtype=torch.int8, device=dev) if self.per_expert_sv else self.sv
         self.tables = {V: _pack_table(components[f"table_v{V}"], V).contiguous().to(dev)
                        for V in sorted(set(self.V_host)) if V}
         # hybrid NVFP4 experts (itq-moe version 2): the stock NVFP4 stage over their compact bytes + a slot table
@@ -248,7 +252,16 @@ class ITQExpertStage:
 
     # ---- GPU ---------------------------------------------------------------------------------------------------
     def _prepared_input(self, x, ids, shared):
-        """(activations [rows, n] contiguous, pis pointer): per-expert input scales folded into the rows."""
+        """(activations [rows, n] contiguous, pis pointer, effective_shared): per-expert input scales/signs folded."""
+        if self.per_expert_su:
+            flat = ids.reshape(-1).clamp_min(0).long()
+            k = ids.shape[1]
+            rows = x.float()[torch.arange(flat.numel(), device=x.device) // k] if shared else x.float()
+            if self.pis is not None:
+                scale = self.pis[flat] if self.pis.dim() == 2 else self.pis
+                rows = rows * scale
+            rows = rows * self.su[flat].float()
+            return rows.contiguous(), None
         if self.pis is not None and self.pis.dim() == 2:
             if shared:
                 raise ValueError("per-expert post_input_scale needs one activation row per slot (down projections)")
@@ -264,15 +277,19 @@ class ITQExpertStage:
         # CUDA dim3.y limit is 65535; chunk post-rotation when R > 32768 (e.g. mbt=8192 -> R=65536).
         for r0 in range(0, R, 32768):
             rc = min(32768, R - r0)
-            _check(lib.itq_post(y[r0].data_ptr(), self.sv.data_ptr(), None, None, out[r0].data_ptr(),
+            _check(lib.itq_post(y[r0].data_ptr(), self._sv_kernel.data_ptr(), None, None, out[r0].data_ptr(),
                                 rc, self.m, self.m, self.m, self.block_out, stream), "post")
         ps = self.pass_scale[pass_index] if self.pass_scale is not None and pass_index is not None else None
         flat = ids.reshape(-1).clamp_min(0)
-        if _itq_glue(y.device):          # one compiled kernel (glue.itq_scales: the same ops in the same order)
+        if not self.per_expert_sv and _itq_glue(y.device):          # one compiled kernel (glue.itq_scales: the same ops in the same order)
             from . import glue as G
             return G.itq_scales(out, self.pos, ps, flat)
         res = out.float()
         del out
+        if self.per_expert_sv:
+            for r0 in range(0, R, 8192):
+                r1 = min(R, r0 + 8192)
+                res[r0:r1].mul_(self.sv[flat[r0:r1]].float())
         # In-place chunked scaling avoids allocating two extra [R, m] FP32 tensors (saves >1 GiB at mbt=8192).
         if self.pos is not None:
             for r0 in range(0, R, 8192):
@@ -382,12 +399,13 @@ class ITQExpertStage:
         xq = torch.empty(rows_act * self.n // 4, dtype=torch.int32, device=dev)
         xs = torch.empty(rows_act * self.n // 32, dtype=torch.float32, device=dev)
         xin, x_code = _itq_x_dtype(xin)
-        _check(lib.itq_prep_rows_fast(xin.data_ptr(), x_code, pis_ptr, self.su.data_ptr(), xq.data_ptr(),
+        _check(lib.itq_prep_rows_fast(xin.data_ptr(), x_code, pis_ptr, self._su_kernel.data_ptr(), xq.data_ptr(),
                                       xs.data_ptr(), rows_act, self.n, xin.stride(0), self.block_in, rows_act,
                                       stream), "prep_rows_fast")
         if ids32 is None:
             ids32 = ids.reshape(-1).to(torch.int32).contiguous()
-        return self._run_decode_gemv(xq, xs, rows_act, ids32, R, k if shared else 1, dev, stream, out=out)
+        eff_shared = shared and not self.per_expert_su
+        return self._run_decode_gemv(xq, xs, rows_act, ids32, R, k if eff_shared else 1, dev, stream, out=out)
 
     def _prefill_gemm(self, q_or_xr, xs, ids, shared, mode, w8=None):
         from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
@@ -459,6 +477,7 @@ class ITQExpertStage:
         dev = x.device
         stream = torch.cuda.current_stream(dev).cuda_stream
         xin, pis_ptr = self._prepared_input(x, ids, shared)
+        eff_shared = shared and not self.per_expert_su
         rows_act = xin.shape[0]
         xin, x_code = _itq_x_dtype(xin)
         if mode == "int8_128" and self.block_in in (128, 256) and self.n % 128 == 0:
@@ -466,41 +485,41 @@ class ITQExpertStage:
             xs = torch.empty((rows_act, self.n // 128), dtype=torch.float32, device=dev)
             for r0 in range(0, rows_act, 32768):
                 rc = min(32768, rows_act - r0)
-                _check(lib.itq_prep_blk128_i8(xin[r0].data_ptr(), x_code, pis_ptr, self.su.data_ptr(),
+                _check(lib.itq_prep_blk128_i8(xin[r0].data_ptr(), x_code, pis_ptr, self._su_kernel.data_ptr(),
                                               xq[r0].data_ptr(), xs[r0].data_ptr(), rc, self.n,
                                               xin.stride(0), self.block_in, stream), "prep_blk128_i8")
-            return self._prefill_gemm(xq, xs, ids, shared, "int8_128")
+            return self._prefill_gemm(xq, xs, ids, eff_shared, "int8_128")
         if mode == "fp16":
             if self.block_in in (128, 256):
                 xr = torch.empty(rows_act, self.n, dtype=torch.float16, device=dev)
                 for r0 in range(0, rows_act, 32768):
                     rc = min(32768, rows_act - r0)
-                    _check(lib.itq_prep_fast_f16(xin[r0].data_ptr(), x_code, pis_ptr, self.su.data_ptr(),
+                    _check(lib.itq_prep_fast_f16(xin[r0].data_ptr(), x_code, pis_ptr, self._su_kernel.data_ptr(),
                                                  xr[r0].data_ptr(), rc, self.n, xin.stride(0),
                                                  self.block_in, stream), "prep_fast_f16")
             else:
                 xr_bf = torch.empty(rows_act, self.n, dtype=torch.bfloat16, device=dev)
                 for r0 in range(0, rows_act, 32768):
                     rc = min(32768, rows_act - r0)
-                    _check(lib.itq_prep(xin[r0].data_ptr(), x_code, pis_ptr, self.su.data_ptr(), None, None,
+                    _check(lib.itq_prep(xin[r0].data_ptr(), x_code, pis_ptr, self._su_kernel.data_ptr(), None, None,
                                         xr_bf[r0].data_ptr(), rc, self.n, xin.stride(0), self.block_in, 0, None, 0,
                                         stream), "prep")
                 xr = xr_bf.to(torch.float16)
-            return self._prefill_gemm(xr, None, ids, shared, "fp16")
+            return self._prefill_gemm(xr, None, ids, eff_shared, "fp16")
         xr = torch.empty(rows_act, self.n, dtype=torch.bfloat16, device=dev)
         if self.block_in in (128, 256):
             for r0 in range(0, rows_act, 32768):
                 rc = min(32768, rows_act - r0)
-                _check(lib.itq_prep_fast_bf16(xin[r0].data_ptr(), x_code, pis_ptr, self.su.data_ptr(),
+                _check(lib.itq_prep_fast_bf16(xin[r0].data_ptr(), x_code, pis_ptr, self._su_kernel.data_ptr(),
                                               xr[r0].data_ptr(), rc, self.n, xin.stride(0),
                                               self.block_in, stream), "prep_fast_bf16")
         else:
             for r0 in range(0, rows_act, 32768):
                 rc = min(32768, rows_act - r0)
-                _check(lib.itq_prep(xin[r0].data_ptr(), x_code, pis_ptr, self.su.data_ptr(), None, None,
+                _check(lib.itq_prep(xin[r0].data_ptr(), x_code, pis_ptr, self._su_kernel.data_ptr(), None, None,
                                     xr[r0].data_ptr(), rc, self.n, xin.stride(0), self.block_in, 0, None, 0,
                                     stream), "prep")
-        return self._prefill_gemm(xr, None, ids, shared, "bf16")
+        return self._prefill_gemm(xr, None, ids, eff_shared, "bf16")
 
     def _run_decode(self, x, ids, shared, pass_index):
         if blackwell.enabled(x):
@@ -509,27 +528,28 @@ class ITQExpertStage:
         T, k = ids.shape
         R = T * k
         xin, pis_ptr = self._prepared_input(x, ids, shared)
+        eff_shared = shared and not self.per_expert_su
         rows_act = xin.shape[0]
         dev = x.device
         stream = torch.cuda.current_stream(dev).cuda_stream
         xq = torch.empty(rows_act * self.n // 4, dtype=torch.int32, device=dev)
         xs = torch.empty(rows_act * self.n // 32, dtype=torch.float32, device=dev)
         xin, x_code = _itq_x_dtype(xin)
-        _check(lib.itq_prep_rows(xin.data_ptr(), x_code, pis_ptr, self.su.data_ptr(), xq.data_ptr(), xs.data_ptr(),
+        _check(lib.itq_prep_rows(xin.data_ptr(), x_code, pis_ptr, self._su_kernel.data_ptr(), xq.data_ptr(), xs.data_ptr(),
                                  rows_act, self.n, xin.stride(0), self.block_in, rows_act, stream), "prep_rows")
         y = torch.empty(R, self.m, dtype=torch.float32, device=dev)
         ids32 = ids.reshape(-1).to(torch.int32).contiguous()
         if ONE_LAUNCH:
             t4, t2 = self.tables.get(4), self.tables.get(2)
             _check(lib.itq_moe_gemv_all(self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(),
-                                        self.wscale.data_ptr(), ids32.data_ptr(), R, k if shared else 1,
+                                        self.wscale.data_ptr(), ids32.data_ptr(), R, k if eff_shared else 1,
                                         None if t4 is None else t4.data_ptr(), None if t2 is None else t2.data_ptr(),
                                         xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), self.m, self.n, 2,
                                         stream), "gemv_all")
             return self._finish(y, ids, pass_index)
         for code, V in self.present:
             _check(lib.itq_moe_gemv(self.words.data_ptr(), self.woff.data_ptr(), self.fmt.data_ptr(),
-                                    self.wscale.data_ptr(), ids32.data_ptr(), R, k if shared else 1,
+                                    self.wscale.data_ptr(), ids32.data_ptr(), R, k if eff_shared else 1,
                                     self.tables[V].data_ptr(), xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(),
                                     self.m, self.n, code, 2, stream), "gemv")
         return self._finish(y, ids, pass_index)
@@ -544,6 +564,7 @@ class ITQExpertStage:
         dev = x.device
         stream = torch.cuda.current_stream(dev).cuda_stream
         xin, pis_ptr = self._prepared_input(x, ids, shared)
+        eff_shared = shared and not self.per_expert_su
         rows_act = xin.shape[0]
         bf16 = 1 if xin.dtype == torch.bfloat16 else 0
         if xin.dtype not in (torch.bfloat16, torch.float32):
@@ -551,7 +572,7 @@ class ITQExpertStage:
         xr = torch.empty(rows_act, self.n, dtype=torch.bfloat16, device=dev)
         for r0 in range(0, rows_act, 32768):
             rc = min(32768, rows_act - r0)
-            _check(lib.itq_prep(xin[r0].data_ptr(), bf16, pis_ptr, self.su.data_ptr(), None, None,
+            _check(lib.itq_prep(xin[r0].data_ptr(), bf16, pis_ptr, self._su_kernel.data_ptr(), None, None,
                                 xr[r0].data_ptr(), rc, self.n, xin.stride(0), self.block_in, 0, None, 0,
                                 stream), "prep")
         key = (dev.index, self.E, self.m, self.n)
@@ -564,7 +585,7 @@ class ITQExpertStage:
                 continue
             _check(lib.itq_decode_i8(base + 4 * self.word_off_host[e], self.tables[self.V_host[e]].data_ptr(),
                                      w8[e].data_ptr(), self.m, self.n, self.codes_host[e], stream), "decode_i8")
-        route = ids if shared else ids.reshape(-1, 1)
+        route = ids if eff_shared else ids.reshape(-1, 1)
         route = route.to(torch.int32)
         # prefill-size calls (KAILLM_ITQ_PREFILL_TILE_ROWS routed rows and more): the grouped GEMM's 64-row M tile,
         # 128-wide N tile and 3-stage pipeline (launch shape only; outputs bit-identical); 0: the default tiles
@@ -577,7 +598,7 @@ class ITQExpertStage:
             expert_ids = torch.where(expert_ids == self.E, torch.full_like(expert_ids, -1), expert_ids)
         else:
             sorted_ids, expert_ids, n_post = moe_align_block_size(route, bm, self.E)
-        y = N.moe_dense(xr, w8, sorted_ids, expert_ids, self.m, k if shared else 1, rows_act, scale=self.wscale,
+        y = N.moe_dense(xr, w8, sorted_ids, expert_ids, self.m, k if eff_shared else 1, rows_act, scale=self.wscale,
                         out_dtype=torch.float32, block_m=bm, block_n=128 if big else None, num_stages=3 if big else None)
         return self._finish(y, ids, pass_index)
 
@@ -647,6 +668,8 @@ class ITQExpertStage:
 def can_fuse_itq_pair(gu, dn, k: int, out_dtype) -> bool:
     return (
         isinstance(gu, ITQExpertStage) and isinstance(dn, ITQExpertStage)
+        and not gu.per_expert_su and not gu.per_expert_sv
+        and not dn.per_expert_su and not dn.per_expert_sv
         and bool(gu.present) and bool(dn.present)
         and (not gu.nv_experts or getattr(gu.nv_stage, "_gguf_moe_cuda", False))
         and (not dn.nv_experts or getattr(dn.nv_stage, "_gguf_moe_cuda", False))
@@ -990,9 +1013,14 @@ class SplitGateUp:
     """Split gate / up itq-moe tensors run as one gate_up stage (rows [0, F) gate, [F, 2F) up)."""
 
     def __init__(self, gate: ITQExpertStage, up: ITQExpertStage):
-        if gate.n != up.n or gate.E != up.E or not torch.equal(gate.su.cpu(), up.su.cpu()):
+        if gate.n != up.n or gate.E != up.E:
+            raise ValueError("split gate / up itq-moe tensors must share E and n")
+        if (not gate.per_expert_su and not up.per_expert_su
+                and not torch.equal(gate.su.cpu(), up.su.cpu())):
             raise ValueError("split gate / up itq-moe tensors must share E, n and su")
         self.gate, self.up = gate, up
+        self.n = gate.n
+        self.E = gate.E
         self.rows = gate.m + up.m
 
     def run(self, x, ids, shared, pass_index=None):

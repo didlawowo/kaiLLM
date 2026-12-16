@@ -100,6 +100,12 @@ def _patch_engine_args() -> None:
                     hy4_path = prepare_hy4_metadata(gguf_model)
                     metadata_path = str(hy4_path) if hy4_path is not None else None
                     metadata_family = "Hy4"
+                if metadata_path is None and arch in (None, "deepseek41"):
+                    from .deepseek41_metadata import prepare_deepseek41_metadata
+
+                    ds41_path = prepare_deepseek41_metadata(gguf_model)
+                    metadata_path = str(ds41_path) if ds41_path is not None else None
+                    metadata_family = "DeepSeek41"
                 if metadata_path is None and arch in (None, "inkling2_loop", "inkling2"):
                     from .inkling_metadata import prepare_inkling_metadata
 
@@ -443,6 +449,7 @@ def _register_omni_diffusion_quantization() -> None:
 
 def register() -> None:
     """Register the out-of-tree GGUF integration."""
+    from .deepseek41_registration import register_deepseek41
     from .hy4_registration import register_hy4
     from .inkling_registration import register_inkling
     from .lfm3_registration import register_lfm3
@@ -450,6 +457,7 @@ def register() -> None:
 
     register_lfm3()
     register_hy4()
+    register_deepseek41()
     register_inkling()
     register_nanbeige()
     register_quantization_config("gguf")(GGUFConfig)
