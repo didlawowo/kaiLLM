@@ -1485,6 +1485,115 @@ def _patch_moe_grouped(environ=None) -> bool:
     return True
 
 
+def _itq_stages_by_layer(model) -> tuple[list[list], int, int]:
+    """``([layer] -> [gate_up, down] stages, E, top_k)`` of the Qwen4 ITQ experts of ``model``."""
+    from .moe import Qwen4ITQExperts
+
+    layers = getattr(getattr(model, "model", None), "layers", None) or []
+    out: list[list] = []
+    E = top_k = 0
+    for layer in layers:
+        ex = getattr(getattr(layer, "mlp", None), "experts", None)
+        if isinstance(ex, Qwen4ITQExperts) and ex.itq_gate_up is not None and ex.itq_down is not None:
+            out.append([ex.itq_gate_up, ex.itq_down])
+            E = int(ex.itq_gate_up.E)
+            top_k = int(getattr(ex, "top_k", 0) or top_k)
+        else:
+            out.append([])
+    return out, E, top_k
+
+
+def _after_itq_load(model, settings, state) -> None:
+    """Profile counters and hot/cold placement once the ITQ stages of ``model`` exist."""
+    import atexit
+
+    from . import moe as moe_mod
+    from . import moe_offload as mo
+
+    stages, E, top_k = _itq_stages_by_layer(model)
+    if not any(stages):
+        return
+    L = len(stages)
+    key = mo.profile_key(L)
+    if settings.mode != mo.OFF:
+        if settings.profile_in is None:
+            log = logger.error if settings.mode == mo.ON else logger.info
+            log("Qwen4 expert offload: %s set without %s, every expert stays in VRAM",
+                mo.MODE_ENV, mo.PROFILE_IN_ENV)
+        else:
+            try:
+                profile = mo.load_profile(settings.profile_in, L, E)
+            except (OSError, ValueError) as exc:
+                log = logger.error if settings.mode == mo.ON else logger.warning
+                log("Qwen4 expert offload: profile %s unusable (%s), every expert stays in VRAM",
+                    settings.profile_in, exc)
+            else:
+                from ..inkling.expert_offload import _proc_mem_available_bytes
+
+                summary = mo.apply_placement(
+                    stages, profile, settings, _proc_mem_available_bytes(),
+                    mo.read_cgroup_headroom(), top_k,
+                )
+                logger.info(
+                    "Qwen4 expert offload (%s, coverage %.2f): planned %.2f GiB to host, freed %.2f GiB "
+                    "VRAM over %d stages, host room %.2f GiB, ~%.1f MiB over PCIe per decode token%s",
+                    settings.mode, settings.coverage, summary["planned_cold_bytes"] / mo.GIB,
+                    summary["freed_bytes"] / mo.GIB, summary["stages"], summary["host_room_bytes"] / mo.GIB,
+                    summary["pcie_bytes_per_decode_token"] / mo.MIB,
+                    f" ({summary['refused']} refused)" if "refused" in summary else "",
+                )
+    if settings.profile_out is not None and state.get("profiler") is None:
+        dev = stages[next(i for i, s in enumerate(stages) if s)][0].words.device
+        if dev.type != "cuda":
+            return
+        prof = mo.ActivationProfiler(key, L, E, dev, settings.profile_out, settings.profile_every_s)
+        index = {id(s[0]): i for i, s in enumerate(stages) if s}
+        orig_run = moe_mod.run_fused_qwen4_itq_pair
+        from ..inkling.itq_moe import DECODE_ROWS
+
+        @wraps(orig_run)
+        def _run_counted(gu, dn, x, ids, weights):
+            layer = index.get(id(gu))
+            if layer is not None:
+                prof.count(layer, mo.DECODE if ids.numel() <= DECODE_ROWS else mo.PREFILL, ids)
+            return orig_run(gu, dn, x, ids, weights)
+
+        moe_mod.run_fused_qwen4_itq_pair = _run_counted
+        state["profiler"] = prof
+        atexit.register(prof.close)
+        logger.info("Qwen4 expert profile: counting routes of %s into %s every %.0f s",
+                    key, settings.profile_out, settings.profile_every_s)
+
+
+def _patch_moe_offload(environ=None) -> bool:
+    """Expert activation profile and VRAM/host placement (KAILLM_QWEN4_MOE_OFFLOAD, off by default)."""
+    from . import moe_offload as mo
+
+    env = os.environ if environ is None else environ
+    settings = mo.OffloadSettings.from_env(env)
+    if not settings.active:
+        return False
+    from . import moe as moe_mod
+
+    if getattr(moe_mod, "_kaillm_moe_offload_patched", False):
+        return True
+    orig_load = moe_mod.load_qwen4_itq_and_comp
+    state: dict = {}
+
+    @wraps(orig_load)
+    def _load(model, device):
+        result = orig_load(model, device)
+        try:
+            _after_itq_load(model, settings, state)
+        except Exception:  # noqa: BLE001 - placement is optional; the loaded stages are intact
+            logger.exception("Qwen4 expert offload: placement skipped, every expert stays in VRAM")
+        return result
+
+    moe_mod.load_qwen4_itq_and_comp = _load
+    moe_mod._kaillm_moe_offload_patched = True
+    return True
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -1513,4 +1622,8 @@ def install() -> None:
         _patch_moe_grouped()
     except Exception:  # noqa: BLE001 - an optional kernel choice must never stop the server
         logger.exception("Qwen4 grouped MoE: hook not installed, current dispatch kept")
+    try:
+        _patch_moe_offload()
+    except Exception:  # noqa: BLE001 - optional placement must never stop the server
+        logger.exception("Qwen4 expert offload: hook not installed, every expert stays in VRAM")
     _INSTALLED = True

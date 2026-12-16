@@ -106,7 +106,7 @@ class ReferenceTilesTest(unittest.TestCase):
         return perm, tiles
 
     def test_identical_routes_share_tiles(self):
-        perm, tiles = self._check_cover([7] * 10, 256, 4)
+        _perm, tiles = self._check_cover([7] * 10, 256, 4)
         self.assertEqual(tiles, [(0, 4, 7), (4, 8, 7), (8, 10, 7)])
 
     def test_disjoint_routes_get_one_tile_each(self):

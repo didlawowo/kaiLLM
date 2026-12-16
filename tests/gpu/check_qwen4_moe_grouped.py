@@ -128,7 +128,7 @@ def main() -> int:
                 t_ref, t4, t8 = (time_us(f, args.iters) for f in (ref, g4, g8))
                 line.append(f"us current {t_ref:.1f} bm4 {t4:.1f} ({t_ref / t4:.2f}x) bm8 {t8:.1f} ({t_ref / t8:.2f}x)")
                 print(" | ".join(line), flush=True)
-        del st
+        st = None  # release the stage before the next shape
         torch.cuda.empty_cache()
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
