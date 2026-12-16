@@ -107,7 +107,7 @@ class OffloadSettings:
             mode=parse_mode(environ),
             profile_out=out,
             profile_in=inp,
-            profile_every_s=_float_env(environ, PROFILE_EVERY_ENV, 600.0, 10.0, 86400.0),
+            profile_every_s=_float_env(environ, PROFILE_EVERY_ENV, 600.0, 300.0, 86400.0),
             coverage=_float_env(environ, COVERAGE_ENV, 0.95, 0.5, 1.0),
             prefill_weight=_float_env(environ, PREFILL_WEIGHT_ENV, 0.0, 0.0, 1.0),
             host_reserve_bytes=int(_float_env(environ, HOST_RESERVE_ENV, 8.0, 0.0, 1024.0) * GIB),
@@ -399,7 +399,11 @@ def apply_placement(stages_by_layer, profile, settings: OffloadSettings, mem_ava
 
 
 class ActivationProfiler:
-    """GPU route counters ``[2, L, E]`` with a capture-safe background snapshot to a JSON file."""
+    """GPU route counters ``[2, L, E]`` saved to a JSON file by a background thread.
+
+    One extra bin per row takes the routes the kernels skip (negative ids, pruned experts):
+    no out-of-range ``index_add_`` and no boolean mask, so ``count`` never synchronises.
+    """
 
     def __init__(self, key: str, num_layers: int, E: int, device, path: str, every_s: float):
         import threading
@@ -407,7 +411,7 @@ class ActivationProfiler:
         import torch
 
         self.key, self.L, self.E, self.path, self.every_s = key, num_layers, E, path, every_s
-        self.counts = torch.zeros((len(PHASES), num_layers, E), dtype=torch.int64, device=device)
+        self.counts = torch.zeros((len(PHASES), num_layers, E + 1), dtype=torch.int64, device=device)
         self._pinned = torch.empty_like(self.counts, device="cpu").pin_memory()
         self._stream = torch.cuda.Stream(device=device)
         self._event = torch.cuda.Event()
@@ -420,6 +424,7 @@ class ActivationProfiler:
         import torch
 
         flat = ids.reshape(-1).to(torch.int64)
+        flat = torch.where((flat >= 0) & (flat < self.E), flat, torch.full_like(flat, self.E))
         self.counts[phase, layer].index_add_(0, flat, torch.ones_like(flat))
 
     def snapshot(self, timeout_s: float = 5.0) -> list | None:
@@ -437,7 +442,7 @@ class ActivationProfiler:
                 if time.monotonic() > deadline:
                     return None
                 time.sleep(0.01)
-            return self._pinned.tolist()
+            return [[row[: self.E] for row in phase] for phase in self._pinned.tolist()]
 
     def save(self) -> bool:
         data = self.snapshot()

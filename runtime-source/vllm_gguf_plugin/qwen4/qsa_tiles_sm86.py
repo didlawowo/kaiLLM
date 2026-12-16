@@ -137,3 +137,26 @@ def scalar_arguments(bound: Mapping[str, Any]) -> dict:
         elif type(value).__name__ == "dtype":
             out[name] = str(value)
     return out
+
+
+def choose_group_tiles(scenarios: Sequence[Mapping], min_gain: float) -> dict | None:
+    """Tiles for every scenario that shares one ``match``, or ``None`` to keep upstream.
+
+    ``scenarios``: ``[{"t_base": us, "times": {tuple(sorted(candidate.items())): us}}]``. A candidate
+    is kept only when it ran (and matched the output) in every scenario, is never slower than
+    upstream in any of them, and is ``min_gain`` faster over their total; the fastest total wins.
+    """
+    if not scenarios:
+        return None
+    common = set(scenarios[0]["times"])
+    for sc in scenarios[1:]:
+        common &= set(sc["times"])
+    base_total = sum(sc["t_base"] for sc in scenarios)
+    best = None
+    for cand in sorted(common):
+        if any(sc["times"][cand] > sc["t_base"] for sc in scenarios):
+            continue
+        total = sum(sc["times"][cand] for sc in scenarios)
+        if total > 0 and base_total / total >= min_gain and (best is None or total < best[0]):
+            best = (total, cand)
+    return None if best is None else dict(best[1])

@@ -93,6 +93,22 @@ class OverrideTest(unittest.TestCase):
         self.assertEqual(out, {"n": 3, "flag": True, "kv": "torch.uint8", "s": "x"})
 
 
+class GroupChoiceTest(unittest.TestCase):
+    A = (("BLOCK_N", 64),)
+    B = (("BLOCK_N", 32),)
+
+    def test_tiles_must_win_or_tie_everywhere(self):
+        scenarios = [{"t_base": 100.0, "times": {self.A: 50.0, self.B: 90.0}},
+                     {"t_base": 100.0, "times": {self.A: 120.0, self.B: 95.0}}]
+        self.assertEqual(qt.choose_group_tiles(scenarios, 1.05), {"BLOCK_N": 32})
+
+    def test_upstream_kept_without_gain_or_missing_runs(self):
+        self.assertIsNone(qt.choose_group_tiles([{"t_base": 100.0, "times": {self.A: 99.0}}], 1.05))
+        scenarios = [{"t_base": 100.0, "times": {self.A: 50.0}}, {"t_base": 100.0, "times": {self.B: 50.0}}]
+        self.assertIsNone(qt.choose_group_tiles(scenarios, 1.05))
+        self.assertIsNone(qt.choose_group_tiles([], 1.05))
+
+
 class HookTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

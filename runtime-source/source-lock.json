@@ -617,7 +617,7 @@
     "vllm_gguf_plugin/qwen4/prefill_workspace.py": "0cb5ee3997a85a6419cb7b97a1432148bb8150982957a700f3a2c77488fc966c",
     "vllm_gguf_plugin/qwen4_vision.py": "9a0ef726f5d4e7370abb61c6eeb1918a2313460b39959f81f85ada06b631a335",
     "vllm_gguf_plugin/qwen4/moe_grouped.py": "c2e6062127457c89d27e321d7d02a9486743a2faef8f2d326564f2483641bc49",
-    "vllm_gguf_plugin/qwen4/moe_offload.py": "46adcd612e20201c2653178a54773d6ee9a2cdf3b2e82e3dfad1b08050d274e3",
-    "vllm_gguf_plugin/qwen4/qsa_tiles_sm86.py": "589900523fbd1768085bfe39911b7369588bbbd9466be6bff15f9c7ed463bfa5"
+    "vllm_gguf_plugin/qwen4/moe_offload.py": "9360f656bcea471c090caf6480da0f0c4f9a02e4249eda4dd00d5e1f6554952f",
+    "vllm_gguf_plugin/qwen4/qsa_tiles_sm86.py": "0b2f72189d259f30cba07a91c44550a28027b3f8e0a0e5073d4667412c86488f"
   }
 }

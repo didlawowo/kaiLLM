@@ -8,7 +8,9 @@ the table can set), then, for each scenario (rows x selected tokens x context), 
 (BLOCK_N x num_warps x splits, limited to the keys the upstream result carries), checks each
 output against the upstream one, and keeps a candidate only when it is at least ``--min-gain``
 faster. ``--write`` saves the kept entries: each one matches the exact scalar arguments
-``_select_config`` received, so any other call keeps the upstream tiles.
+``_select_config`` received, so any other call keeps the upstream tiles; scenarios with the same
+arguments share an entry, kept only when never slower in any of them. ``--phases decode,prefill``
+also sweeps ``use_prefill_config=True``.
 
 The attention shapes are options: check them against the model's config.json
 (``--q-heads``, ``--kv-heads``, ``--head-dim``) and the served page size and selection width.
@@ -110,6 +112,8 @@ def main() -> int:
     ap.add_argument("--rows", type=ints, default=[1, 2, 4, 8], help="query rows per call (sessions x tokens)")
     ap.add_argument("--width", type=ints, default=[2048], help="selected tokens per row (selection width)")
     ap.add_argument("--ctx", type=ints, default=[16384, 65536], help="context tokens per row")
+    ap.add_argument("--phases", type=lambda t: [x == "prefill" for x in t.split(",") if x], default=[False],
+                    help="decode,prefill: value of use_prefill_config (default decode)")
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--min-gain", type=float, default=1.05, help="keep a candidate only this much faster")
     ap.add_argument("--write", help="tile file for KAILLM_QWEN4_QSA_TILES_FILE")
@@ -158,14 +162,16 @@ def main() -> int:
             m._select_config = fn
 
     attn = qsa_ops.qsa_sparse_paged_attention
-    kept, ok = [], True
+    groups: dict[str, dict] = {}
+    ok = True
     try:
-        for rows, width, ctx in itertools.product(args.rows, args.width, args.ctx):
+        for prefill, rows, width, ctx in itertools.product(args.phases, args.rows, args.width, args.ctx):
             pos, kw = build_inputs(args, rows, ctx, width, dev)
 
-            def run(pos=pos, kw=kw):
-                return attn(*pos, False, **kw)
+            def run(pos=pos, kw=kw, prefill=prefill):
+                return attn(*pos, prefill, **kw)
 
+            label = f"{'prefill' if prefill else 'decode'} rows={rows} width={width} ctx={ctx}"
             seen.clear()
             install(recording)
             try:
@@ -176,18 +182,17 @@ def main() -> int:
             finally:
                 install(orig)
             if not seen:
-                print(f"rows={rows} width={width} ctx={ctx}: _select_config not called on this path, skipped")
+                print(f"{label}: _select_config not called on this path, skipped")
                 continue
             bound, base = seen[-1]
             keys = tile_keys(base)
             t_base = time_us(run, args.iters)
-            label = f"rows={rows} width={width} ctx={ctx}"
             print(f"{label}: upstream {base} {t_base:.1f} us, tunable {keys}", flush=True)
             choices = {
                 "block_n": qt.BLOCK_N_CANDIDATES, "warps": qt.NUM_WARPS_CANDIDATES, "splits": qt.SPLIT_CANDIDATES,
             }
             axes = [(keys[k], choices[k]) for k in ("block_n", "warps", "splits") if k in keys]
-            best = None
+            times = {}
             for combo in itertools.product(*(vals for _, vals in axes)):
                 cand = {key: val for (key, _), val in zip(axes, combo)}
                 tiles = qt.apply_overrides(base, cand)
@@ -207,17 +212,24 @@ def main() -> int:
                 finally:
                     install(orig)
                 print(f"  {cand} {t:.1f} us ({t_base / t:.2f}x) rel {rel:.1e}", flush=True)
-                if best is None or t < best[0]:
-                    best = (t, cand)
-            if best and not bound:
+                times[tuple(sorted(cand.items()))] = t
+            if not bound:
                 print(f"{label}: no scalar argument to match on, upstream kept")
-            elif best and t_base / best[0] >= args.min_gain:
-                kept.append({"match": bound, "set": best[1]})
-                print(f"{label}: keep {best[1]} ({t_base / best[0]:.2f}x)")
-            else:
-                print(f"{label}: upstream kept")
+                continue
+            group = groups.setdefault(json.dumps(bound, sort_keys=True), {"match": bound, "scenarios": []})
+            group["scenarios"].append({"t_base": t_base, "times": times, "label": label})
     finally:
         install(orig)
+    # Scenarios _select_config cannot tell apart share one entry: keep tiles only if they win in all of them.
+    kept = []
+    for group in groups.values():
+        labels = ", ".join(sc["label"] for sc in group["scenarios"])
+        tiles = qt.choose_group_tiles(group["scenarios"], args.min_gain)
+        if tiles is None:
+            print(f"match {group['match']}: upstream kept ({labels})")
+        else:
+            kept.append({"match": group["match"], "set": tiles})
+            print(f"match {group['match']}: keep {tiles} ({labels})")
     if args.write:
         Path(args.write).write_text(json.dumps(qt.table_json(kept, name, cap), indent=1) + "\n")
         print(f"wrote {len(kept)} entries to {args.write}")

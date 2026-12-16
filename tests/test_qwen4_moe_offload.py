@@ -206,6 +206,22 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn("refused", summary)
 
 
+class ProfilerCountTest(unittest.TestCase):
+    def test_skipped_routes_land_in_the_spare_bin(self):
+        import torch
+
+        prof = object.__new__(mo.ActivationProfiler)
+        prof.E = 4
+        prof.counts = torch.zeros((2, 3, 5), dtype=torch.int64)
+        prof.count(1, mo.DECODE, torch.tensor([[0, 3], [-1, 3], [7, 2]], dtype=torch.int32))
+        self.assertEqual(prof.counts[mo.DECODE, 1].tolist(), [1, 0, 1, 2, 2])
+        self.assertEqual(int(prof.counts[mo.PREFILL].sum()), 0)
+
+    def test_profile_period_has_a_floor(self):
+        with self.assertRaisesRegex(ValueError, mo.PROFILE_EVERY_ENV):
+            mo.OffloadSettings.from_env({mo.PROFILE_EVERY_ENV: "10"})
+
+
 class HookTest(unittest.TestCase):
     """The hook against a stand-in for qwen4/moe.py (the real one needs CUDA and Triton)."""
 

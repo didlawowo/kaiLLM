@@ -66,8 +66,10 @@ carries. Any other call, an unknown result shape or a failure keeps the upstream
 `--inspect` prints the signature and source of `_select_config` first: check the attention shapes
 (`--q-heads`, `--kv-heads`, `--head-dim`, `--page-size`, `--width`) against the served model before
 the sweep. A candidate that changes the output is reported `FAIL` and never kept; one is kept only when
-at least `--min-gain` (1.05) faster. QSA was 1.7 % of decode in the trace: expect little in decode,
-more in long prefill.
+at least `--min-gain` (1.05) faster. Scenarios that `_select_config` cannot tell apart (same scalar
+arguments) share one entry: tiles are kept only if they are never slower in any of them.
+`--phases decode,prefill` also sweeps `use_prefill_config=True`. QSA was 1.7 % of decode in the trace:
+expect little in decode, more in long prefill.
 
 ## C. Expert offload to pinned host memory (`KAILLM_QWEN4_MOE_OFFLOAD`)
 
@@ -84,8 +86,10 @@ more in long prefill.
 | `KAILLM_QWEN4_MOE_MIN_ROUTES`                | 1000    | a layer with fewer counted routes keeps every expert         |
 
 Two steps. **Profile**: with `PROFILE_OUT`, the routes of each layer are counted on the GPU
-(`index_add_`, decode and prefill apart) and saved without any synchronisation (copy on a side stream,
-event polled), so it is safe under CUDA graph capture; the cost is one small kernel per MoE layer.
+(`index_add_`, decode and prefill apart; skipped routes go to a spare bin) and saved by a background
+thread without synchronising the serving stream (copy on a side stream, event polled). The first save
+comes after `PROFILE_EVERY_S` (at least 300 s), past the CUDA graph capture of the start, and one at
+exit; the cost is two small kernels per MoE layer.
 **Placement**: at the next start with `PROFILE_IN`, each layer keeps the experts that cover
 `HOT_COVERAGE` of its decode routes in a new VRAM buffer; the others go to pinned host memory, read by
 the same kernels through UVA (the 64-bit per-expert offsets point into either buffer). Weights,
