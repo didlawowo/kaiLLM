@@ -1473,6 +1473,261 @@ def _patch_mtp_draft_cudagraphs() -> None:
     cls._kaillm_qwen4_draft_graphs = True
 
 
+def _device_capability(dev) -> tuple[int, int] | None:
+    try:
+        return tuple(torch.cuda.get_device_capability(dev))
+    except Exception:  # noqa: BLE001 - no CUDA device: the gate stays closed
+        return None
+
+
+def _patch_moe_grouped(environ=None) -> bool:
+    """Route 33..255-route ITQ MoE GEMVs to the expert-grouped kernels (KAILLM_QWEN4_MOE_GROUPED).
+
+    Off by default. ``auto`` acts on sm86 only. The choice depends on shapes alone, so it
+    is stable under CUDA graphs; the first failure logs an error and goes back to the
+    current dispatch for the rest of the process.
+    """
+    from . import moe_grouped as mg
+
+    env = os.environ if environ is None else environ
+    mode = mg.parse_mode(env)
+    if mode == mg.OFF:
+        return False
+    from . import moe as moe_mod
+
+    if getattr(moe_mod, "_kaillm_moe_grouped_patched", False):
+        return True
+    cfg = mg.GroupedConfig.from_env(env)
+    orig = moe_mod._qwen4_itq_gemv
+    caps: dict[str, tuple[int, int] | None] = {}
+    state = {"failed": False}
+
+    @wraps(orig)
+    def _gemv(st, xq, xs, rows_act, ids32, R, act_div, dev, stream):
+        if not state["failed"]:
+            key = str(dev)
+            if key not in caps:
+                caps[key] = _device_capability(dev)
+            if mg.device_enabled(mode, caps[key]):
+                kernel = mg.select_kernel(int(R), int(st.E), int(st.m), int(st.n), cfg)
+                if kernel is not None:
+                    try:
+                        return moe_mod._qwen4_itq_gemv_grouped(
+                            st, xq, xs, rows_act, ids32, R, act_div, dev, stream, mg.bm_of(kernel)
+                        )
+                    except Exception:  # noqa: BLE001 - fall back to the measured dispatch
+                        state["failed"] = True
+                        logger.exception(
+                            "Qwen4 grouped MoE: %s failed at R=%d E=%d m=%d n=%d; "
+                            "back to the current dispatch for this process",
+                            kernel, int(R), int(st.E), int(st.m), int(st.n),
+                        )
+        return orig(st, xq, xs, rows_act, ids32, R, act_div, dev, stream)
+
+    moe_mod._qwen4_itq_gemv = _gemv
+    moe_mod._kaillm_moe_grouped_patched = True
+    logger.info("Qwen4 grouped MoE: %s", mg.describe(mode, cfg))
+    return True
+
+
+def _itq_stages_by_layer(model) -> tuple[list[list], int, int]:
+    """``([layer] -> [gate_up, down] stages, E, top_k)`` of the Qwen4 ITQ experts of ``model``."""
+    from .moe import Qwen4ITQExperts
+
+    layers = getattr(getattr(model, "model", None), "layers", None) or []
+    out: list[list] = []
+    E = top_k = 0
+    for layer in layers:
+        ex = getattr(getattr(layer, "mlp", None), "experts", None)
+        if isinstance(ex, Qwen4ITQExperts) and ex.itq_gate_up is not None and ex.itq_down is not None:
+            out.append([ex.itq_gate_up, ex.itq_down])
+            E = int(ex.itq_gate_up.E)
+            top_k = int(getattr(ex, "top_k", 0) or top_k)
+        else:
+            out.append([])
+    return out, E, top_k
+
+
+def _after_itq_load(model, settings, state) -> None:
+    """Profile counters and hot/cold placement once the ITQ stages of ``model`` exist."""
+    import atexit
+
+    from . import moe as moe_mod
+    from . import moe_offload as mo
+
+    stages, E, top_k = _itq_stages_by_layer(model)
+    if not any(stages):
+        return
+    L = len(stages)
+    key = mo.profile_key(L)
+    if settings.mode != mo.OFF:
+        if settings.profile_in is None:
+            log = logger.error if settings.mode == mo.ON else logger.info
+            log("Qwen4 expert offload: %s set without %s, every expert stays in VRAM",
+                mo.MODE_ENV, mo.PROFILE_IN_ENV)
+        else:
+            try:
+                profile = mo.load_profile(settings.profile_in, L, E)
+            except (OSError, ValueError) as exc:
+                log = logger.error if settings.mode == mo.ON else logger.warning
+                log("Qwen4 expert offload: profile %s unusable (%s), every expert stays in VRAM",
+                    settings.profile_in, exc)
+            else:
+                from ..inkling.expert_offload import _proc_mem_available_bytes
+
+                summary = mo.apply_placement(
+                    stages, profile, settings, _proc_mem_available_bytes(),
+                    mo.read_cgroup_headroom(), top_k,
+                )
+                logger.info(
+                    "Qwen4 expert offload (%s, coverage %.2f): planned %.2f GiB to host, freed %.2f GiB "
+                    "VRAM over %d stages, host room %.2f GiB, ~%.1f MiB over PCIe per decode token%s",
+                    settings.mode, settings.coverage, summary["planned_cold_bytes"] / mo.GIB,
+                    summary["freed_bytes"] / mo.GIB, summary["stages"], summary["host_room_bytes"] / mo.GIB,
+                    summary["pcie_bytes_per_decode_token"] / mo.MIB,
+                    f" ({summary['refused']} refused)" if "refused" in summary else "",
+                )
+    if settings.profile_out is not None and state.get("profiler") is None:
+        dev = stages[next(i for i, s in enumerate(stages) if s)][0].words.device
+        if dev.type != "cuda":
+            return
+        prof = mo.ActivationProfiler(key, L, E, dev, settings.profile_out, settings.profile_every_s)
+        index = {id(s[0]): i for i, s in enumerate(stages) if s}
+        orig_run = moe_mod.run_fused_qwen4_itq_pair
+        from ..inkling.itq_moe import DECODE_ROWS
+
+        @wraps(orig_run)
+        def _run_counted(gu, dn, x, ids, weights):
+            layer = index.get(id(gu))
+            if layer is not None:
+                prof.count(layer, mo.DECODE if ids.numel() <= DECODE_ROWS else mo.PREFILL, ids)
+            return orig_run(gu, dn, x, ids, weights)
+
+        moe_mod.run_fused_qwen4_itq_pair = _run_counted
+        state["profiler"] = prof
+        atexit.register(prof.close)
+        logger.info("Qwen4 expert profile: counting routes of %s into %s every %.0f s",
+                    key, settings.profile_out, settings.profile_every_s)
+
+
+def _patch_moe_offload(environ=None) -> bool:
+    """Expert activation profile and VRAM/host placement (KAILLM_QWEN4_MOE_OFFLOAD, off by default)."""
+    from . import moe_offload as mo
+
+    env = os.environ if environ is None else environ
+    settings = mo.OffloadSettings.from_env(env)
+    if not settings.active:
+        return False
+    from . import moe as moe_mod
+
+    if getattr(moe_mod, "_kaillm_moe_offload_patched", False):
+        return True
+    orig_load = moe_mod.load_qwen4_itq_and_comp
+    state: dict = {}
+
+    @wraps(orig_load)
+    def _load(model, device):
+        result = orig_load(model, device)
+        try:
+            _after_itq_load(model, settings, state)
+        except Exception:  # noqa: BLE001 - placement is optional; the loaded stages are intact
+            logger.exception("Qwen4 expert offload: placement skipped, every expert stays in VRAM")
+        return result
+
+    moe_mod.load_qwen4_itq_and_comp = _load
+    moe_mod._kaillm_moe_offload_patched = True
+    return True
+
+
+def _patch_qsa_tiles_sm86(environ=None, qsa_ops=None) -> bool:
+    """Measured sm86 QSA attention tiles over upstream ``_select_config`` (KAILLM_QWEN4_QSA_TILES).
+
+    Off by default. ``auto`` acts on sm86 only, ``on`` on any card; both need the tile file
+    of the GPU sweep (KAILLM_QWEN4_QSA_TILES_FILE): without it nothing is installed. A call no
+    entry matches, a result of an unknown shape or any failure leaves the upstream tiles.
+    """
+    import inspect
+    import sys
+
+    from . import qsa_tiles_sm86 as qt
+
+    env = os.environ if environ is None else environ
+    mode = qt.parse_mode(env)
+    if mode == qt.OFF:
+        return False
+    path = env.get(qt.FILE_ENV, "").strip()
+    if not path:
+        log = logger.error if mode == qt.ON else logger.info
+        log("Qwen4 QSA tiles: %s=%s without %s, upstream tiles kept", qt.MODE_ENV, mode, qt.FILE_ENV)
+        return False
+    try:
+        entries = qt.load_table(path)
+    except (OSError, ValueError) as exc:
+        logger.error("Qwen4 QSA tiles: %s unusable (%s), upstream tiles kept", path, exc)
+        return False
+    if qsa_ops is None:
+        from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    if getattr(qsa_ops, "_kaillm_qsa_tiles_patched", False):
+        return True
+    orig = getattr(qsa_ops, "_select_config", None)
+    if orig is None or not callable(orig):
+        logger.warning("Qwen4 QSA tiles: this vLLM has no ops.qsa._select_config, upstream tiles kept")
+        return False
+    try:
+        sig = inspect.signature(orig)
+    except (TypeError, ValueError):
+        logger.warning("Qwen4 QSA tiles: _select_config signature unreadable, upstream tiles kept")
+        return False
+    state: dict = {"enabled": None, "failed": False, "warned": set(), "applied": set()}
+
+    @wraps(orig)
+    def _select_config(*args, **kwargs):
+        result = orig(*args, **kwargs)
+        if state["failed"]:
+            return result
+        try:
+            if state["enabled"] is None:
+                cap = _device_capability(torch.cuda.current_device()) if torch.cuda.is_available() else None
+                state["enabled"] = qt.device_enabled(mode, cap)
+            if not state["enabled"]:
+                return result
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            entry = qt.match_entry(bound.arguments, entries)
+            if entry is None:
+                return result
+            try:
+                new = qt.apply_overrides(result, entry["set"])
+            except (KeyError, TypeError) as exc:
+                tag = str(exc)
+                if tag not in state["warned"]:
+                    state["warned"].add(tag)
+                    logger.warning("Qwen4 QSA tiles: entry %s not applied (%s)", entry["match"], exc)
+                return result
+            tag = repr(sorted(entry["match"].items()))
+            if tag not in state["applied"]:
+                state["applied"].add(tag)
+                logger.info("Qwen4 QSA tiles: %s -> %s (upstream %s)", entry["match"], entry["set"], result)
+            return new
+        except Exception:  # noqa: BLE001 - upstream tiles for the rest of the process
+            state["failed"] = True
+            logger.exception("Qwen4 QSA tiles: override failed, upstream tiles for this process")
+            return result
+
+    # Modules that imported the function by name keep their own reference: rebind those too.
+    rebound = []
+    for name, mod in list(sys.modules.items()):
+        if mod is not None and name.startswith("vllm.models.qwen4_exp") and getattr(mod, "_select_config", None) is orig:
+            mod._select_config = _select_config
+            rebound.append(name)
+    if getattr(qsa_ops, "_select_config", None) is not _select_config:
+        qsa_ops._select_config = _select_config
+        rebound.append(getattr(qsa_ops, "__name__", "ops.qsa"))
+    qsa_ops._kaillm_qsa_tiles_patched = True
+    logger.info("Qwen4 QSA tiles: %s, %d entries from %s, bound in %s", mode, len(entries), path, rebound)
+    return True
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -1501,4 +1756,16 @@ def install() -> None:
         prefill_metrics.install()
     except Exception:  # noqa: BLE001 - a metric must never stop the server from starting
         logger.exception("Qwen4 QSA prefill workspace: metrics not installed")
+    try:
+        _patch_moe_grouped()
+    except Exception:  # noqa: BLE001 - an optional kernel choice must never stop the server
+        logger.exception("Qwen4 grouped MoE: hook not installed, current dispatch kept")
+    try:
+        _patch_moe_offload()
+    except Exception:  # noqa: BLE001 - optional placement must never stop the server
+        logger.exception("Qwen4 expert offload: hook not installed, every expert stays in VRAM")
+    try:
+        _patch_qsa_tiles_sm86()
+    except Exception:  # noqa: BLE001 - optional tiles must never stop the server
+        logger.exception("Qwen4 QSA tiles: hook not installed, upstream tiles kept")
     _INSTALLED = True

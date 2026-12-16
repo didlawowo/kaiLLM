@@ -499,10 +499,10 @@
     "vllm_gguf_plugin/qwen4/__init__.py": "3e9e3d50f87635389b9a39b9727545551657f9c5b971f0a348378e5ca529b415",
     "vllm_gguf_plugin/qwen4/engram.py": "40f26cc8e62601acb25aae83388cc53e6de65790be46a5db3efa04d84576317d",
     "vllm_gguf_plugin/qwen4/kv_parking.py": "27977e42a01b5ea4b9c8d0e984cb106350395877c3b1f1a5be56df782328b087",
-    "vllm_gguf_plugin/qwen4/moe.py": "e513b5e9e1a1f8e2cb48e48b493a0062e3aa57f8115d2ea64a99777bc76262c2",
+    "vllm_gguf_plugin/qwen4/moe.py": "52e52bb9eb2ef98a5fdd69b685917505c349fe080f02e8813798b4d72269d65d",
     "vllm_gguf_plugin/qwen4/mtp_quant.py": "680bdbd4c7b757b6042a4e1ed097cc98124e2c6917f6223da14aaee3558735cf",
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
-    "vllm_gguf_plugin/qwen4/runtime_patches.py": "4f4cf77508c8cc7bd9dd268530773a59a0c7646f9e3bd77517c08566d954d89c",
+    "vllm_gguf_plugin/qwen4/runtime_patches.py": "2e872fc90bb858f949ae5f799c593939b1f4efb7f51011637060031ecaf3034a",
     "vllm_gguf_plugin/qwen4_metadata.py": "1a71686ad553dda4c0080062ee176278b6b40ee3fa1356bf638091e88b6336df",
     "vllm_gguf_plugin/serve.py": "0a50d0bb7fb7f63c4b95f167afd729def3f5c1fd11bdcb3b3ec31ce699628cbd",
     "vllm_gguf_plugin/serving_defaults.py": "c2e8b8a9eb7688f210306c7add6b24c9aca9b8dce7a56b61dab11d231434bbf1",
@@ -616,6 +616,9 @@
     "vllm_gguf_plugin/qwen4/prefill_metrics.py": "a78a8a22aff95424c1427c60616b954b48e2c7fc2f321f54a0345669686c6860",
     "vllm_gguf_plugin/qwen4/prefill_workspace.py": "0cb5ee3997a85a6419cb7b97a1432148bb8150982957a700f3a2c77488fc966c",
     "vllm_gguf_plugin/qwen4_vision.py": "9a0ef726f5d4e7370abb61c6eeb1918a2313460b39959f81f85ada06b631a335",
+    "vllm_gguf_plugin/qwen4/moe_grouped.py": "c2e6062127457c89d27e321d7d02a9486743a2faef8f2d326564f2483641bc49",
+    "vllm_gguf_plugin/qwen4/moe_offload.py": "9360f656bcea471c090caf6480da0f0c4f9a02e4249eda4dd00d5e1f6554952f",
+    "vllm_gguf_plugin/qwen4/qsa_tiles_sm86.py": "0b2f72189d259f30cba07a91c44550a28027b3f8e0a0e5073d4667412c86488f",
     "vllm_gguf_plugin/qwen4/qsa_prepare_sm86.py": "28f98d5b9004326f6ea23857348b3e6b94f98ac8009e114bc013e7db5a92f648",
     "vllm_gguf_plugin/qwen4/qsa_prepare_sm86_kernel.py": "ed51beebb9d9cb2811d2f85ebb34a3b163a9b215ebbda5450a4716de3686d15f"
   }
