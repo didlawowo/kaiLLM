@@ -24,6 +24,43 @@ from ..inkling.iq_cuda import build_grouped_tiles_small
 from ..inkling.itq_moe import DECODE_ROWS, ITQExpertStage, _check, _default_prefill_mode, _lib
 
 
+def _qwen4_itq_gemv_grouped(
+    st: ITQExpertStage,
+    xq: torch.Tensor,
+    xs: torch.Tensor,
+    rows_act: int,
+    ids32: torch.Tensor,
+    R: int,
+    act_div: int,
+    dev: torch.device,
+    stream: int,
+    bm: int,
+    y: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Expert-grouped ITQ GEMV: one weight tile read per (expert, BM routes)."""
+    if bm not in (4, 8):
+        raise ValueError(f"grouped ITQ GEMV supports BM=4 or 8, not {bm}")
+    from ..inkling import itq_moe_fast
+
+    flib = itq_moe_fast.library(dev)
+    if y is None:
+        y = torch.empty((R, st.m), dtype=torch.float32, device=dev)
+    t4, t2 = st.tables.get(4), st.tables.get(2)
+    t4p = None if t4 is None else t4.data_ptr()
+    t2p = None if t2 is None else t2.data_ptr()
+    perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, st.E, bm)
+    launch = flib.itq_moe_gemv_grouped_bm8 if bm == 8 else flib.itq_moe_gemv_grouped
+    _check(
+        launch(
+            st.words.data_ptr(), st.woff.data_ptr(), st.fmt.data_ptr(), st.wscale.data_ptr(),
+            perm32.data_ptr(), t0.data_ptr(), t1.data_ptr(), te.data_ptr(), int(te.shape[0]), act_div,
+            t4p, t2p, xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), st.m, st.n, stream,
+        ),
+        "gemv_grouped_bm8" if bm == 8 else "gemv_grouped",
+    )
+    return y
+
+
 def _qwen4_itq_gemv(
     st: ITQExpertStage,
     xq: torch.Tensor,
@@ -71,16 +108,7 @@ def _qwen4_itq_gemv(
         v2_heavy = sum(1 for v in st.V_host if v == 2) * 2 >= len(st.V_host)
         st._qwen4_v2_heavy = v2_heavy
     if (v2_heavy or os.environ.get("KAILLM_ITQ_V4_BM8", "0") == "1") and R >= 256 and st.E <= 256:
-        perm32, t0, t1, te = build_grouped_tiles_small(ids32, R, st.E, 8)
-        _check(
-            flib.itq_moe_gemv_grouped_bm8(
-                st.words.data_ptr(), st.woff.data_ptr(), st.fmt.data_ptr(), st.wscale.data_ptr(),
-                perm32.data_ptr(), t0.data_ptr(), t1.data_ptr(), te.data_ptr(), int(te.shape[0]), act_div,
-                t4p, t2p, xq.data_ptr(), xs.data_ptr(), rows_act, y.data_ptr(), st.m, st.n, stream,
-            ),
-            "gemv_grouped_bm8",
-        )
-        return y
+        return _qwen4_itq_gemv_grouped(st, xq, xs, rows_act, ids32, R, act_div, dev, stream, 8, y=y)
 
     _check(
         flib.itq_moe_gemv_all_fast(

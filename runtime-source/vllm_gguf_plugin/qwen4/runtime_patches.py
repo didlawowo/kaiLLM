@@ -1428,6 +1428,63 @@ def _patch_mtp_draft_cudagraphs() -> None:
     cls._kaillm_qwen4_draft_graphs = True
 
 
+def _device_capability(dev) -> tuple[int, int] | None:
+    try:
+        return tuple(torch.cuda.get_device_capability(dev))
+    except Exception:  # noqa: BLE001 - no CUDA device: the gate stays closed
+        return None
+
+
+def _patch_moe_grouped(environ=None) -> bool:
+    """Route 33..255-route ITQ MoE GEMVs to the expert-grouped kernels (KAILLM_QWEN4_MOE_GROUPED).
+
+    Off by default. ``auto`` acts on sm86 only. The choice depends on shapes alone, so it
+    is stable under CUDA graphs; the first failure logs an error and goes back to the
+    current dispatch for the rest of the process.
+    """
+    from . import moe_grouped as mg
+
+    env = os.environ if environ is None else environ
+    mode = mg.parse_mode(env)
+    if mode == mg.OFF:
+        return False
+    from . import moe as moe_mod
+
+    if getattr(moe_mod, "_kaillm_moe_grouped_patched", False):
+        return True
+    cfg = mg.GroupedConfig.from_env(env)
+    orig = moe_mod._qwen4_itq_gemv
+    caps: dict[str, tuple[int, int] | None] = {}
+    state = {"failed": False}
+
+    @wraps(orig)
+    def _gemv(st, xq, xs, rows_act, ids32, R, act_div, dev, stream):
+        if not state["failed"]:
+            key = str(dev)
+            if key not in caps:
+                caps[key] = _device_capability(dev)
+            if mg.device_enabled(mode, caps[key]):
+                kernel = mg.select_kernel(int(R), int(st.E), int(st.m), int(st.n), cfg)
+                if kernel is not None:
+                    try:
+                        return moe_mod._qwen4_itq_gemv_grouped(
+                            st, xq, xs, rows_act, ids32, R, act_div, dev, stream, mg.bm_of(kernel)
+                        )
+                    except Exception:  # noqa: BLE001 - fall back to the measured dispatch
+                        state["failed"] = True
+                        logger.exception(
+                            "Qwen4 grouped MoE: %s failed at R=%d E=%d m=%d n=%d; "
+                            "back to the current dispatch for this process",
+                            kernel, int(R), int(st.E), int(st.m), int(st.n),
+                        )
+        return orig(st, xq, xs, rows_act, ids32, R, act_div, dev, stream)
+
+    moe_mod._qwen4_itq_gemv = _gemv
+    moe_mod._kaillm_moe_grouped_patched = True
+    logger.info("Qwen4 grouped MoE: %s", mg.describe(mode, cfg))
+    return True
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -1452,4 +1509,8 @@ def install() -> None:
         prefill_metrics.install()
     except Exception:  # noqa: BLE001 - a metric must never stop the server from starting
         logger.exception("Qwen4 QSA prefill workspace: metrics not installed")
+    try:
+        _patch_moe_grouped()
+    except Exception:  # noqa: BLE001 - an optional kernel choice must never stop the server
+        logger.exception("Qwen4 grouped MoE: hook not installed, current dispatch kept")
     _INSTALLED = True
