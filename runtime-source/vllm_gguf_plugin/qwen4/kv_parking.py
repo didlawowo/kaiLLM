@@ -140,7 +140,7 @@ def require_budget(budget: HostBudget) -> HostBudget:
         logger.error("qwen4exp parking budget over the container limit", extra={"budget": budget})
         raise ValueError(
             f"Parking {budget.conversations} x {budget.context_tokens} tokens needs about "
-            f"{budget.total_gib} GiB of host memory, over the {budget.limit_gib} GiB limit: "
+            f"{budget.total_gib} GiB of host memory, over the {budget.limit_gib} GiB container limit: "
             "use --kv-cache-dtype fp8, fewer conversations or a shorter context."
         )
     return budget
@@ -152,7 +152,7 @@ def container_memory_limit_gib(path: str | None = None) -> float | None:
                                       "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
     for candidate in candidates:
         try:
-            raw = open(candidate, encoding="ascii").read().strip()
+            raw = open(candidate, encoding="ascii", errors="replace").read().strip()
         except OSError:
             continue
         if raw == "max":
@@ -166,20 +166,38 @@ def container_memory_limit_gib(path: str | None = None) -> float | None:
     return None
 
 
+def _bf16_skip_layers(args) -> int:
+    """Couches d'attention gardees en BF16 par --kv-cache-dtype-skip-layers (seuls les indices comptent)."""
+    raw = getattr(args, "kv_cache_dtype_skip_layers", None)
+    if not raw:
+        return 0
+    return sum(1 for item in str(raw).split(",") if item.strip().isdigit())
+
+
 def check_parking_size(size_gib: float, limit_gib: float | None = None,
-                       in_flight_tokens: int = 65_536) -> float:
-    """Refuse a parking size that cannot fit in the container next to the Engram table and engine."""
+                       in_flight_tokens: int = 65_536, dtype: str = "auto",
+                       bf16_layers: int = 0) -> float:
+    """Refuse a parking size that cannot fit in the container next to the Engram table and engine.
+
+    Goes through `require_budget()` (the same guard as the documented budget table): the conversation
+    in flight is counted with the dtype actually served -- in fp8 it costs ~42 % less than in BF16,
+    and counting it as BF16 would refuse a legitimate fp8 parking.
+    """
     limit = limit_gib if limit_gib is not None else (container_memory_limit_gib() or DEFAULT_LIMIT_GIB)
-    in_flight = in_flight_tokens * MEASURED_BF16_BYTES_PER_TOKEN / GIB
-    total = DEFAULT_ENGRAM_GIB + DEFAULT_ENGINE_GIB + float(size_gib) + in_flight + DEFAULT_MARGIN_GIB
-    if total > limit:
-        logger.error("qwen4exp kv parking size refused",
-                     extra={"size_gib": size_gib, "total_gib": round(total, 1), "limit_gib": limit})
-        raise ValueError(
-            f"--kv-parking-gib {size_gib:g} needs about {total:.1f} GiB of host memory with the Engram "
-            f"table, the engine and one conversation in flight, over the {limit} GiB container limit"
-        )
-    return round(total, 1)
+    per_token = kv_bytes_per_token(dtype, bf16_layers)
+    in_flight_gib = in_flight_tokens * per_token / GIB
+    total = DEFAULT_ENGRAM_GIB + DEFAULT_ENGINE_GIB + float(size_gib) + in_flight_gib + DEFAULT_MARGIN_GIB
+    budget = HostBudget(
+        conversations=1,
+        context_tokens=in_flight_tokens,
+        bytes_per_token=per_token,
+        parking_gib=float(size_gib),
+        gdn_gib=round(GDN_STATES_PER_CONVERSATION * GDN_STATE_BYTES / GIB, 3),
+        total_gib=round(total, 2),
+        limit_gib=limit,
+    )
+    require_budget(budget)
+    return budget.total_gib
 
 
 def parking_arguments(size_gib: float) -> list[str]:
@@ -240,7 +258,9 @@ def plan(args, forwarded: list[str], prefix_caching: bool, environ=None,
     if backend not in (None, "native"):
         raise ValueError(f"Qwen4-Exp KV parking is verified with {OFFLOAD_BACKEND_FLAG} native only")
     size = float(requested) if requested is not None else raw_size
-    check_parking_size(size, limit_gib=limit_gib)
+    check_parking_size(size, limit_gib=limit_gib,
+                       dtype=getattr(args, "kv_cache_dtype", "auto"),
+                       bf16_layers=_bf16_skip_layers(args))
     if raw is not None:
         logger.info("qwen4exp kv parking from extra vLLM args",
                     extra={"size_gib": raw_size, "outcome": "success"})

@@ -489,11 +489,14 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
 
         prefill_workspace_mode()
         minimum_budget_mib()
+        # Le parking (--kv-parking-gib) active le connecteur d'offload KV meme s'il n'apparait pas
+        # dans --extra-vllm-args : il compte comme connecteur, sans quoi expandable_segments resterait
+        # pose alors que les notes le deconseillent avec l'offload KV.
         has_kv_connector = not {
             "--kv-offloading-size",
             "--kv-transfer-config",
             "--kv-offloading-backend",
-        }.isdisjoint(overrides)
+        }.isdisjoint(overrides) or bool(parking_flags) or getattr(args, "kv_parking_gib", None) is not None
         if has_kv_connector:
             logger.info("qwen4exp with KV connector/offloading: keeping stock PyTorch allocator")
         elif not IS_WINDOWS:

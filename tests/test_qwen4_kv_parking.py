@@ -52,7 +52,7 @@ class BudgetTests(unittest.TestCase):
     def test_budget_over_limit_is_refused(self):
         budget = kv_parking.host_budget(conversations=4, context_tokens=131_072)
         self.assertFalse(budget.fits)
-        with self.assertRaisesRegex(ValueError, "over the 26.0 GiB limit"):
+        with self.assertRaisesRegex(ValueError, "over the 26.0 GiB container limit"):
             kv_parking.require_budget(budget)
 
 
@@ -149,6 +149,45 @@ class ParkingCommandTests(unittest.TestCase):
             _prepare("--enable-prefix-caching", "--kv-parking-gib", "0")
         with self.assertRaisesRegex(ValueError, "only available for Qwen4-Exp"):
             _prepare("--enable-prefix-caching", "--kv-parking-gib", "6", family={"speculation": "none"})
+
+
+    def test_parallel_parking_garde_l_allocateur_par_defaut(self):
+        """R1 : --kv-parking-gib compte comme connecteur KV (pas d'expandable_segments)."""
+        args = gguf_serve.parser().parse_args(
+            ["model.gguf", "--kv-cache-memory-bytes", str(5 << 30), "--max-model-len", "65536",
+             "--enable-prefix-caching", "--kv-parking-gib", "6.5"]
+        )
+        prep = gguf_serve.prepare_command(args, SELECTED, family=QWEN4)
+        self.assertNotIn("PYTORCH_CUDA_ALLOC_CONF", prep["environment"])
+        # et le parking est bien passe a vLLM
+        self.assertIn("--kv-offloading-size", prep["command"])
+
+    def test_budget_parking_compte_le_dtype_servi(self):
+        """Q1 : la conversation en vol compte en fp8 (plus petite) dans le garde-fou."""
+        # 8 GiB de parking : en BF16 le total depasse 26 GiB (10.7 + 4 + 8 + 1.5 + 1 = 25.2, non : ca passe).
+        # On choisit 10 GiB : BF16 -> 10.7 + 4 + 10 + 1.5 + 1 = 27.2 > 26 ; fp8 -> 26.6 > 26 encore.
+        # 9 GiB : BF16 -> 26.2 > 26 (refuse), fp8 -> 25.6 <= 26 (accepte).
+        with self.assertRaisesRegex(ValueError, "container limit"):
+            kv_parking.check_parking_size(9.0, limit_gib=26.0, dtype="auto")
+        total = kv_parking.check_parking_size(9.0, limit_gib=26.0, dtype="fp8")
+        self.assertLessEqual(total, 26.0)
+        # et le chemin reel (plan) transmet le dtype du CLI
+        args = gguf_serve.parser().parse_args(
+            ["m.gguf", "--kv-cache-memory-bytes", "1", "--kv-cache-dtype", "fp8",
+             "--kv-parking-gib", "9"]
+        )
+        self.assertTrue(kv_parking.plan(args, [], True, environ={}, limit_gib=26.0))
+
+    def test_cgroup_illisible_retombe_sur_la_valeur_par_defaut(self):
+        """R2 : un fichier cgroup avec des octets non ASCII ne casse pas le demarrage."""
+        import tempfile
+        with tempfile.NamedTemporaryFile("wb", delete=False) as fh:
+            fh.write(b"\xff\xfe pas un nombre")
+            nom = fh.name
+        try:
+            self.assertIsNone(kv_parking.container_memory_limit_gib(nom))
+        finally:
+            Path(nom).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
