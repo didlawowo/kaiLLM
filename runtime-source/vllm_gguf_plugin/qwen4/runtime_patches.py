@@ -1289,6 +1289,51 @@ def _patch_qsa_sm75() -> None:
     qsa_mod._kaillm_sm75_patched = True
 
 
+def _patch_qsa_prepare_sm86(environ=None) -> None:
+    """Opt-in fused QSA prepare on sm_86 with an FP8 main cache (see ``qsa_prepare_sm86``).
+
+    ``KAILLM_QWEN4_QSA_PREPARE_CUDA`` unset or ``off`` patches nothing. ``auto`` wraps
+    ``Qwen4ExpQSAAttention.__init__`` (after the sm_75 wrapper) to turn the fused prepare on
+    where the release keeps it off, and routes the indexer's ``qsa_prepare`` through the
+    sm_86 kernel for an FP8 cache. Every other call reaches the release launcher unchanged.
+    """
+    from .qsa_prepare_sm86 import OFF, Sm86PrepareRoute, prepare_mode
+
+    mode = prepare_mode(environ)
+    if mode == OFF:
+        return
+    from vllm.models.qwen4_exp.nvidia import indexer_qsa as idx_mod
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_mod
+
+    if getattr(idx_mod, "_kaillm_qsa_prepare_sm86", None) is not None:
+        return
+    route = Sm86PrepareRoute(mode=mode)
+    release_prepare = idx_mod.qsa_prepare
+    orig_init = qsa_mod.Qwen4ExpQSAAttention.__init__
+
+    @wraps(orig_init)
+    def qsa_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        try:
+            if torch.cuda.is_available():
+                capability = tuple(torch.cuda.get_device_capability())
+                device = torch.device("cuda", torch.cuda.current_device())
+            else:
+                capability, device = None, torch.device("cpu")
+            route.maybe_enable(self, capability, device)
+        except Exception:  # noqa: BLE001 - the release path must stay usable
+            logger.exception("Qwen4 QSA prepare sm86: layer check failed, release path kept")
+
+    @wraps(release_prepare)
+    def qsa_prepare(*args, **kwargs):
+        return route.dispatch(release_prepare, args, kwargs)
+
+    qsa_mod.Qwen4ExpQSAAttention.__init__ = qsa_init
+    idx_mod.qsa_prepare = qsa_prepare
+    idx_mod._kaillm_qsa_prepare_sm86 = route
+    logger.info("Qwen4 QSA prepare sm86: hook installed (%s=%s)", "KAILLM_QWEN4_QSA_PREPARE_CUDA", mode)
+
+
 def _patch_gdn_sm75() -> None:
     """Route GDN chunk prefill on sm < 80 to pure-PyTorch FP32 cuBLAS (zero Triton tl.dot/mma.sync)."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() >= (8, 0):
@@ -1696,6 +1741,10 @@ def install() -> None:
     except ImportError:
         # Older vLLM builds without vllm.models.qwen4_exp (e.g. CPU unit-test env).
         return
+    try:
+        _patch_qsa_prepare_sm86()
+    except Exception:  # noqa: BLE001 - an opt-in kernel must never stop the server from starting
+        logger.exception("Qwen4 QSA prepare sm86: hook not installed, release path kept")
     try:
         _patch_mtp_draft_cudagraphs()
     except ImportError:
