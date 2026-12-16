@@ -1594,6 +1594,95 @@ def _patch_moe_offload(environ=None) -> bool:
     return True
 
 
+def _patch_qsa_tiles_sm86(environ=None, qsa_ops=None) -> bool:
+    """Measured sm86 QSA attention tiles over upstream ``_select_config`` (KAILLM_QWEN4_QSA_TILES).
+
+    Off by default. ``auto`` acts on sm86 only, ``on`` on any card; both need the tile file
+    of the GPU sweep (KAILLM_QWEN4_QSA_TILES_FILE): without it nothing is installed. A call no
+    entry matches, a result of an unknown shape or any failure leaves the upstream tiles.
+    """
+    import inspect
+    import sys
+
+    from . import qsa_tiles_sm86 as qt
+
+    env = os.environ if environ is None else environ
+    mode = qt.parse_mode(env)
+    if mode == qt.OFF:
+        return False
+    path = env.get(qt.FILE_ENV, "").strip()
+    if not path:
+        log = logger.error if mode == qt.ON else logger.info
+        log("Qwen4 QSA tiles: %s=%s without %s, upstream tiles kept", qt.MODE_ENV, mode, qt.FILE_ENV)
+        return False
+    try:
+        entries = qt.load_table(path)
+    except (OSError, ValueError) as exc:
+        logger.error("Qwen4 QSA tiles: %s unusable (%s), upstream tiles kept", path, exc)
+        return False
+    if qsa_ops is None:
+        from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    if getattr(qsa_ops, "_kaillm_qsa_tiles_patched", False):
+        return True
+    orig = getattr(qsa_ops, "_select_config", None)
+    if orig is None or not callable(orig):
+        logger.warning("Qwen4 QSA tiles: this vLLM has no ops.qsa._select_config, upstream tiles kept")
+        return False
+    try:
+        sig = inspect.signature(orig)
+    except (TypeError, ValueError):
+        logger.warning("Qwen4 QSA tiles: _select_config signature unreadable, upstream tiles kept")
+        return False
+    state: dict = {"enabled": None, "failed": False, "warned": set(), "applied": set()}
+
+    @wraps(orig)
+    def _select_config(*args, **kwargs):
+        result = orig(*args, **kwargs)
+        if state["failed"]:
+            return result
+        try:
+            if state["enabled"] is None:
+                cap = _device_capability(torch.cuda.current_device()) if torch.cuda.is_available() else None
+                state["enabled"] = qt.device_enabled(mode, cap)
+            if not state["enabled"]:
+                return result
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            entry = qt.match_entry(bound.arguments, entries)
+            if entry is None:
+                return result
+            try:
+                new = qt.apply_overrides(result, entry["set"])
+            except (KeyError, TypeError) as exc:
+                tag = str(exc)
+                if tag not in state["warned"]:
+                    state["warned"].add(tag)
+                    logger.warning("Qwen4 QSA tiles: entry %s not applied (%s)", entry["match"], exc)
+                return result
+            tag = repr(sorted(entry["match"].items()))
+            if tag not in state["applied"]:
+                state["applied"].add(tag)
+                logger.info("Qwen4 QSA tiles: %s -> %s (upstream %s)", entry["match"], entry["set"], result)
+            return new
+        except Exception:  # noqa: BLE001 - upstream tiles for the rest of the process
+            state["failed"] = True
+            logger.exception("Qwen4 QSA tiles: override failed, upstream tiles for this process")
+            return result
+
+    # Modules that imported the function by name keep their own reference: rebind those too.
+    rebound = []
+    for name, mod in list(sys.modules.items()):
+        if mod is not None and name.startswith("vllm.models.qwen4_exp") and getattr(mod, "_select_config", None) is orig:
+            mod._select_config = _select_config
+            rebound.append(name)
+    if getattr(qsa_ops, "_select_config", None) is not _select_config:
+        qsa_ops._select_config = _select_config
+        rebound.append(getattr(qsa_ops, "__name__", "ops.qsa"))
+    qsa_ops._kaillm_qsa_tiles_patched = True
+    logger.info("Qwen4 QSA tiles: %s, %d entries from %s, bound in %s", mode, len(entries), path, rebound)
+    return True
+
+
 def install() -> None:
     """Install all Qwen4-Exp GGUF runtime hooks (idempotent)."""
     global _INSTALLED
@@ -1626,4 +1715,8 @@ def install() -> None:
         _patch_moe_offload()
     except Exception:  # noqa: BLE001 - optional placement must never stop the server
         logger.exception("Qwen4 expert offload: hook not installed, every expert stays in VRAM")
+    try:
+        _patch_qsa_tiles_sm86()
+    except Exception:  # noqa: BLE001 - optional tiles must never stop the server
+        logger.exception("Qwen4 QSA tiles: hook not installed, upstream tiles kept")
     _INSTALLED = True
