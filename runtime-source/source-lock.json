@@ -228,7 +228,7 @@
     "vllm_gguf_plugin/deepseek41/embedding.py": "8c122964f1a14f7bd76198bd7bb62f6c0cbc7e3cfd44c53b1d91ebe1f1e0cb32",
     "vllm_gguf_plugin/deepseek41/engram.py": "19f75142520618242313b069b32be0ecd0aa51ebce51e78b397646d145cc29ba",
     "vllm_gguf_plugin/deepseek41/moe.py": "4bd67ff2a2fc18331beb601e1723c196968f3d658a5f0fbe9c29309ce94a3eac",
-    "vllm_gguf_plugin/deepseek41/runtime_patches.py": "af3a3792e91d5d18090b7dcdb5239e6027190f5c8e317334c798557b93e72e76",
+    "vllm_gguf_plugin/deepseek41/runtime_patches.py": "5bd8c40644b095523c493e12ac0892fab334c7b7c63376c55e611fd8f95491db",
     "vllm_gguf_plugin/deepseek41_metadata.py": "ac3a6c901115685df386fe24610e2c9c6a9684de43533e892584c6987e2e34da",
     "vllm_gguf_plugin/deepseek41_registration.py": "7f638bb19860df1c79daa3f608a44194d85e1f47a4ac9f8f980f3f6b33c7a284",
     "vllm_gguf_plugin/draft_context_graph.py": "918d8d587558f4c9255c7d274699756d42ba1f6f5779824b7ab6a47e763fd24b",

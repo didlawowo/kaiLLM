@@ -21,6 +21,10 @@ registration time:
    rank — avoiding 4× expert replication across GPUs and skipping unused `FusedMoEFactory`
    allocations!).
 6. Guards `rope_quant_unsupported_reason` when `wo_a` has no `.weight`.
+7. Backports upstream vLLM `#59203` SM120 block-size fix (`[64]` instead of `[128]` on
+   `is_device_capability_family(120)`) for `DeepseekV41IndexerBackend` and
+   `DeepseekV4FlashInferMLASparseBackend`, avoiding DeepGEMM `block_kv == 32 or 64`
+   assertion failures on DS4.1 `compress_ratio=1` layers `20..39`.
 """
 
 from __future__ import annotations
@@ -184,6 +188,47 @@ def _patch_o_proj_guard() -> None:
 
     o_proj_mod.rope_quant_unsupported_reason = _guarded_reason
     o_proj_mod._kaillm_gguf_patched = True
+
+
+def _patch_sm120_block_sizes() -> None:
+    """Backport upstream vLLM #59203: select block_size=64 on SM120 for DS4.1 ratio-1 layers."""
+    from vllm.platforms import current_platform
+
+    try:
+        from vllm.v1.attention.backends.mla import indexer as idx_mod
+    except ImportError:
+        idx_mod = None
+    if idx_mod is not None:
+        idx_cls = getattr(idx_mod, "DeepseekV41IndexerBackend", None)
+        if idx_cls is not None and not getattr(idx_cls, "_kaillm_sm120_bs_patched", False):
+            orig_idx_bs = idx_cls.get_supported_kernel_block_sizes
+
+            @staticmethod
+            def _sm120_idx_block_sizes(kv_cache_spec=None):
+                if current_platform.is_device_capability_family(120):
+                    return [64]
+                return orig_idx_bs(kv_cache_spec)
+
+            idx_cls.get_supported_kernel_block_sizes = _sm120_idx_block_sizes
+            idx_cls._kaillm_sm120_bs_patched = True
+
+    try:
+        from vllm.models.deepseek_v41.nvidia import flashinfer_sparse as fi_mod
+    except ImportError:
+        fi_mod = None
+    if fi_mod is not None:
+        fi_cls = getattr(fi_mod, "DeepseekV4FlashInferMLASparseBackend", None)
+        if fi_cls is not None and not getattr(fi_cls, "_kaillm_sm120_bs_patched", False):
+            orig_fi_bs = fi_cls.get_supported_kernel_block_sizes
+
+            @staticmethod
+            def _sm120_fi_block_sizes(kv_cache_spec=None):
+                if current_platform.is_device_capability_family(120):
+                    return [64]
+                return orig_fi_bs(kv_cache_spec)
+
+            fi_cls.get_supported_kernel_block_sizes = _sm120_fi_block_sizes
+            fi_cls._kaillm_sm120_bs_patched = True
 
 
 def _patch_nvidia_models() -> None:
@@ -512,6 +557,7 @@ def install() -> bool:
     if _INSTALLED:
         return True
     try:
+        _patch_sm120_block_sizes()
         _patch_engram_embedding()
         _patch_o_proj_guard()
         _patch_nvidia_models()

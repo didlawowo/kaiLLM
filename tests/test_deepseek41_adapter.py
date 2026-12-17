@@ -2505,6 +2505,91 @@ class TestDeepseek41Adapter(unittest.TestCase):
             itq_moe_mod._itq_glue = orig_glue
             torch.cuda.current_stream = orig_cur_stream
 
+        # 14d. Upstream vLLM #59203 backport: SM120 selects block_size=[64] on both DS4.1 backends
+        # while preserving upstream block sizes on SM90/SM100 (and subclass inheritance!).
+        cap_family = [120]
+
+        class _FakePlatform:
+            @staticmethod
+            def is_device_capability_family(fam: int) -> bool:
+                return cap_family[0] == fam
+
+        stub_plat_mod = types.ModuleType("vllm.platforms")
+        stub_plat_mod.current_platform = _FakePlatform()
+
+        class _StubIdxBackend:
+            @staticmethod
+            def get_supported_kernel_block_sizes(kv_cache_spec=None):
+                del kv_cache_spec
+                return [64 if stub_plat_mod.current_platform.is_device_capability_family(90) else 128]
+
+        class _StubSparseIdxBackend(_StubIdxBackend):
+            pass
+
+        class _StubFIBackend:
+            @staticmethod
+            def get_supported_kernel_block_sizes(kv_cache_spec=None):
+                del kv_cache_spec
+                return [128]
+
+        stub_idx_mod = types.ModuleType("vllm.v1.attention.backends.mla.indexer")
+        stub_idx_mod.DeepseekV41IndexerBackend = _StubIdxBackend
+        stub_fi_mod = types.ModuleType("vllm.models.deepseek_v41.nvidia.flashinfer_sparse")
+        stub_fi_mod.DeepseekV4FlashInferMLASparseBackend = _StubFIBackend
+
+        bs_mods = {
+            "vllm": types.ModuleType("vllm"),
+            "vllm.platforms": stub_plat_mod,
+            "vllm.v1": types.ModuleType("vllm.v1"),
+            "vllm.v1.attention": types.ModuleType("vllm.v1.attention"),
+            "vllm.v1.attention.backends": types.ModuleType("vllm.v1.attention.backends"),
+            "vllm.v1.attention.backends.mla": types.ModuleType("vllm.v1.attention.backends.mla"),
+            "vllm.v1.attention.backends.mla.indexer": stub_idx_mod,
+            "vllm.models": types.ModuleType("vllm.models"),
+            "vllm.models.deepseek_v41": types.ModuleType("vllm.models.deepseek_v41"),
+            "vllm.models.deepseek_v41.nvidia": types.ModuleType("vllm.models.deepseek_v41.nvidia"),
+            "vllm.models.deepseek_v41.nvidia.flashinfer_sparse": stub_fi_mod,
+        }
+        bs_mods["vllm"].platforms = stub_plat_mod
+        bs_mods["vllm"].v1 = bs_mods["vllm.v1"]
+        bs_mods["vllm.v1"].attention = bs_mods["vllm.v1.attention"]
+        bs_mods["vllm.v1.attention"].backends = bs_mods["vllm.v1.attention.backends"]
+        bs_mods["vllm.v1.attention.backends"].mla = bs_mods["vllm.v1.attention.backends.mla"]
+        bs_mods["vllm.v1.attention.backends.mla"].indexer = stub_idx_mod
+        bs_mods["vllm"].models = bs_mods["vllm.models"]
+        bs_mods["vllm.models"].deepseek_v41 = bs_mods["vllm.models.deepseek_v41"]
+        bs_mods["vllm.models.deepseek_v41"].nvidia = bs_mods["vllm.models.deepseek_v41.nvidia"]
+        bs_mods["vllm.models.deepseek_v41.nvidia"].flashinfer_sparse = stub_fi_mod
+
+        saved_bs = {k_m: sys.modules.get(k_m) for k_m in bs_mods}
+        try:
+            sys.modules.update(bs_mods)
+            rp._patch_sm120_block_sizes()
+            # Idempotent re-invocation
+            rp._patch_sm120_block_sizes()
+
+            # SM120 -> [64] on both backends AND DeepseekV41SparseIndexerBackend subclass!
+            cap_family[0] = 120
+            self.assertEqual(_StubIdxBackend.get_supported_kernel_block_sizes(), [64])
+            self.assertEqual(_StubSparseIdxBackend.get_supported_kernel_block_sizes(), [64])
+            self.assertEqual(_StubFIBackend.get_supported_kernel_block_sizes(), [64])
+
+            # SM100 -> preserves upstream [128]
+            cap_family[0] = 100
+            self.assertEqual(_StubIdxBackend.get_supported_kernel_block_sizes(), [128])
+            self.assertEqual(_StubFIBackend.get_supported_kernel_block_sizes(), [128])
+
+            # SM90 -> preserves upstream [64] on indexer, [128] on flashinfer
+            cap_family[0] = 90
+            self.assertEqual(_StubIdxBackend.get_supported_kernel_block_sizes(), [64])
+            self.assertEqual(_StubFIBackend.get_supported_kernel_block_sizes(), [128])
+        finally:
+            for k_m, old in saved_bs.items():
+                if old is None:
+                    sys.modules.pop(k_m, None)
+                else:
+                    sys.modules[k_m] = old
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
