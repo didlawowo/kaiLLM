@@ -100,21 +100,25 @@ def check_store(mode: str, tokens: int, amplitude: float, dev: torch.device) -> 
     return not bad
 
 
+def compiled_variants(kernel) -> int:
+    """Number of compiled variants Triton holds for a kernel, on every device."""
+    caches = getattr(kernel, "device_caches", None)
+    if caches is not None:
+        return sum(len(entry[0]) for entry in caches.values())
+    return sum(len(entry) for entry in kernel.cache.values())
+
+
 def check_store_warmup(mode: str, dev: torch.device) -> bool:
     """After the startup warmup, the first write must not compile anything."""
     layout, kernel = packing.packed_layout(mode, DIM), packing._qsa_store_packed_kernel
     cache = torch.zeros((4097, HEADS, PAGE, layout.content_bytes), dtype=torch.uint8, device=dev)
-    compiled, release = [], kernel.compile
-    kernel.compile = lambda *a, **kw: compiled.append(1) or release(*a, **kw)
-    try:
-        packing.warmup_store_packed_kv(cache, layout)
-        warmed = len(compiled)
-        for rows in (1, 7, 64):
-            x = torch.ones((rows, HEADS, DIM), dtype=torch.bfloat16, device=dev)
-            packing.store_packed_kv(x, x, cache, torch.arange(rows, device=dev), layout, K_SCALE)
-    finally:
-        kernel.compile = release
-    late = len(compiled) - warmed
+    before = compiled_variants(kernel)
+    packing.warmup_store_packed_kv(cache, layout)
+    warmed = compiled_variants(kernel) - before
+    for rows in (1, 7, 64):
+        x = torch.ones((rows, HEADS, DIM), dtype=torch.bfloat16, device=dev)
+        packing.store_packed_kv(x, x, cache, torch.arange(rows, device=dev), layout, K_SCALE)
+    late = compiled_variants(kernel) - before - warmed
     print(f"{mode} store warmup: {'ok' if warmed and not late else 'FAIL'} "
           f"({warmed} compiled at startup, {late} on the first writes)", flush=True)
     return bool(warmed) and not late
