@@ -28,8 +28,8 @@ ORIGINAL_PINS = {
     4: "d692f3f58fe626d328b5ce665da95159a4756d94c7fc23f951fe3f67e0e5d979",
 }
 POST_PINS = {
-    "yaqa_grouped_k4.py": "addc6b21e1de9146792239210dbfcbabe55e1de2a62ee4eecd78423cb5c66d23",
-    "yaqa_grouped_k234.py": "c4fd02423259b5f29b7f18db5759ea5a9c16789229559ac24574672d490683c4",
+    "yaqa_grouped_k4.py": "006fa5a8e46f48a996760f249921d9fc736ec12890ba411fc783086523720d24",
+    "yaqa_grouped_k234.py": "9e488478f4a63c4a97abe68a6c376901c55348362e69363031a87345115935be",
 }
 POLICIES = {3: (8, 8, 16, 1), 4: (4, 4, 16, 1)}
 _BINDINGS = {}

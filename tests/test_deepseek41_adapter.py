@@ -1611,6 +1611,27 @@ class TestDeepseek41Adapter(unittest.TestCase):
             got = hashlib.sha256((RUNTIME_SOURCE / rel).read_bytes()).hexdigest()
             self.assertEqual(got, want, f"source-lock.json hash mismatch for {rel}")
 
+        # Verify sm_120 YAQA provider source pins (yaqa_residual_epilogue.MMA_SHA & yaqa_raw_factor_post.POST_PINS)
+        from vllm_gguf_plugin.quantization import (
+            yaqa_raw_factor_post as yrfp,
+            yaqa_residual_epilogue as yre,
+        )
+
+        qdir = RUNTIME_SOURCE / "vllm_gguf_plugin" / "quantization"
+        mma_sha = hashlib.sha256((qdir / "yaqa_mma.py").read_bytes()).hexdigest()
+        self.assertEqual(yre.MMA_SHA, mma_sha, "yaqa_residual_epilogue.MMA_SHA drifted from yaqa_mma.py")
+        if sys.version_info >= (3, 12):
+            contract = yre.source_contract(qdir / "yaqa_mma.py", qdir / "yaqa_kernels.py")
+            self.assertEqual(contract["original_unsafe_module_sha256"], mma_sha)
+        self.assertEqual(set(yrfp.POST_PINS), {"yaqa_grouped_k4.py", "yaqa_grouped_k234.py"})
+        for fname, pinned_sha in yrfp.POST_PINS.items():
+            actual_sha = hashlib.sha256((qdir / fname).read_bytes()).hexdigest()
+            self.assertEqual(
+                pinned_sha,
+                actual_sha,
+                f"yaqa_raw_factor_post.POST_PINS[{fname!r}] drifted from disk SHA-256",
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
