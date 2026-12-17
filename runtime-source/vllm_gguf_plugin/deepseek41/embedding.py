@@ -54,22 +54,30 @@ def is_cpu_pinned_token_embd(
     return True
 
 
-def _try_uva_view_from_pinned_cpu(tensor: torch.Tensor) -> torch.Tensor | None:
-    """Try vLLM's zero-copy UVA helper first, then kaiLLM's `host_alias_any`."""
+def _try_uva_view_from_pinned_cpu(
+    tensor: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return `(uva_alias, cpu_backing)` with strict zero-copy pointer parity.
+
+    Tries vLLM's `get_accelerator_view_from_cpu_tensor` first, then kaiLLM's
+    `host_alias_any`. Rejects any detached copy whose backing buffer is not CPU BF16
+    or whose UVA alias does not point to the exact backing address.
+    """
     if not torch.cuda.is_available():
         return None
     if tensor.is_pinned():
         try:
             from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
-            return get_accelerator_view_from_cpu_tensor(tensor)
+            alias = get_accelerator_view_from_cpu_tensor(tensor)
+            return alias, tensor
         except Exception:
             pass
     try:
         from ..inkling.expert_offload import host_alias_any
 
-        alias, _ = host_alias_any(tensor, already_pinned=tensor.is_pinned())
-        return alias
+        alias, backing = host_alias_any(tensor, already_pinned=tensor.is_pinned())
+        return alias, backing
     except Exception:
         return None
 
@@ -177,13 +185,21 @@ class CPUPinnedBF16Embedding(nn.Module):
         self.maybe_register_uva()
 
     def maybe_register_uva(self) -> bool:
-        """Expose pinned CPU BF16 rows via CUDA UVA (0 bytes VRAM) so graph capture never blocks."""
+        """Expose pinned CPU BF16 rows via strict zero-copy CUDA UVA (0 bytes VRAM).
+
+        Enforces `alias.data_ptr() == self.weight.data.data_ptr()` so `load_bf16_weight()`
+        can never write into a detached buffer while `_uva_alias` reads stale memory.
+        """
         self._uva_registration_attempted = True
         cur_ptr = int(self.weight.data.data_ptr())
-        if self._uva_alias is not None and self._uva_alias_ptr == cur_ptr:
+        if (
+            self._uva_alias is not None
+            and self._uva_alias_ptr == cur_ptr
+            and int(self._uva_alias.data_ptr()) == cur_ptr
+        ):
             return True
         try:
-            alias = self._uva_hook(self.weight.data)
+            res = self._uva_hook(self.weight.data)
         except Exception as exc:
             logger.warning(
                 "DeepSeek-V4.1 CPU-pinned BF16 token_embd UVA registration failed (%s); "
@@ -193,12 +209,44 @@ class CPUPinnedBF16Embedding(nn.Module):
             self._uva_alias = None
             self._uva_alias_ptr = None
             return False
-        if alias is None:
+        if res is None:
             self._uva_alias = None
             self._uva_alias_ptr = None
             return False
+        if isinstance(res, tuple) and len(res) == 2:
+            alias, backing = res
+        else:
+            alias, backing = res, self.weight.data
+
+        if (
+            not isinstance(alias, torch.Tensor)
+            or not isinstance(backing, torch.Tensor)
+            or backing.device.type != "cpu"
+            or backing.dtype != torch.bfloat16
+            or tuple(backing.shape) != (self.num_embeddings, self.embedding_dim)
+            or tuple(alias.shape) != (self.num_embeddings, self.embedding_dim)
+            or alias.dtype != torch.bfloat16
+            or int(alias.data_ptr()) != int(backing.data_ptr())
+        ):
+            logger.warning(
+                "DeepSeek-V4.1 CPU-pinned BF16 token_embd rejected non-zero-copy UVA alias "
+                "(alias_ptr=%s, backing_ptr=%s); falling back to eager-break CPU gather.",
+                getattr(alias, "data_ptr", lambda: None)(),
+                getattr(backing, "data_ptr", lambda: None)(),
+            )
+            self._uva_alias = None
+            self._uva_alias_ptr = None
+            return False
+
+        if int(backing.data_ptr()) != cur_ptr:
+            # Re-bind `self.weight.data` to the pinned CPU backing so subsequent in-place
+            # `load_bf16_weight()` updates are immediately visible through `self._uva_alias`.
+            self.weight.data = backing
+            cur_ptr = int(self.weight.data.data_ptr())
+
         self._uva_alias = alias
         self._uva_alias_ptr = cur_ptr
+        self.assert_cpu_bf16_placement()
         return True
 
     @_eager_break
@@ -263,7 +311,6 @@ def install_deepseek41_cpu_embedding(
         )
     if isinstance(existing, CPUPinnedBF16Embedding):
         existing.assert_cpu_bf16_placement()
-        existing.maybe_register_uva()
         return existing
 
     if num_embeddings is None or embedding_dim is None:

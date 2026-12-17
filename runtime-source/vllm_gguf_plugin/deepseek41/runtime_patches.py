@@ -99,11 +99,20 @@ def _downgrade_cudagraph_mode_for_eager_breaks(vllm_config, reason: str) -> bool
 
 
 def _add_head_prefix_rule(mapper, target_prefix: str):
-    """Add idempotent `head.` -> `<target_prefix>` prefix rule so quantized head.qweight maps."""
+    """Replace `head.weight` suffix rule with idempotent `head.` -> `<target_prefix>` prefix rule.
+
+    Removing `head.weight` from `orig_to_new_suffix` prevents double-rewriting scalar
+    `head.weight` -> `lm_head.weight` -> `lm_lm_head.weight`, while mapping `head.weight`,
+    `head.qweight`, and `head.qweight_type` uniformly via `orig_to_new_prefix`.
+    """
     orig_prefix = dict(getattr(mapper, "orig_to_new_prefix", None) or {})
-    if "head." not in orig_prefix:
-        orig_prefix["head."] = target_prefix
-        mapper.orig_to_new_prefix = orig_prefix
+    orig_prefix["head."] = target_prefix
+    mapper.orig_to_new_prefix = orig_prefix
+    orig_suffix = getattr(mapper, "orig_to_new_suffix", None)
+    if orig_suffix is not None and "head.weight" in orig_suffix:
+        new_suffix = dict(orig_suffix)
+        new_suffix.pop("head.weight", None)
+        mapper.orig_to_new_suffix = new_suffix
     return mapper
 
 
@@ -195,6 +204,7 @@ def _patch_nvidia_models() -> None:
 
         # 2. Patch DeepseekV4MoE for rank-local TP-sharded Chimachima ITQ-MoE.
         orig_moe_init = model_mod.DeepseekV4MoE.__init__
+        orig_moe_forward = model_mod.DeepseekV4MoE.forward
         orig_defer_finalize = model_mod.DeepseekV4MoE.defer_finalize
         orig_defers_finalize = model_mod.DeepseekV4MoE.defers_finalize
 
@@ -304,7 +314,9 @@ def _patch_nvidia_models() -> None:
                     swiglu_limit=self.swiglu_limit,
                     quant_config=quant_config,
                     reduce_results=False,
-                    is_sequence_parallel=self.use_sequence_parallel,
+                    # Deepseek41ITQExperts.forward already runs sp_all_gather before calling
+                    # shared_experts (and reduces/reduce-scatters once), so keep TP sharding here.
+                    is_sequence_parallel=False,
                     prefix=f"{prefix}.shared_experts",
                 )
 
@@ -336,6 +348,17 @@ def _patch_nvidia_models() -> None:
             self.physical_expert_start = self.experts.expert_start
             self.physical_expert_end = self.experts.expert_end
 
+        @wraps(orig_moe_forward)
+        def _moe_forward(
+            self,
+            hidden_states: torch.Tensor,
+            input_ids: torch.Tensor | None = None,
+            mega_gate_metadata=None,
+        ) -> torch.Tensor:
+            if isinstance(getattr(self, "experts", None), Deepseek41ITQExperts):
+                return self.experts(hidden_states, input_ids=input_ids)
+            return orig_moe_forward(self, hidden_states, input_ids, mega_gate_metadata)
+
         @wraps(orig_defer_finalize)
         def _defer_finalize(self) -> None:
             if isinstance(getattr(self, "experts", None), Deepseek41ITQExperts):
@@ -349,6 +372,7 @@ def _patch_nvidia_models() -> None:
             return orig_defers_finalize(self, num_tokens)
 
         model_mod.DeepseekV4MoE.__init__ = _moe_init
+        model_mod.DeepseekV4MoE.forward = _moe_forward
         model_mod.DeepseekV4MoE.defer_finalize = _defer_finalize
         model_mod.DeepseekV4MoE.defers_finalize = _defers_finalize
 

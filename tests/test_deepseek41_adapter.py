@@ -1736,6 +1736,16 @@ class TestDeepseek41Adapter(unittest.TestCase):
             )
 
             for root_prefix, mapper in (("", llm_mapper), ("language_model.", vl_mapper)):
+                # Verify scalar `head.weight` does NOT double-rewrite to `lm_lm_head.weight`!
+                self.assertEqual(mapper.apply("head.weight"), f"{root_prefix}lm_head.weight")
+                self.assertEqual(mapper.apply("head.qweight"), f"{root_prefix}lm_head.qweight")
+                self.assertEqual(mapper.apply("head.qweight_type"), f"{root_prefix}lm_head.qweight_type")
+                # Idempotent when applied a second time
+                self.assertEqual(
+                    mapper.apply(f"{root_prefix}lm_head.weight"),
+                    f"{root_prefix}lm_head.weight",
+                )
+
                 mapped_names = {mapper.apply(n) for n in emitted_names}
                 self.assertIn(f"{root_prefix}model.embed_tokens.weight", mapped_names)
                 self.assertIn(f"{root_prefix}model.norm.weight", mapped_names)
@@ -1796,6 +1806,33 @@ class TestDeepseek41Adapter(unittest.TestCase):
                 self.assertEqual(out_b.dtype, torch.bfloat16)
                 self.assertTrue(torch.equal(out_a, w_ref[ids_a]))
                 self.assertTrue(torch.equal(out_b, w_ref[ids_b]))
+
+                # Reloading new weights into the zero-copy UVA backing immediately reflects on replay!
+                w_ref2 = torch.randn((V, D), generator=torch.Generator().manual_seed(5678)).to(torch.bfloat16)
+                emb.weight.weight_loader(emb.weight, w_ref2)
+                self.assertTrue(emb.has_uva)
+                self.assertEqual(int(emb._uva_alias.data_ptr()), int(emb.weight.data.data_ptr()))
+                self.assertTrue(torch.equal(emb(ids_a), w_ref2[ids_a]))
+
+                # Reject detached UVA copy (different data_ptr) so stale uninitialized memory can never be served!
+                emb._uva_alias = None
+                emb._uva_alias_ptr = None
+                emb._uva_hook = lambda cpu_t: cpu_t.clone()
+                self.assertFalse(emb.maybe_register_uva())
+                self.assertFalse(emb.has_uva)
+                self.assertTrue(torch.equal(emb(ids_b), w_ref2[ids_b]))
+
+                # Accepting a `(alias, new_backing)` pair with matching pointers re-binds `weight.data` cleanly!
+                def _rebind_uva_hook(cpu_t: torch.Tensor):
+                    pinned_copy = cpu_t.clone()
+                    return pinned_copy.view(pinned_copy.shape), pinned_copy
+
+                emb._uva_hook = _rebind_uva_hook
+                self.assertTrue(emb.maybe_register_uva())
+                self.assertTrue(emb.has_uva)
+                self.assertEqual(int(emb._uva_alias.data_ptr()), int(emb.weight.data.data_ptr()))
+                emb.load_bf16_weight(w_ref)
+                self.assertTrue(torch.equal(emb(ids_a), w_ref[ids_a]))
 
                 # Fallback when UVA returns None still returns exact rows cleanly.
                 emb._uva_alias = None
@@ -2242,6 +2279,231 @@ class TestDeepseek41Adapter(unittest.TestCase):
             self.assertEqual(c_up, 99092)
             self.assertEqual(c_syn, 99092)
             self.assertEqual(m_syn, m_up)
+
+    # ------------------------------------------------------------------
+    # 14. Verifier defect regressions (#270): GPU device infer, 1x MoE forward, CUDA _finish -1 zeroing
+    # ------------------------------------------------------------------
+    def test_verifier_defect_regressions_device_moe_forward_and_finish(self) -> None:
+        import types
+        from vllm_gguf_plugin.deepseek41.moe import _infer_target_device
+        from vllm_gguf_plugin.inkling.itq_moe import ITQExpertStage
+
+        # 14a. Defect #1: `_infer_target_device` ignores CPU-pinned `embed_tokens` and picks accelerator device!
+        cpu_emb = CPUPinnedBF16Embedding(16, 32)
+        fake_cuda_dev = SimpleNamespace(type="cuda", index=2)
+        fake_gpu_param = SimpleNamespace(device=fake_cuda_dev)
+
+        class _FakeLM:
+            def parameters(self):
+                # Mirrors real DeepseekV4Model parameter order: CPU embed_tokens comes FIRST!
+                yield cpu_emb.weight
+                yield fake_gpu_param
+
+        picked = _infer_target_device(_FakeLM())
+        self.assertIs(picked, fake_cuda_dev)
+        self.assertNotEqual(picked.type, "cpu")
+
+        # 14b. Defect #2: Patched `DeepseekV4MoE.forward` delegates cleanly to `Deepseek41ITQExperts`
+        # so `gate`, `shared_experts`, and `tensor_model_parallel_all_reduce` each execute EXACTLY ONCE!
+        gate_calls = [0]
+        shared_calls = [0]
+        allreduce_calls = [0]
+        stock_forward_calls = [0]
+
+        D, I, E, k = 32, 16, 8, 2
+        gate_w = torch.randn((E, D), generator=torch.Generator().manual_seed(1)) * 0.1
+        gate_b = torch.zeros(E)
+
+        class _CountingGate(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(gate_w, requires_grad=False)
+                self.e_score_correction_bias = torch.nn.Parameter(gate_b, requires_grad=False)
+                self.bias_vl = None
+
+            def forward(self, x):
+                gate_calls[0] += 1
+                return F.linear(x.float(), self.weight.float()), None
+
+        class _CountingShared(torch.nn.Module):
+            def forward(self, x):
+                shared_calls[0] += 1
+                return x * 0.25
+
+        class _StubITQStage:
+            def __init__(self, out_dim: int):
+                self.out_dim = out_dim
+
+            def run(self, x, ids, shared, pass_index=None):
+                del x, pass_index
+                R = ids.numel()
+                return torch.full((R, self.out_dim), 0.1, dtype=torch.float32)
+
+        class _StubDeepseekV4MoE(torch.nn.Module):
+            def forward(self, hidden_states, input_ids=None, mega_gate_metadata=None):
+                stock_forward_calls[0] += 1
+                raise AssertionError("Stock DeepseekV4MoE.forward must NOT run for Deepseek41ITQExperts!")
+
+            def defer_finalize(self):
+                raise AssertionError("Stock defer_finalize must NOT run for Deepseek41ITQExperts!")
+
+            def defers_finalize(self, num_tokens: int) -> bool:
+                return True
+
+        # Install the exact `DeepseekV4MoE.forward` patch from `runtime_patches._patch_nvidia_models`
+        # using lightweight stub modules so the real patch code executes end-to-end on CPU.
+        from vllm_gguf_plugin.deepseek41 import runtime_patches as rp
+
+        stub_dist = types.ModuleType("vllm.distributed")
+
+        def _counting_all_reduce(t: torch.Tensor) -> torch.Tensor:
+            allreduce_calls[0] += 1
+            return t
+
+        stub_dist.tensor_model_parallel_all_reduce = _counting_all_reduce
+        stub_dist.get_tensor_model_parallel_rank = lambda: 0
+        stub_dist.get_tensor_model_parallel_world_size = lambda: 4
+
+        stub_model_mod = types.ModuleType("vllm.models.deepseek_v41.nvidia.model")
+        stub_model_mod._make_deepseek_v4_weights_mapper = lambda ed, lsn="weight_scale_inv": SimpleNamespace(
+            orig_to_new_prefix={"layers.": "model.layers."},
+            orig_to_new_suffix={"head.weight": "lm_head.weight"},
+        )
+        stub_model_mod.DeepseekV4MoE = _StubDeepseekV4MoE
+        stub_model_mod.DeepseekV4Model = type(
+            "DeepseekV4Model", (), {"__init__": lambda self, **kw: None, "get_expert_mapping": lambda self: [("x",)]}
+        )
+        stub_model_mod.DeepseekV41LLMForCausalLM = type(
+            "DeepseekV41LLMForCausalLM",
+            (),
+            {
+                "packed_modules_mapping": {"gate_up_proj": ["w1", "w3"]},
+                "__init__": lambda self, **kw: None,
+                "load_weights": lambda self, w: set(),
+            },
+        )
+        stub_vl_mod = types.ModuleType("vllm.models.deepseek_v41.nvidia.vl_model")
+        stub_vl_mod._make_deepseek_v4_vl_weights_mapper = lambda ed, lsn: SimpleNamespace(
+            orig_to_new_prefix={"layers.": "language_model.model.layers."},
+            orig_to_new_suffix={"head.weight": "language_model.lm_head.weight"},
+        )
+        stub_vl_mod.DeepseekV41ForCausalLM = type("DeepseekV41ForCausalLM", (), {})
+
+        stub_pkg_vllm = types.ModuleType("vllm")
+        stub_pkg_models = types.ModuleType("vllm.models")
+        stub_pkg_ds41 = types.ModuleType("vllm.models.deepseek_v41")
+        stub_pkg_nv = types.ModuleType("vllm.models.deepseek_v41.nvidia")
+        stub_pkg_vllm.distributed = stub_dist
+        stub_pkg_vllm.models = stub_pkg_models
+        stub_pkg_models.deepseek_v41 = stub_pkg_ds41
+        stub_pkg_ds41.nvidia = stub_pkg_nv
+        stub_pkg_nv.model = stub_model_mod
+        stub_pkg_nv.vl_model = stub_vl_mod
+
+        mod_map = {
+            "vllm": stub_pkg_vllm,
+            "vllm.distributed": stub_dist,
+            "vllm.models": stub_pkg_models,
+            "vllm.models.deepseek_v41": stub_pkg_ds41,
+            "vllm.models.deepseek_v41.nvidia": stub_pkg_nv,
+            "vllm.models.deepseek_v41.nvidia.model": stub_model_mod,
+            "vllm.models.deepseek_v41.nvidia.vl_model": stub_vl_mod,
+        }
+        saved = {k_m: sys.modules.get(k_m) for k_m in mod_map}
+        try:
+            sys.modules.update(mod_map)
+            rp._patch_nvidia_models()
+
+            moe = object.__new__(_StubDeepseekV4MoE)
+            torch.nn.Module.__init__(moe)
+            moe.gate = _CountingGate()
+            moe.shared_experts = _CountingShared()
+            moe.experts = Deepseek41ITQExperts(
+                num_experts=E,
+                top_k=k,
+                hidden_size=D,
+                moe_intermediate_size=I,
+                gate=moe.gate,
+                shared_experts=moe.shared_experts,
+                reduce_results=True,
+                tp_rank=0,
+                tp_size=4,
+            )
+            moe.experts.itq_gate_up = _StubITQStage(2 * I)
+            moe.experts.itq_down = _StubITQStage(D)
+
+            x = torch.randn((3, D), dtype=torch.bfloat16)
+            out = moe(x, input_ids=torch.tensor([1, 2, 3]))
+            self.assertEqual(tuple(out.shape), (3, D))
+            self.assertEqual(stock_forward_calls[0], 0)
+            self.assertEqual(gate_calls[0], 1)
+            self.assertEqual(shared_calls[0], 1)
+            self.assertEqual(allreduce_calls[0], 1)
+            self.assertFalse(moe.defers_finalize(3))
+            moe.defer_finalize()
+            # Verify runtime_patches passes `is_sequence_parallel=False` to DeepseekV4MLP!
+            rp_src = (RUNTIME_SOURCE / "vllm_gguf_plugin" / "deepseek41" / "runtime_patches.py").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("is_sequence_parallel=False", rp_src)
+        finally:
+            for k_m, old in saved.items():
+                if old is None:
+                    sys.modules.pop(k_m, None)
+                else:
+                    sys.modules[k_m] = old
+
+        # 14c. Defect #4: `ITQExpertStage._finish` zeroes `ids < 0` rows even when uninitialized VRAM holds NaN/Inf!
+        from vllm_gguf_plugin.inkling import itq_moe as itq_moe_mod
+
+        fake_stage = object.__new__(ITQExpertStage)
+        fake_stage.m = 16
+        fake_stage.block_out = 16
+        fake_stage.per_expert_sv = False
+        fake_stage._sv_kernel = torch.ones(16, dtype=torch.int8)
+        fake_stage.pos = torch.ones((4, 16), dtype=torch.float32)
+        fake_stage.pass_scale = None
+        fake_stage.allow_negative_ids = True
+
+        y_in = torch.tensor(
+            [
+                [1.0] * 16,
+                [float("nan")] * 16,
+                [float("inf")] * 16,
+                [2.0] * 16,
+            ],
+            dtype=torch.float32,
+        )
+        ids_in = torch.tensor([[0, -1], [-1, 2]], dtype=torch.long)
+
+        orig_lib = itq_moe_mod._lib
+        orig_glue = itq_moe_mod._itq_glue
+        orig_cur_stream = torch.cuda.current_stream
+        try:
+            class _FakeLib:
+                def itq_post(self, y_ptr, sv_ptr, _a, _b, out_ptr, rc, m, _ld1, _ld2, _blk, _stream):
+                    del sv_ptr, _a, _b, _ld1, _ld2, _blk, _stream
+                    import ctypes
+
+                    # Copy BF16-cast y_in directly into `out` buffer so NaN/Inf from uninit rows survive itq_post!
+                    src = y_in[:rc].to(torch.bfloat16).contiguous()
+                    ctypes.memmove(out_ptr, src.data_ptr(), src.numel() * 2)
+                    return 0
+
+            itq_moe_mod._lib = lambda _dev: _FakeLib()
+            itq_moe_mod._itq_glue = lambda _dev: False
+            torch.cuda.current_stream = lambda _dev=None: SimpleNamespace(cuda_stream=0)
+
+            res = fake_stage._finish(y_in, ids_in, pass_index=None)
+            self.assertTrue(bool(torch.isfinite(res).all()))
+            self.assertTrue(torch.equal(res[0], torch.ones(16)))
+            self.assertTrue(torch.equal(res[1], torch.zeros(16)))
+            self.assertTrue(torch.equal(res[2], torch.zeros(16)))
+            self.assertTrue(torch.equal(res[3], torch.full((16,), 2.0)))
+        finally:
+            itq_moe_mod._lib = orig_lib
+            itq_moe_mod._itq_glue = orig_glue
+            torch.cuda.current_stream = orig_cur_stream
 
 
 if __name__ == "__main__":

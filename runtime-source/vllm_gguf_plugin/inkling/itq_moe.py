@@ -283,10 +283,14 @@ class ITQExpertStage:
             _check(lib.itq_post(y[r0].data_ptr(), self._sv_kernel.data_ptr(), None, None, out[r0].data_ptr(),
                                 rc, self.m, self.m, self.m, self.block_out, stream), "post")
         ps = self.pass_scale[pass_index] if self.pass_scale is not None and pass_index is not None else None
-        flat = ids.reshape(-1).clamp_min(0)
+        flat_raw = ids.reshape(-1)
+        flat = flat_raw.clamp_min(0)
         if not self.per_expert_sv and _itq_glue(y.device):          # one compiled kernel (glue.itq_scales: the same ops in the same order)
             from . import glue as G
-            return G.itq_scales(out, self.pos, ps, flat)
+            res = G.itq_scales(out, self.pos, ps, flat)
+            if self.allow_negative_ids:
+                res = torch.where((flat_raw >= 0).unsqueeze(-1), res, torch.zeros_like(res))
+            return res
         res = out.float()
         del out
         if self.per_expert_sv:
@@ -302,6 +306,8 @@ class ITQExpertStage:
             for r0 in range(0, R, 8192):
                 r1 = min(R, r0 + 8192)
                 res[r0:r1].mul_(ps[flat[r0:r1]])
+        if self.allow_negative_ids:
+            res = torch.where((flat_raw >= 0).unsqueeze(-1), res, torch.zeros_like(res))
         return res
 
     def _decode_chunk_i8(self, dev, stream, e0: int, e1: int):

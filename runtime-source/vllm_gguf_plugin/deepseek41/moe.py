@@ -677,6 +677,23 @@ def _get_layer_moe_block(layer: nn.Module) -> nn.Module | None:
     return getattr(layer, "mlp", None)
 
 
+def _infer_target_device(lm: nn.Module) -> torch.device:
+    """Pick the accelerator device for ITQ stages, ignoring CPU-pinned `embed_tokens`."""
+    accel = next(
+        (p.device for p in lm.parameters() if p.device.type not in ("meta", "cpu")),
+        None,
+    )
+    if accel is not None:
+        return accel
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    first_non_meta = next(
+        (p.device for p in lm.parameters() if p.device.type != "meta"),
+        None,
+    )
+    return first_non_meta if first_non_meta is not None else torch.device("cpu")
+
+
 def load_deepseek41_itq_and_comp(
     model: nn.Module,
     device: torch.device | str | None = None,
@@ -708,10 +725,7 @@ def load_deepseek41_itq_and_comp(
         return 0, 0
 
     if device is None:
-        first_param = next(
-            (p for p in lm.parameters() if p.device.type != "meta"), None
-        )
-        device = first_param.device if first_param is not None else torch.device("cpu")
+        device = _infer_target_device(lm)
     r, s = _resolve_tp_rank_size(tp_rank, tp_size)
 
     owned_layers = [
