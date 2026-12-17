@@ -184,4 +184,12 @@ def test_unpack_refuses_non_cpu_packed() -> None:
 
     message = str(exc_info.value)
     assert "CPU" in message
->>>>>>> REMPLACE
+
+
+def test_one_large_element_error_is_not_averaged_out() -> None:
+    # Un seul élément faux sur 32 : une moyenne par bloc le cacherait.
+    kv = torch.ones((1, 2, 1, qsa_fp4_kv.BLOCK_SIZE), dtype=torch.bfloat16)
+    wrong = kv.clone()
+    wrong[0, 0, 0, 0] = 0.0
+
+    assert qsa_fp4_kv.relative_error_max(kv, wrong) == 1.0

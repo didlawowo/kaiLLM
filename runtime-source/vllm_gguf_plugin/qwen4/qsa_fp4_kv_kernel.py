@@ -83,42 +83,16 @@ def _decode_fp8_e4m3_byte(scale_byte: tl.tensor) -> tl.tensor:
 
 @triton.jit
 def _encode_fp8_e4m3_byte(value: tl.tensor) -> tl.tensor:
-    """Encode une échelle positive en octet fp8-e4m3.
+    """Encode une échelle de [2**-9, 448] en octet fp8-e4m3, au plus proche pair.
 
-    L'encodage est volontairement simple : clamp à 448, recherche de
-    l'exposant par log2, puis construction des bits E4M3. Il n'est pas censé
-    remplacer une instruction hardware fp8, mais reste compatible sm86.
-
-    Toute valeur strictement positive est forcée à l'octet minimal non nul pour
-    éviter une incohérence entre `store` et `load_dequant`.
+    Même arrondi que `.to(torch.float8_e4m3fn)` côté hôte, calculé sur les bits
+    du float32 : un log2 approché ou une troncature donnerait une autre échelle.
     """
-    value = tl.maximum(value, 0.0)
-    value = tl.minimum(value, FP8_E4M3_MAX)
-
-    is_zero = value == 0.0
-    safe_value = tl.where(is_zero, 1.0, value)
-
-    exponent = tl.floor(tl.log2(safe_value)).to(tl.int32)
-    exponent = tl.maximum(exponent, -9)
-    exponent = tl.minimum(exponent, 8)
-
-    normal = exponent >= -6
-    biased_exponent = exponent + 7
-    biased_exponent = tl.where(normal, biased_exponent, 0)
-
-    if normal:
-        mantissa = tl.floor(
-            (safe_value / tl.exp2(exponent.to(tl.float32)) - 1.0) * 8.0
-        ).to(tl.int32)
-    else:
-        mantissa = tl.floor(safe_value * 512.0).to(tl.int32)
-
-    mantissa = tl.maximum(mantissa, 0)
-    mantissa = tl.minimum(mantissa, 7)
-
-    byte = (biased_exponent << 3) | mantissa
-    byte = tl.where((value > 0.0) & (byte == 0), 1, byte)
-    return tl.where(is_zero, 0, byte).to(tl.uint8)
+    bits = value.to(tl.int32, bitcast=True) - ((127 - 7) << 23)
+    normal = (bits + 0x7FFFF + ((bits >> 20) & 1)) >> 20
+    # Sous 2**-6 : l'ulp de 2**14 vaut 2**-9, l'addition arrondit au bon pas.
+    subnormal = (value + 16384.0).to(tl.int32, bitcast=True) - 0x46800000
+    return tl.where(value < 0.015625, subnormal, normal).to(tl.uint8)
 
 
 @triton.jit
@@ -128,14 +102,15 @@ def _encode_e2m1(value: tl.tensor) -> tl.tensor:
     abs_value = tl.abs(value)
     abs_value = tl.minimum(abs_value, E2M1_MAX)
 
-    code = tl.zeros_like(abs_value, dtype=tl.int32)
-    code = tl.where(abs_value >= 0.25, 1, code)
-    code = tl.where(abs_value >= 0.75, 2, code)
-    code = tl.where(abs_value >= 1.25, 3, code)
-    code = tl.where(abs_value >= 1.75, 4, code)
-    code = tl.where(abs_value >= 2.5, 5, code)
-    code = tl.where(abs_value >= 3.5, 6, code)
-    code = tl.where(abs_value >= 5.0, 7, code)
+    code = (
+        (abs_value >= 0.25).to(tl.int32)
+        + (abs_value >= 0.75).to(tl.int32)
+        + (abs_value >= 1.25).to(tl.int32)
+        + (abs_value >= 1.75).to(tl.int32)
+        + (abs_value >= 2.5).to(tl.int32)
+        + (abs_value >= 3.5).to(tl.int32)
+        + (abs_value >= 5.0).to(tl.int32)
+    )
 
     code = tl.where(sign, code | 0x08, code)
     return code.to(tl.uint8)
@@ -178,6 +153,7 @@ def store(
     scales_base = (
         token * 2 * num_heads * num_blocks
         + kv * num_heads * num_blocks
+        + head * num_blocks
     )
 
     byte_offs = tl.arange(0, BLOCK // 2)
@@ -197,7 +173,7 @@ def store(
         scale = tl.where(
             amax == 0.0,
             1.0,
-            tl.maximum(amax / E2M1_MAX, FP8_E4M3_MIN_SUBNORMAL),
+            tl.maximum(tl.div_rn(amax, E2M1_MAX), FP8_E4M3_MIN_SUBNORMAL),
         )
         scale = tl.minimum(scale, FP8_E4M3_MAX)
 
@@ -211,8 +187,8 @@ def store(
             scale_f,
         )
 
-        low_code = _encode_e2m1(low / scale_f)
-        high_code = _encode_e2m1(high / scale_f)
+        low_code = _encode_e2m1(tl.div_rn(low, scale_f))
+        high_code = _encode_e2m1(tl.div_rn(high, scale_f))
 
         packed = (
             low_code.to(tl.int32)
@@ -257,6 +233,7 @@ def load_dequant(
     scales_base = (
         token * 2 * num_heads * num_blocks
         + kv * num_heads * num_blocks
+        + head * num_blocks
     )
     out_base = (
         token * 2 * num_heads * head_dim
@@ -343,4 +320,3 @@ def load_dequant_reference_compatible(
         head_dim,
         BLOCK=BLOCK_SIZE,
     )
->>>>>>> REMPLACE

@@ -12,12 +12,11 @@ Format décrit :
   dernière dimension, pour chaque K/V et chaque tête. Le découpage en blocs
   est identique pour toutes les têtes.
 
-La borne d'erreur annoncée est volontairement prudente : avec une échelle de
-bloc choisie comme max(abs(bloc)) / 6, l'erreur absolue d'un bloc ne dépasse
-pas l'échelle de bloc, soit 1/6 du maximum absolu du bloc avant arrondi de
-l'échelle. L'arrondi fp8 de l'échelle et l'arrondi e2m1 peuvent augmenter
-légèrement cette erreur sur des blocs dégénérés ; la borne 0.25 laisse une
-marge suffisante pour la validation CPU.
+Borne d'erreur, élément par élément : le plus grand écart entre deux valeurs
+e2m1 est 4 -> 6, donc une erreur d'au plus une échelle, et l'échelle vaut au
+plus max(abs(bloc)) / 6 * (1 + 1/16) après l'arrondi fp8 normal, soit
+17/96 (0,177) du maximum du bloc. Sous max(abs(bloc)) = 6 * 2**-6, l'échelle
+est sous-normale en fp8 et cette borne relative ne tient plus.
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ import torch
 
 BLOCK_SIZE = 32
 E2M1_MAX = 6.0
-MAX_RELATIVE_ERROR = 0.25
+MAX_RELATIVE_ERROR = 17.0 / 96.0
 GIB = 1024 * 1024 * 1024
 
 # Table e2m1 standard : signe 1 bit, exposant 2 bits, mantisse 1 bit.
@@ -327,9 +326,9 @@ def _blockwise_relative_errors(
     original: torch.Tensor,
     reconstructed: torch.Tensor,
 ) -> torch.Tensor:
-    """Retourne l'erreur relative moyenne par bloc, dénominateur = max(abs(bloc)).
+    """Retourne l'erreur relative de chaque élément, dénominateur = max(abs(bloc)).
 
-    Les blocs nuls sont ignorés pour éviter une division par zéro.
+    Sortie de forme (blocs non nuls, BLOCK_SIZE). Les blocs nuls sont ignorés pour éviter une division par zéro.
     """
     if original.shape != reconstructed.shape:
         raise ValueError(
@@ -356,18 +355,17 @@ def _blockwise_relative_errors(
 
     amax = torch.max(torch.abs(blocked_original), dim=-1).values
     abs_error = torch.abs(blocked_original - blocked_reconstructed)
-    mean_abs_error = torch.mean(abs_error, dim=-1)
 
     valid = amax > 0
     if not torch.any(valid):
         return torch.empty(0, dtype=torch.float32, device=original.device)
 
-    return mean_abs_error[valid] / amax[valid]
+    return abs_error[valid] / amax[valid].unsqueeze(-1)
 
 
 def relative_error_mean(original: torch.Tensor,
                         reconstructed: torch.Tensor) -> float:
-    """Erreur relative moyenne par bloc, dénominateur = max(abs(bloc)).
+    """Erreur relative moyenne par élément, dénominateur = max(abs(bloc)).
 
     Les blocs nuls sont ignorés pour éviter une division par zéro.
     """
@@ -379,7 +377,7 @@ def relative_error_mean(original: torch.Tensor,
 
 def relative_error_max(original: torch.Tensor,
                        reconstructed: torch.Tensor) -> float:
-    """Erreur relative maximale par bloc, dénominateur = max(abs(bloc)).
+    """Erreur relative maximale par élément, dénominateur = max(abs(bloc)).
 
     Les blocs nuls sont ignorés pour éviter une division par zéro.
     """
@@ -387,4 +385,3 @@ def relative_error_max(original: torch.Tensor,
     if errors.numel() == 0:
         return 0.0
     return float(torch.max(errors).item())
->>>>>>> REMPLACE
