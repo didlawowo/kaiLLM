@@ -20,9 +20,10 @@ import triton.language as tl
 
 
 BLOCK_SIZE = 32
-E2M1_MAX = 6.0
-FP8_E4M3_MIN_SUBNORMAL = 2.0 ** -9
-FP8_E4M3_MAX = 448.0
+# Triton ne lit une globale dans un noyau que si elle est constexpr.
+E2M1_MAX = tl.constexpr(6.0)
+FP8_E4M3_MIN_SUBNORMAL = tl.constexpr(2.0 ** -9)
+FP8_E4M3_MAX = tl.constexpr(448.0)
 
 
 @triton.jit
