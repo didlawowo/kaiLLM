@@ -44,7 +44,8 @@ two GDN states per conversation are parked.
   kernels and raises `NotImplementedError("Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache")` for any
   other `cache_dtype`, and for a `kv_cache_scheme` (`models/qwen4_exp/nvidia/qsa.py`). TurboQuant's layer
   selection also needs `layer_types` in the config (`turboquant/config.py`). `kaillm serve` now refuses these
-  dtypes for Qwen4-Exp before vLLM starts.
+  dtypes for Qwen4-Exp before vLLM starts. The QSA path has its own 4-bit cache, set on top of fp8:
+  [`KAILLM_QWEN4_QSA_KV_PACKING`](qwen4-qsa-kv-packing.md).
 - **fp8 (`--kv-cache-dtype fp8`): supported by the QSA path.** Below sm_89 (RTX 30xx) the cache is stored as
   bytes and decoded by the kernel; from sm_89 it is viewed as `float8_e4m3fn`. The indexer follows the dtype;
   the GDN states keep their own dtype. The scales are the defaults (1.0): values above 448 saturate, so the

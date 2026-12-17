@@ -275,6 +275,10 @@ class Sm86PrepareRoute:
 
     def maybe_enable(self, layer: Any, capability: tuple[int, int] | None, device: Any) -> bool:
         """Turn the fused prepare on for ``layer`` when the sm_86 route applies."""
+        if getattr(layer, "kv_packed_layout", None) is not None:
+            if self.mode == AUTO:
+                self.log_skip_once("packed K/V cache: the fused writer only stores plain fp8")
+            return False
         indexer = getattr(layer, "indexer", None)
         wanted, reason = route_decision(
             self.mode,

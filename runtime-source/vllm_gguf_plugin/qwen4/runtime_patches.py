@@ -974,6 +974,11 @@ def _patch_qsa_sm75() -> None:
                 output_scale=output_scale,
                 output_block_scale=output_block_scale,
             )
+        if getattr(layer, "kv_packed_layout", None) is not None:
+            raise NotImplementedError(
+                "KAILLM_QWEN4_QSA_KV_PACKING needs BF16 and sm_80 or later: "
+                "the sm_75 QSA kernels only read a plain K/V cache"
+            )
         from .qsa_sm75 import qsa_sparse_paged_attention_sm75
 
         num_tokens = attn_metadata.num_actual_tokens

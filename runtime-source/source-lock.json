@@ -187,10 +187,10 @@
     "vllm-overrides/vllm/model_executor/models/inkling2_loop.py": "6ff709748728b4ef742a74aa2962d1c0bb4212a92ffca709a2c0c3c54d5feb3a",
     "vllm-overrides/vllm/model_executor/models/lfm3.py": "e379d909654f57862bfd5b796d1ab831915333d4ee644bc4db432e1e35877d95",
     "vllm-overrides/vllm/model_executor/models/nanbeige.py": "1ab659130fdedb293ae261b909c07e2cc34d135d9e79ef3a962568153b625e05",
-    "vllm-overrides/vllm/models/qwen4_exp/nvidia/ops/qsa.py": "cac685c7b31c32064be1251570b963b360f98e323dfae3f39d4f5bb5e67f7be8",
+    "vllm-overrides/vllm/models/qwen4_exp/nvidia/ops/qsa.py": "354468196eaa3e272c06ae371cfc992a1ec7b3f098828c67606fc0250126057e",
     "vllm-overrides/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py": "8ee084541582f1ab597481342e8b9652b7e6d651515a698a0f8aee6e1401ec04",
     "vllm-overrides/vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py": "22049c20b85fea0d38fe03175de36acc02edc55802ae89efafef2dffdc813187",
-    "vllm-overrides/vllm/models/qwen4_exp/nvidia/qsa.py": "7254b2f0137f00b4aff7588b4c9e0444aebc6a9ee3246c94a5f7553435412fd9",
+    "vllm-overrides/vllm/models/qwen4_exp/nvidia/qsa.py": "e781dd8677721e34ac662b7c3d967e7f00065422742e4b286e66ebcb33907a26",
     "vllm-overrides/vllm/transformers_utils/configs/hy_v4_flash.py": "769f5a368ca73692eef504cc596a69dab4ec13059a1f9128d7ae112d4238520d",
     "vllm-overrides/vllm/transformers_utils/configs/inkling2_loop.py": "a5aca699d3e25c6daff338d319059ef8901024c9a2f298157fdfa375e043c972",
     "vllm-overrides/vllm/transformers_utils/configs/lfm3.py": "378431adc69b51e479607a30a2239176b4e5f3c6c7a0309e069ffe1908106153",
@@ -506,7 +506,7 @@
     "vllm_gguf_plugin/qwen4/moe.py": "52e52bb9eb2ef98a5fdd69b685917505c349fe080f02e8813798b4d72269d65d",
     "vllm_gguf_plugin/qwen4/mtp_quant.py": "680bdbd4c7b757b6042a4e1ed097cc98124e2c6917f6223da14aaee3558735cf",
     "vllm_gguf_plugin/qwen4/qsa_sm75.py": "52536f19a56f7d7f1273dd48782d0c30cb9b1886d2321fcb28c21701160fb9d3",
-    "vllm_gguf_plugin/qwen4/runtime_patches.py": "2e872fc90bb858f949ae5f799c593939b1f4efb7f51011637060031ecaf3034a",
+    "vllm_gguf_plugin/qwen4/runtime_patches.py": "aa2863292b24e66df4b72bfb2780c2bc995451ced0cc1be4001bdf7aea70cf49",
     "vllm_gguf_plugin/qwen4_metadata.py": "1a71686ad553dda4c0080062ee176278b6b40ee3fa1356bf638091e88b6336df",
     "vllm_gguf_plugin/serve.py": "0a50d0bb7fb7f63c4b95f167afd729def3f5c1fd11bdcb3b3ec31ce699628cbd",
     "vllm_gguf_plugin/serving_defaults.py": "c2e8b8a9eb7688f210306c7add6b24c9aca9b8dce7a56b61dab11d231434bbf1",
@@ -623,7 +623,9 @@
     "vllm_gguf_plugin/qwen4/moe_grouped.py": "c2e6062127457c89d27e321d7d02a9486743a2faef8f2d326564f2483641bc49",
     "vllm_gguf_plugin/qwen4/moe_offload.py": "9360f656bcea471c090caf6480da0f0c4f9a02e4249eda4dd00d5e1f6554952f",
     "vllm_gguf_plugin/qwen4/qsa_tiles_sm86.py": "0b2f72189d259f30cba07a91c44550a28027b3f8e0a0e5073d4667412c86488f",
-    "vllm_gguf_plugin/qwen4/qsa_prepare_sm86.py": "28f98d5b9004326f6ea23857348b3e6b94f98ac8009e114bc013e7db5a92f648",
-    "vllm_gguf_plugin/qwen4/qsa_prepare_sm86_kernel.py": "ed51beebb9d9cb2811d2f85ebb34a3b163a9b215ebbda5450a4716de3686d15f"
+    "vllm_gguf_plugin/qwen4/qsa_prepare_sm86.py": "4e6a73c7c6f56c76556054862088cbfb5f655e4e9e8bd5f8d3089c8a2cdefd7a",
+    "vllm_gguf_plugin/qwen4/qsa_prepare_sm86_kernel.py": "ed51beebb9d9cb2811d2f85ebb34a3b163a9b215ebbda5450a4716de3686d15f",
+    "vllm-overrides/vllm/models/qwen4_exp/nvidia/ops/qsa_kv_packing.py": "380234478a08f6ee9a8342ebc5d9d396cc488b615be1ab236c4e002221792be1",
+    "vllm_gguf_plugin/qwen4/qsa_fp4_kv.py": "ad79edd87ddd9ed63a9178bfc53fc62ec53408ae029e15741c5cab7dfe058263"
   }
 }
