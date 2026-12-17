@@ -63,10 +63,7 @@ from ..common.qsa_cache import QSAForwardMetadata
 from . import model
 from .indexer_qsa import QSAIndexer
 from .ops.qsa_kv_packing import (
-    OFF,
-    PACKING_ENV,
-    kv_packing_mode,
-    packed_layout,
+    requested_layout,
     split_packed,
     store_packed_kv,
 )
@@ -484,15 +481,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16 or FP8-e4m3 (uint8) cache storage"
             )
-        # Packing needs the uint8 storage of --kv-cache-dtype fp8; a layer kept in
-        # BF16 by --kv-cache-dtype-skip-layers stays BF16.
-        packing = kv_packing_mode()
-        if packing != OFF and cache_config.cache_dtype not in ("fp8", "fp8_e4m3"):
-            raise ValueError(f"{PACKING_ENV}={packing} requires --kv-cache-dtype fp8")
-        self.kv_packed_layout = (
-            packed_layout(packing, self.head_dim)
-            if self.kv_cache_torch_dtype == torch.uint8
-            else None
+        self.kv_packed_layout = requested_layout(
+            cache_config.cache_dtype, self.kv_cache_torch_dtype, self.head_dim
         )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])

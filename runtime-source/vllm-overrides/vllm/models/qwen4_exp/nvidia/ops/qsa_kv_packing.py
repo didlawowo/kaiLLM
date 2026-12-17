@@ -10,7 +10,7 @@
     k8v4   K fp8 [D]      | V e2m1 [D / 2] | V scales [D / 32]               49/32 D
 
 e2m1 magnitudes: 0, 0.5, 1, 1.5, 2, 3, 4, 6; even elements in the low nibble.
-The scales sit last so the K and V base pointers stay 16-byte aligned.
+The scales sit last so the 4-bit values start right at their K or V base.
 """
 
 from __future__ import annotations
@@ -68,6 +68,17 @@ def packed_layout(mode: str, head_dim: int) -> PackedKVLayout | None:
             head_dim, head_dim + half + scales, head_dim, None, half
         )
     raise ValueError(f"unknown QSA K/V packing {mode!r}")
+
+
+def requested_layout(
+    cache_dtype: str, storage_dtype: torch.dtype, head_dim: int
+) -> PackedKVLayout | None:
+    """Layout of one layer. Packing needs the uint8 storage of --kv-cache-dtype fp8;
+    a layer kept in BF16 by --kv-cache-dtype-skip-layers stays BF16."""
+    mode = kv_packing_mode()
+    if mode != OFF and cache_dtype not in ("fp8", "fp8_e4m3"):
+        raise ValueError(f"{PACKING_ENV}={mode} requires --kv-cache-dtype fp8")
+    return packed_layout(mode, head_dim) if storage_dtype == torch.uint8 else None
 
 
 def layout_of_cache(kv_cache: torch.Tensor) -> PackedKVLayout | None:
@@ -242,6 +253,43 @@ def store_packed_kv(
     )
 
 
+def warmup_store_packed_kv(kv_cache: torch.Tensor, layout: PackedKVLayout) -> None:
+    """Compile the writer for this cache before the first request needs it."""
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+        TritonWarmupTensor,
+        triton_scalar_specialization_rep,
+    )
+
+    cells = kv_cache.transpose(1, 2)
+    num_rows, num_heads, head_dim = 16, cells.shape[2], layout.head_dim
+    rows = TritonWarmupTensor(torch.bfloat16, shape=(num_rows, num_heads, head_dim))
+    key_scale_offset = layout.key_scale_offset
+    _qsa_store_packed_kernel.warmup(
+        rows,
+        rows,
+        TritonWarmupTensor(
+            torch.uint8, shape=tuple(cells.shape), strides=tuple(cells.stride())
+        ),
+        TritonWarmupTensor(torch.int64, shape=(num_rows,)),
+        1.0,
+        num_heads * head_dim,
+        head_dim,
+        num_heads * head_dim,
+        head_dim,
+        cells.stride(0),
+        cells.stride(1),
+        cells.stride(2),
+        triton_scalar_specialization_rep(cells.shape[0]),
+        PAGE_SIZE=cells.shape[1],
+        HEAD_DIM=head_dim,
+        VALUE_OFFSET=layout.value_offset,
+        KEY_SCALE_OFFSET=-1 if key_scale_offset is None else key_scale_offset,
+        VALUE_SCALE_OFFSET=layout.value_scale_offset,
+        num_warps=4 if key_scale_offset is None else 1,
+        grid=(num_rows, num_heads),
+    )
+
+
 @triton.jit
 def load_packed_tile(
     base_ptr,
@@ -290,6 +338,8 @@ __all__ = [
     "layout_of_cache",
     "load_packed_tile",
     "packed_layout",
+    "requested_layout",
     "split_packed",
     "store_packed_kv",
+    "warmup_store_packed_kv",
 ]

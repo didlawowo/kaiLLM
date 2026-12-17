@@ -29,6 +29,8 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa_kv_packing as packing
 from vllm_gguf_plugin.qwen4 import qsa_fp4_kv
 
 HEADS, DIM, QUERY_HEADS, PAGE = 2, 256, 16, 16
+# Per-tensor fp8 scales: only a half kept in fp8 may use them.
+K_SCALE, V_SCALE = 0.5, 0.25
 
 
 def fp8_bytes(x: torch.Tensor) -> torch.Tensor:
@@ -43,8 +45,8 @@ def expected_cells(k: torch.Tensor, v: torch.Tensor, mode: str):
     if mode == packing.FP4:
         cells = torch.cat((packed[:, 0], packed[:, 1], scales[:, 0], scales[:, 1]), dim=-1)
         return cells, values[:, 0], values[:, 1]
-    k8 = fp8_bytes(k)
-    return torch.cat((k8, packed[:, 1], scales[:, 1]), dim=-1), k8.view(torch.float8_e4m3fn).float(), values[:, 1]
+    k8 = fp8_bytes(k / K_SCALE)
+    return torch.cat((k8, packed[:, 1], scales[:, 1]), dim=-1), k8.view(torch.float8_e4m3fn).float() * K_SCALE, values[:, 1]
 
 
 def attention_reference(q, k, v, indices, gate):
@@ -87,11 +89,31 @@ def check_store(mode: str, tokens: int, amplitude: float, dev: torch.device) -> 
     cells, _, _ = expected_cells(k, v, mode)
     want[slots[slots >= 0]] = cells[slots >= 0]
     pad = torch.full((5, HEADS, DIM), 7.0, dtype=torch.bfloat16)
-    packing.store_packed_kv(torch.cat((k, pad)).to(dev), torch.cat((v, pad)).to(dev), cache, slots.to(dev), layout)
+    packing.store_packed_kv(torch.cat((k, pad)).to(dev), torch.cat((v, pad)).to(dev), cache, slots.to(dev), layout, K_SCALE)
     got = cache.cpu().transpose(1, 2).reshape(blocks * PAGE, HEADS, -1)
     bad = int((got != want).sum())
     print(f"{mode} store amplitude {amplitude:g}: {'ok' if not bad else 'FAIL'} ({bad}/{want.numel()} bytes differ)", flush=True)
     return not bad
+
+
+def check_store_warmup(mode: str, dev: torch.device) -> bool:
+    """After the startup warmup, the first write must not compile anything."""
+    layout, kernel = packing.packed_layout(mode, DIM), packing._qsa_store_packed_kernel
+    cache = torch.zeros((4097, HEADS, PAGE, layout.content_bytes), dtype=torch.uint8, device=dev)
+    compiled, release = [], kernel.compile
+    kernel.compile = lambda *a, **kw: compiled.append(1) or release(*a, **kw)
+    try:
+        packing.warmup_store_packed_kv(cache, layout)
+        warmed = len(compiled)
+        for rows in (1, 7, 64):
+            x = torch.ones((rows, HEADS, DIM), dtype=torch.bfloat16, device=dev)
+            packing.store_packed_kv(x, x, cache, torch.arange(rows, device=dev), layout, K_SCALE)
+    finally:
+        kernel.compile = release
+    late = len(compiled) - warmed
+    print(f"{mode} store warmup: {'ok' if warmed and not late else 'FAIL'} "
+          f"({warmed} compiled at startup, {late} on the first writes)", flush=True)
+    return bool(warmed) and not late
 
 
 def attention_case(rows: int, ctx: int, width: int, dev: torch.device):
@@ -119,8 +141,10 @@ def check_attention(mode: str, rows: int, ctx: int, width: int, prefill: bool, i
     cache = torch.zeros((c["blocks"], HEADS, PAGE, content), dtype=torch.uint8, device=dev)
     cells = cache.transpose(1, 2)
     if layout is None:
-        host = torch.cat((fp8_bytes(c["k"]), fp8_bytes(c["v"])), dim=-1)
-        k_ref, v_ref = (fp8_bytes(c[x]).view(torch.float8_e4m3fn).float() for x in "kv")
+        scales = {"k": K_SCALE, "v": V_SCALE}
+        k8, v8 = (fp8_bytes(c[x] / scales[x]) for x in "kv")
+        host = torch.cat((k8, v8), dim=-1)
+        k_ref, v_ref = (x.view(torch.float8_e4m3fn).float() * s for x, s in ((k8, K_SCALE), (v8, V_SCALE)))
         k_cache, v_cache = cells.split(DIM, dim=-1)
     else:
         host, k_ref, v_ref = expected_cells(c["k"], c["v"], mode)
@@ -130,7 +154,7 @@ def check_attention(mode: str, rows: int, ctx: int, width: int, prefill: bool, i
     out = torch.zeros_like(c["q"]).to(dev)
     args = (c["q"].to(dev), k_cache, v_cache, c["indices"].to(dev), c["table"].to(dev),
             torch.arange(rows, dtype=torch.int32, device=dev), prefill, out)
-    kwargs = {"k_scale": 1.0, "v_scale": 1.0, "output_gate": c["gate"].to(dev)}
+    kwargs = {"k_scale": K_SCALE, "v_scale": V_SCALE, "output_gate": c["gate"].to(dev)}
     if layout is not None:
         kwargs["packed"] = layout
 
@@ -146,7 +170,7 @@ def check_attention(mode: str, rows: int, ctx: int, width: int, prefill: bool, i
     store = float("nan")
     if dev.type == "cuda" and layout is not None:
         k, v = c["k"][:rows].to(dev), c["v"][:rows].to(dev)
-        store = median_us(lambda: packing.store_packed_kv(k, v, cache, slots[:rows], layout), iters)
+        store = median_us(lambda: packing.store_packed_kv(k, v, cache, slots[:rows], layout, K_SCALE), iters)
     print(f"{mode:5} rows={rows:<5} ctx={ctx} {'prefill' if prefill else 'decode'}: "
           f"{'ok' if ok else 'FAIL'} error {error:.1e}, read {micros:.1f} us, write {store:.1f} us", flush=True)
     return ok, micros
@@ -175,6 +199,9 @@ def main() -> int:
     ok = True
     for mode in modes:
         if mode != packing.OFF:
+            # First: the other checks compile the kernel themselves.
+            if cuda:
+                ok &= check_store_warmup(mode, dev)
             for amplitude in (1e-3, 3e-2, 1.0, 37.0, 900.0):
                 ok &= check_store(mode, tokens, amplitude, dev)
     for count in rows:

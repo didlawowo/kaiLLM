@@ -33,8 +33,10 @@ gain; `fp4` is the one to use.
 
 ## Limits
 
-- Not combined with `KAILLM_QWEN4_QSA_PREPARE_CUDA`: the fused prepare writes plain fp8, so the
-  release path is kept.
+- The fused prepare only writes plain fp8, so a packed cache turns it off: both
+  `KAILLM_QWEN4_QSA_PREPARE_CUDA` on sm_86 and the built-in one on sm_89 and later (cost there not
+  measured).
+- BF16 models on sm_80 or later only; the sm_75 path refuses a packed cache.
 - The host-memory budget of K/V parking (`kv_parking.py`) still counts fp8 bytes, so it asks for more
   host memory than `fp4` needs.
 

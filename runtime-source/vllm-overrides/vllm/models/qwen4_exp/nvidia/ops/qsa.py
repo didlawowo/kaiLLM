@@ -20,6 +20,7 @@ from .qsa_kv_packing import (
     layout_of_cache,
     load_packed_tile,
     split_packed,
+    warmup_store_packed_kv,
 )
 
 
@@ -885,6 +886,7 @@ def warmup_qsa_sparse_paged_attention(
     else:
         head_dim = packed.head_dim
         key_cache, value_cache = split_packed(kv_cache, packed)
+        warmup_store_packed_kv(kv_cache, packed)
     # An fp8 cache is allocated as uint8 storage; warm the dtype the impl hands
     # over: an e4m3 view on sm_89+, the raw bytes below.
     is_fp8 = kv_cache.dtype == torch.uint8
