@@ -279,7 +279,8 @@ class Sm86PrepareRoute:
         wanted, reason = route_decision(
             self.mode,
             capability,
-            kv_cache_is_uint8=getattr(layer, "kv_cache_torch_dtype", None) == torch.uint8,
+            kv_cache_is_uint8=getattr(layer, "kv_cache_torch_dtype", None) == torch.uint8
+            and getattr(layer, "kv_packed_layout", None) is None,
             model_is_bf16=getattr(indexer, "indexer_dtype", torch.bfloat16) == torch.bfloat16,
             fused_qk_norm_rope_gate=bool(getattr(layer, "use_fused_qk_norm_rope_gate", False)),
             fused_pre_indexer=bool(getattr(indexer, "use_fused_pre_indexer", False)),

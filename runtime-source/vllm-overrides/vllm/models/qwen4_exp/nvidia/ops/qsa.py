@@ -15,6 +15,13 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from .qsa_kv_packing import (
+    PackedKVLayout,
+    layout_of_cache,
+    load_packed_tile,
+    split_packed,
+)
+
 
 @lru_cache(maxsize=1)
 def _is_sm120() -> bool:
@@ -111,6 +118,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     NUM_TILES: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    KEY_SCALE_OFFSET: tl.constexpr = -1,
+    VALUE_SCALE_OFFSET: tl.constexpr = -1,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -173,31 +182,58 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
         # physical_page * block stride can overflow int32 for large caches.
         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_page[None, :] * stride_k_block
-            + page_offset[None, :] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[:, None],
-            mask=valid[None, :],
-            other=0.0,
-        )
-        # e4m3 -> Q dtype is exact; keep the QK dot in Q's dtype (fp8 QK
-        # measured slower here and less accurate).
-        keys = _maybe_dequant(keys).to(query.dtype)
-        values = tl.load(
-            v_cache_ptr
-            + safe_page[:, None] * stride_v_block
-            + page_offset[:, None] * stride_v_token
-            + kv_head * stride_v_head
-            + dim_offsets[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        )
-        # Dequant V to fp16 (not bf16) for the PV dot: P <= 1 (online
-        # softmax) so fp16 has the range, its wider mantissa is more
-        # accurate, and the fp8->fp16 upcast with an fp16 PV dot is faster.
-        values = _maybe_dequant(values)
+        if KEY_SCALE_OFFSET >= 0:
+            # Packed 4-bit K: value times scale is exact in Q's dtype too.
+            keys = tl.trans(
+                load_packed_tile(
+                    k_cache_ptr,
+                    safe_page * stride_k_block
+                    + page_offset * stride_k_token
+                    + kv_head * stride_k_head,
+                    valid,
+                    KEY_SCALE_OFFSET,
+                    HEAD_DIM,
+                    BLOCK_N,
+                )
+            ).to(query.dtype)
+        else:
+            keys = tl.load(
+                k_cache_ptr
+                + safe_page[None, :] * stride_k_block
+                + page_offset[None, :] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[:, None],
+                mask=valid[None, :],
+                other=0.0,
+            )
+            # e4m3 -> Q dtype is exact; keep the QK dot in Q's dtype (fp8 QK
+            # measured slower here and less accurate).
+            keys = _maybe_dequant(keys).to(query.dtype)
+        if VALUE_SCALE_OFFSET >= 0:
+            values = load_packed_tile(
+                v_cache_ptr,
+                safe_page * stride_v_block
+                + page_offset * stride_v_token
+                + kv_head * stride_v_head,
+                valid,
+                VALUE_SCALE_OFFSET,
+                HEAD_DIM,
+                BLOCK_N,
+            )
+        else:
+            values = tl.load(
+                v_cache_ptr
+                + safe_page[:, None] * stride_v_block
+                + page_offset[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            # Dequant V to fp16 (not bf16) for the PV dot: P <= 1 (online
+            # softmax) so fp16 has the range, its wider mantissa is more
+            # accurate, and the fp8->fp16 upcast with an fp16 PV dot is faster.
+            values = _maybe_dequant(values)
         scores = tl.dot(query, keys)
         # Scaling scores avoids re-quantizing a scaled query to BF16; for fp8
         # caches the K dequant scale is already folded into softmax_scale on the
@@ -634,6 +670,17 @@ def _select_config(
     return BLOCK_N, num_warps, num_tiles, num_splits
 
 
+def _scale_offsets(packed: PackedKVLayout | None) -> dict[str, int]:
+    """Kernel constants of a packed cache; -1 compiles the plain load."""
+    offsets = (
+        (None, None)
+        if packed is None
+        else (packed.key_scale_offset, packed.value_scale_offset)
+    )
+    key, value = (-1 if offset is None else offset for offset in offsets)
+    return {"KEY_SCALE_OFFSET": key, "VALUE_SCALE_OFFSET": value}
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -647,8 +694,13 @@ def qsa_sparse_paged_attention(
     v_scale: float | None = None,
     *,
     output_gate: torch.Tensor,
+    packed: PackedKVLayout | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
+
+    ``packed`` describes a packed uint8 cache (see qsa_kv_packing): k_cache and
+    v_cache then start at the K and V base of each cell, a packed half carries
+    its own block scales and ignores its per-tensor scale.
 
     An fp8 cache is a native e4m3 view on sm_89+ and the raw uint8 storage
     below sm_89 (no Triton fp8e4nv pointer type there); the kernel dequantizes
@@ -663,7 +715,9 @@ def qsa_sparse_paged_attention(
     tile-loop bound. use_prefill_config only steers the top of the config table; see
     _select_config.
     """
-    if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
+    if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape[:3] != k_cache.shape[:3]:
+        raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
+    if packed is None and v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
     if logical_indices.ndim != 2 or logical_indices.shape[0] != q.shape[0]:
         raise ValueError("QSA indices must have one row per query")
@@ -675,7 +729,8 @@ def qsa_sparse_paged_attention(
         raise ValueError(
             "QSA packed indices need selection columns plus the count column"
         )
-    if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+    cache_head_dim = k_cache.shape[3] if packed is None else packed.head_dim
+    if q.shape[2] != cache_head_dim or q.shape[1] % k_cache.shape[2]:
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
@@ -695,7 +750,13 @@ def qsa_sparse_paged_attention(
             output_scale *= 256.0
         else:
             assert k_cache.dtype == torch.float8_e4m3fn
+        if packed is not None:
+            assert k_cache.dtype == torch.uint8
+            output_scale = 1.0
+            if packed.key_scale_offset is not None:
+                softmax_scale = head_dim**-0.5
     else:
+        assert packed is None
         softmax_scale = head_dim**-0.5
         output_scale = 1.0
     assert logical_indices.dtype == block_table.dtype == torch.int32
@@ -782,6 +843,7 @@ def qsa_sparse_paged_attention(
         NUM_TILES=num_tiles,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
+        **_scale_offsets(packed),
         num_warps=partial_warps,
         num_stages=2,
     )
@@ -816,14 +878,19 @@ def warmup_qsa_sparse_paged_attention(
     selection_width: int,
 ) -> tuple[tuple[int, int, int], ...]:
     """Compile every production-reachable split-K/merge specialization."""
-    head_dim = kv_cache.shape[-1] // 2
-    key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
+    packed = layout_of_cache(kv_cache)
+    if packed is None:
+        head_dim = kv_cache.shape[-1] // 2
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
+    else:
+        head_dim = packed.head_dim
+        key_cache, value_cache = split_packed(kv_cache, packed)
     # An fp8 cache is allocated as uint8 storage; warm the dtype the impl hands
     # over: an e4m3 view on sm_89+, the raw bytes below.
     is_fp8 = kv_cache.dtype == torch.uint8
     fp8_dtype = (
         torch.float8_e4m3fn
-        if current_platform.has_device_capability(89)
+        if packed is None and current_platform.has_device_capability(89)
         else torch.uint8
     )
     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
@@ -930,6 +997,7 @@ def warmup_qsa_sparse_paged_attention(
             NUM_TILES=num_tiles,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
+            **_scale_offsets(packed),
             num_warps=warps,
             num_stages=2,
             grid=(num_rows, num_kv_heads, num_splits),

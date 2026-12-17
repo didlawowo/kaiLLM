@@ -62,6 +62,14 @@ from vllm.v1.kv_cache_interface import (
 from ..common.qsa_cache import QSAForwardMetadata
 from . import model
 from .indexer_qsa import QSAIndexer
+from .ops.qsa_kv_packing import (
+    OFF,
+    PACKING_ENV,
+    kv_packing_mode,
+    packed_layout,
+    split_packed,
+    store_packed_kv,
+)
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
@@ -294,13 +302,20 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             raise RuntimeError("QSA owner did not provide its top-k buffer")
         logical_indices = topk_buffer[:num_tokens]
         token_to_req = token_to_req[:num_tokens]
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        packed = layer.kv_packed_layout
+        if packed is None:
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                self.head_size, dim=-1
+            )
+        else:
+            key_cache, value_cache = split_packed(kv_cache, packed)
         k_scale = v_scale = None
         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             # The cache is allocated as uint8; on sm_89+ reinterpret the e4m3
             # bytes (same itemsize, so shape and strides are preserved). Below
             # sm_89 the kernel byte-decodes the raw uint8 storage instead.
-            if current_platform.has_device_capability(89):
+            # A packed cache mixes nibbles and e4m3 bytes: always raw uint8.
+            if packed is None and current_platform.has_device_capability(89):
                 key_cache = key_cache.view(torch.float8_e4m3fn)
                 value_cache = value_cache.view(torch.float8_e4m3fn)
             # Host-side per-tensor dequant scales (Python floats), as used by
@@ -330,6 +345,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             k_scale=k_scale,
             v_scale=v_scale,
             output_gate=output_gate[:num_tokens],
+            packed=packed,
         )
         return output
 
@@ -468,6 +484,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16 or FP8-e4m3 (uint8) cache storage"
             )
+        # Packing needs the uint8 storage of --kv-cache-dtype fp8; a layer kept in
+        # BF16 by --kv-cache-dtype-skip-layers stays BF16.
+        packing = kv_packing_mode()
+        if packing != OFF and cache_config.cache_dtype not in ("fp8", "fp8_e4m3"):
+            raise ValueError(f"{PACKING_ENV}={packing} requires --kv-cache-dtype fp8")
+        self.kv_packed_layout = (
+            packed_layout(packing, self.head_dim)
+            if self.kv_cache_torch_dtype == torch.uint8
+            else None
+        )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
@@ -500,6 +526,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
+            and self.kv_packed_layout is None
             and (
                 self.kv_cache_torch_dtype != torch.uint8
                 or current_platform.has_device_capability(89)
@@ -557,6 +584,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             head_size_v=self.head_dim,
             dtype=self.kv_cache_torch_dtype,
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            state_content_bytes=(
+                None
+                if self.kv_packed_layout is None
+                else self.kv_packed_layout.content_bytes
+            ),
         )
 
     @eager_break_during_capture
@@ -603,13 +635,23 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         impl = cast(Qwen4ExpQSAFlashAttentionImpl, self.impl)
         if main_outputs is None:
             assert key is not None and value is not None
-            impl.do_kv_cache_update(
-                self,
-                key,
-                value,
-                self.kv_cache,
-                main_metadata.slot_mapping,
-            )
+            if self.kv_packed_layout is None:
+                impl.do_kv_cache_update(
+                    self,
+                    key,
+                    value,
+                    self.kv_cache,
+                    main_metadata.slot_mapping,
+                )
+            else:
+                store_packed_kv(
+                    key,
+                    value,
+                    self.kv_cache,
+                    main_metadata.slot_mapping,
+                    self.kv_packed_layout,
+                    k_scale=self._k_scale_float,
+                )
         else:
             query, output_gate = main_outputs
         assert query is not None and output_gate is not None
