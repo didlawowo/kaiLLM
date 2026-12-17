@@ -27,6 +27,12 @@ is any K/V dtype other than fp8.
 One pass per setting. With `fp8`, the three conversations do not fit together: one is parked in host
 memory while the others decode, which is why each decodes faster and the total is lower.
 
+Parking keeps working with `fp4`: five 110k conversations, more than the card holds, each with four
+hidden numbers. After the others had filled the cache, 536,000 tokens were loaded back from host
+memory and every conversation still gave its four numbers (20/20); reloading took 2.4 to 21 s against
+59 to 70 s for the first prefill, measured while another client was using the server. A private
+22-task tool-call bench scores 9/22 with `fp4`, as with `off`.
+
 Kernel time per layer, `off` / `fp4` / `k8v4`: decode of 8 rows 137 / 172 / 159 us, prefill of
 2,048 rows 4.5 / 7.9 / 22.7 ms. `k8v4` prefills about five times slower for no measurable quality
 gain; `fp4` is the one to use.
