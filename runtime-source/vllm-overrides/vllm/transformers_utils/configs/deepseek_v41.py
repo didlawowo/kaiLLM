@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from transformers.configuration_utils import PreTrainedConfig
+from transformers.configuration_utils import PretrainedConfig
 
 DEFAULTS: dict[str, Any] = dict(
     vocab_size=129280,
@@ -86,7 +86,7 @@ DEFAULTS: dict[str, Any] = dict(
 )
 
 
-class DeepseekV41Config(PreTrainedConfig):
+class DeepseekV41Config(PretrainedConfig):
     model_type = "deepseek_v41"
     keys_to_ignore_at_inference = ["past_key_values"]
 
@@ -96,10 +96,15 @@ class DeepseekV41Config(PreTrainedConfig):
         bos_token_id: int | None = 0,
         eos_token_id: int | None = 1,
         pad_token_id: int | None = 2,
+        vision_config: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        text = kwargs.pop("text_config", None) or {}
+        text = dict(kwargs.pop("text_config", None) or {})
+        vision = dict(vision_config or {})
+        rope_scaling_from_text = text.pop("rope_scaling", None)
         values = {**DEFAULTS, **text, **{k: v for k, v in kwargs.items() if k in DEFAULTS}}
+        if rope_scaling_from_text is not None and values.get("rope_scaling") is None:
+            values["rope_scaling"] = rope_scaling_from_text
         rest = {k: v for k, v in kwargs.items() if k not in DEFAULTS}
         n = int(values["num_hidden_layers"])
         if values["compress_ratios"] is None:
@@ -122,7 +127,12 @@ class DeepseekV41Config(PreTrainedConfig):
             values["dspark_target_layer_ids"] = []
         else:
             values["dspark_target_layer_ids"] = [int(x) for x in values["dspark_target_layer_ids"]]
+        rope_scaling = values.pop("rope_scaling", None)
         for k, v in values.items():
+            if k == "model_type":
+                continue
+            if isinstance(getattr(type(self), k, None), property):
+                continue
             setattr(self, k, v)
         super().__init__(
             tie_word_embeddings=tie_word_embeddings,
@@ -131,6 +141,30 @@ class DeepseekV41Config(PreTrainedConfig):
             pad_token_id=pad_token_id,
             **rest,
         )
+        # Preserve rope_scaling across both Transformers v4 (plain attribute) and v5 (rope_parameters property).
+        if rope_scaling is not None:
+            if isinstance(getattr(type(self), "rope_scaling", None), property):
+                self.rope_parameters = rope_scaling
+            else:
+                self.rope_scaling = rope_scaling
+        elif not hasattr(self, "rope_scaling"):
+            self.rope_scaling = None
+
+        quant_cfg = getattr(self, "quantization_config", None) or {}
+        if not hasattr(self, "expert_dtype") and "expert_dtype" in quant_cfg:
+            self.expert_dtype = quant_cfg["expert_dtype"]
+
+        # Flat vision defaults matching vLLM 0.34.0's DeepseekV41ForCausalLM wrapper.
+        self.vision_n_layers = vision.get("num_hidden_layers", 0)
+        self.vision_dim = vision.get("hidden_size", 1024)
+        self.vision_n_heads = vision.get("num_attention_heads", 16)
+        self.vision_inter_dim = vision.get("intermediate_size", 2816)
+        self.vision_patch_size = vision.get("patch_size", 14)
+        self.vision_rope_theta = vision.get("rope_theta", 10000.0)
+        self.vision_downsample_ratio = vision.get("downsample_ratio", 3)
+        self.vision_max_n_token = vision.get("max_image_tokens", 1024)
+        self.vision_min_pixels = vision.get("min_pixels", 295936)
+        self.vision_max_wh_ratio = vision.get("max_wh_ratio")
 
     def compress_ratio_for(self, layer_idx: int) -> int:
         return int(self.compress_ratios[layer_idx])
@@ -153,4 +187,10 @@ class DeepseekV41Config(PreTrainedConfig):
         return list(self.engram_layer_ids).index(int(layer_idx))
 
 
-__all__ = ["DeepseekV41Config"]
+class DeepseekV41TextConfig(DeepseekV41Config):
+    """Text-only config alias for `model_type == "deepseek_v41_text"`."""
+
+    model_type = "deepseek_v41_text"
+
+
+__all__ = ["DeepseekV41Config", "DeepseekV41TextConfig"]

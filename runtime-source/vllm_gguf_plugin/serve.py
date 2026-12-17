@@ -208,11 +208,13 @@ def chat_options(args, family, forwarded):
     auto_tool_choice = getattr(args, "enable_auto_tool_choice", None)
     tool_parser = getattr(args, "tool_call_parser", None)
     reasoning_parser = getattr(args, "reasoning_parser", None)
-    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat):
+    if auto_tool_choice is None and (lfm3_chat or inkling_chat or qwen4_chat or nanbeige_chat or deepseek41_chat):
         auto_tool_choice = True
     if reasoning_parser is None:
-        if lfm3_chat or qwen4_chat or nanbeige_chat or deepseek41_chat:
-            reasoning_parser = "deepseek_r1" if deepseek41_chat else "qwen3"
+        if deepseek41_chat:
+            reasoning_parser = "deepseek_v41"
+        elif lfm3_chat or qwen4_chat or nanbeige_chat:
+            reasoning_parser = "qwen3"
         elif inkling_chat:
             reasoning_parser = "inkling"
     elif reasoning_parser.lower() in ("none", "off"):
@@ -225,7 +227,9 @@ def chat_options(args, family, forwarded):
     tools_enabled = ("--enable-auto-tool-choice" in overrides
                      or auto_tool_choice and "--no-enable-auto-tool-choice" not in overrides)
     if tools_enabled and tool_parser is None:
-        if lfm3_chat or qwen4_chat or nanbeige_chat:
+        if deepseek41_chat:
+            tool_parser = "deepseek_v41"
+        elif lfm3_chat or qwen4_chat or nanbeige_chat:
             tool_parser = "qwen3_xml"
         elif inkling_chat:
             tool_parser = "inkling"

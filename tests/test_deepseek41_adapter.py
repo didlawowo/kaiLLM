@@ -81,7 +81,7 @@ from vllm_gguf_plugin.weights_adapter.deepseek41 import (
     plan_deepseek41_placement,
 )
 
-FORGE_DIR = Path("/home/ubuntu/research-60h/ds41_forge")
+FORGE_DIR = Path(os.environ.get("DS41_FORGE_DIR", str(REPO_ROOT.parent)))
 UPSTREAM_TEMPLATE_PATH = FORGE_DIR / "upstream" / "chat_template.jinja"
 DS41_EXPORT_PATH = FORGE_DIR / "ds41_export.py"
 LLAMA_GGUF_PY_DIR = FORGE_DIR / "llama-cpp-ds41" / "gguf-py"
@@ -971,7 +971,9 @@ class TestDeepseek41Adapter(unittest.TestCase):
             self.assertEqual(prepared["num_speculative_tokens"], 4)
             cmd = prepared["command"]
             self.assertEqual(cmd[cmd.index("--max-model-len") + 1], "327680")
-            self.assertEqual(cmd[cmd.index("--reasoning-parser") + 1], "deepseek_r1")
+            self.assertEqual(cmd[cmd.index("--reasoning-parser") + 1], "deepseek_v41")
+            self.assertEqual(cmd[cmd.index("--tool-call-parser") + 1], "deepseek_v41")
+            self.assertIn("--enable-auto-tool-choice", cmd)
             self.assertEqual(
                 prepared["environment"]["KAILLM_DEEPSEEK41_ENGRAM"],
                 os.path.abspath(dondon["engram_shard"]),
@@ -1521,6 +1523,93 @@ class TestDeepseek41Adapter(unittest.TestCase):
             max_diff = float((got_c - ref_c_bf16).abs().max().item())
             rel_diff = max_diff / max(float(ref_c_bf16.abs().max().item()), 1e-6)
             self.assertLess(rel_diff, 1e-2, f"Exporter Chimachima GGUF forward parity drifted: abs={max_diff}, rel={rel_diff}")
+
+    # ------------------------------------------------------------------
+    # 8. AutoConfig registration (`deepseek_v41` + `deepseek_v41_text`) & SHA-256 locks
+    # ------------------------------------------------------------------
+    def test_autoconfig_registration_and_catalog_integrity(self) -> None:
+        import hashlib
+        import importlib.util
+        import types
+        from transformers import AutoConfig
+        from transformers.configuration_utils import PretrainedConfig
+
+        from vllm_gguf_plugin.deepseek41_registration import register_deepseek41
+
+        cfg_path = (
+            RUNTIME_SOURCE
+            / "vllm-overrides"
+            / "vllm"
+            / "transformers_utils"
+            / "configs"
+            / "deepseek_v41.py"
+        )
+        spec = importlib.util.spec_from_file_location("vllm.transformers_utils.configs.deepseek_v41", cfg_path)
+        assert spec is not None and spec.loader is not None
+        override_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(override_mod)
+
+        # Build a minimal stock-style single-class module (only DeepseekV41Config, no DeepseekV41TextConfig)
+        stock_mod = types.ModuleType("vllm.transformers_utils.configs.deepseek_v41")
+
+        class _StockDeepseekV41Config(PretrainedConfig):
+            model_type = "deepseek_v41"
+
+        stock_mod.DeepseekV41Config = _StockDeepseekV41Config
+
+        mod_keys = (
+            "vllm",
+            "vllm.transformers_utils",
+            "vllm.transformers_utils.configs",
+            "vllm.transformers_utils.configs.deepseek_v41",
+        )
+        saved_mods = {k: sys.modules.get(k) for k in mod_keys}
+        try:
+            for label, cfg_mod in (("override_module", override_mod), ("stock_single_class_fallback", stock_mod)):
+                with self.subTest(mode=label):
+                    pkg_vllm = types.ModuleType("vllm")
+                    pkg_tu = types.ModuleType("vllm.transformers_utils")
+                    pkg_cfgs = types.ModuleType("vllm.transformers_utils.configs")
+                    pkg_vllm.transformers_utils = pkg_tu
+                    pkg_tu.configs = pkg_cfgs
+                    pkg_cfgs.deepseek_v41 = cfg_mod
+                    sys.modules["vllm"] = pkg_vllm
+                    sys.modules["vllm.transformers_utils"] = pkg_tu
+                    sys.modules["vllm.transformers_utils.configs"] = pkg_cfgs
+                    sys.modules["vllm.transformers_utils.configs.deepseek_v41"] = cfg_mod
+
+                    self.assertTrue(register_deepseek41(register_model=False))
+
+                    c_main = AutoConfig.for_model("deepseek_v41")
+                    c_text = AutoConfig.for_model("deepseek_v41_text")
+                    self.assertEqual(c_main.model_type, "deepseek_v41")
+                    self.assertEqual(c_text.model_type, "deepseek_v41_text")
+                    self.assertIsNot(type(c_main), type(c_text))
+                    self.assertTrue(issubclass(type(c_text), type(c_main)))
+                    self.assertTrue(Deepseek41GGUFAdapter.matches(c_main))
+                    self.assertTrue(Deepseek41GGUFAdapter.matches(c_text))
+                    if label == "override_module":
+                        self.assertEqual(c_main.vision_n_layers, 0)
+                        self.assertEqual(c_text.vision_n_layers, 0)
+        finally:
+            for k, old in saved_mods.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+
+        # Verify protocol.py SHA-256 matches both serving-catalog.json copies and source-lock.json
+        proto_sha = hashlib.sha256(PROTOCOL_PATH.read_bytes()).hexdigest()
+        for cat_rel in ("deployment/serving-catalog.json", "vllm_gguf_plugin/native/serving-catalog.json"):
+            cat = json.loads((RUNTIME_SOURCE / cat_rel).read_text(encoding="utf-8"))
+            for target_id, target in cat["targets"].items():
+                pinned = target["core_contract"]["files"]["entrypoints/openai/chat_completion/protocol.py"]
+                self.assertEqual(pinned, proto_sha, f"{cat_rel} target {target_id} protocol.py SHA-256 stale")
+
+        lock = json.loads((RUNTIME_SOURCE / "source-lock.json").read_text(encoding="utf-8"))["source_files"]
+        for rel, want in lock.items():
+            got = hashlib.sha256((RUNTIME_SOURCE / rel).read_bytes()).hexdigest()
+            self.assertEqual(got, want, f"source-lock.json hash mismatch for {rel}")
 
 
 if __name__ == "__main__":
