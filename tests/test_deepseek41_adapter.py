@@ -55,15 +55,20 @@ from vllm_gguf_plugin import serving_defaults, yaqa_gguf
 from vllm_gguf_plugin.deepseek41 import (
     CPUPinnedBF16Embedding,
     Deepseek41EngramHashLayout,
+    Deepseek41GGUFExperts,
     Deepseek41GGUFHostEngramEmbedding,
     Deepseek41HostEngramTable,
     Deepseek41ITQExperts,
     Deepseek41MoERouter,
     Deepseek41RoutedExperts,
+    GGUF3DExpertStage,
+    SplitGGUFGateUp,
     clamped_swiglu,
     compute_engram_gate_output,
     install_deepseek41_cpu_embedding,
     install_deepseek41_host_engram,
+    load_deepseek41_gguf_experts,
+    load_deepseek41_gguf_stages_from_gguf,
     load_deepseek41_itq_and_comp,
     load_deepseek41_itq_stages_from_gguf,
     normalize_deepseek41_reasoning_effort,
@@ -1062,14 +1067,35 @@ class TestDeepseek41Adapter(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     emb_mod.load_bf16_weight(fx["embed_w"].float())
 
-                # Reject non-BF16 token_embd.weight in placement check & GGUF adapter!
+                # Reject non-BF16 token_embd.weight when strict BF16 is requested (plan default & env),
+                # while default adapter gracefully CPU-dequants quantized token_embd -> CPU BF16!
                 bad_dir = tmp / "bad_q8_embed"
                 bad_dir.mkdir()
                 bad_fx = _write_synthetic_dondon_multishard(
                     bad_dir, embed_qtype=gguf.GGMLQuantizationType.Q8_0
                 )
                 with self.assertRaisesRegex(ValueError, "BF16"):
-                    Deepseek41GGUFAdapter(hf_cfg).prepare_loading(bad_fx["shard1"], model_cfg)
+                    plan_deepseek41_placement(
+                        {"token_embd.weight": {"shape": (D, V), "tensor_type": gguf.GGMLQuantizationType.Q8_0}}
+                    )
+                os.environ["KAILLM_DEEPSEEK41_STRICT_BF16_EMBED"] = "1"
+                try:
+                    with self.assertRaisesRegex(ValueError, "BF16"):
+                        Deepseek41GGUFAdapter(hf_cfg).prepare_loading(bad_fx["shard1"], model_cfg)
+                finally:
+                    os.environ.pop("KAILLM_DEEPSEEK41_STRICT_BF16_EMBED", None)
+
+                q_adapter = Deepseek41GGUFAdapter(hf_cfg)
+                q_spec = q_adapter.prepare_loading(bad_fx["shard1"], model_cfg)
+                self.assertEqual(q_adapter.placement_info["placement"]["token_embd.weight"], "cpu_pinned")
+                self.assertNotIn("token_embd.weight", q_spec.gguf_to_hf_name_map)
+                q_emitted = dict(q_adapter.prepare_weights(model_cfg))
+                self.assertIn("embed.weight", q_emitted)
+                self.assertEqual(q_emitted["embed.weight"].dtype, torch.bfloat16)
+                self.assertEqual(q_emitted["embed.weight"].device.type, "cpu")
+                q_emb = CPUPinnedBF16Embedding(V, D)
+                q_emb.load_bf16_weight(q_emitted["embed.weight"], strict_bf16=True)
+                self.assertEqual(q_emb.gpu_vram_bytes, 0)
             finally:
                 if old_env is None:
                     os.environ.pop("KAILLM_DEEPSEEK41_ENGRAM", None)
@@ -1443,6 +1469,123 @@ class TestDeepseek41Adapter(unittest.TestCase):
                 engram_tbl = Deepseek41HostEngramTable.from_config(cfg_d)
                 self.assertIsNotNone(engram_tbl)
                 self.assertEqual(engram_tbl.gpu_vram_bytes, 0)
+                # Verify Dondon 3D GGML experts are detected and excluded from direct streaming map
+                self.assertTrue(cfg_d.deepseek41_has_gguf_moe)
+                self.assertEqual(cfg_d.deepseek41_gguf_moe_layers, list(range(int(cfg_d.num_hidden_layers))))
+                self.assertFalse(any("_exps.weight" in k for k in spec_d.gguf_to_hf_name_map))
+
+                # Load REAL exported Dondon GGUF across TP=4 ranks via Deepseek41GGUFExperts & verify 1x bytes + parity!
+                D_d = int(cfg_d.hidden_size)
+                I_d = int(cfg_d.moe_intermediate_size)
+                E_d = int(cfg_d.n_routed_experts)
+                k_d = int(cfg_d.num_experts_per_tok)
+                n_layers_d = int(cfg_d.num_hidden_layers)
+                r_d = gguf.GGUFReader(str(dondon_gguf))
+                tmap_d = {t.name: t for t in r_d.tensors}
+                exact_exp_bytes_l0 = (
+                    int(tmap_d["blk.0.ffn_gate_exps.weight"].data.nbytes)
+                    + int(tmap_d["blk.0.ffn_up_exps.weight"].data.nbytes)
+                    + int(tmap_d["blk.0.ffn_down_exps.weight"].data.nbytes)
+                )
+                g0_w = torch.from_numpy(
+                    np.array(
+                        gguf.quants.dequantize(
+                            tmap_d["blk.0.ffn_gate_inp.weight"].data,
+                            tmap_d["blk.0.ffn_gate_inp.weight"].tensor_type,
+                        ),
+                        dtype=np.float32,
+                        copy=True,
+                    ).reshape(E_d, D_d)
+                )
+                g0_b = torch.from_numpy(
+                    np.array(tmap_d["blk.0.exp_probs_b.bias"].data, dtype=np.float32, copy=True).reshape(E_d)
+                )
+
+                class _FixedGate(torch.nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.weight = torch.nn.Parameter(g0_w.clone(), requires_grad=False)
+                        self.e_score_correction_bias = torch.nn.Parameter(g0_b.clone(), requires_grad=False)
+                        self.bias_vl = None
+
+                    def forward(self, inp):
+                        return F.linear(inp.float(), self.weight.float()), None
+
+                tp4_dondon_models = []
+                tp4_l0_bytes = 0
+                for rank in range(4):
+                    layers_r = torch.nn.ModuleList()
+                    for il in range(n_layers_d):
+                        gt = _FixedGate()
+                        ex = Deepseek41GGUFExperts(
+                            num_experts=E_d,
+                            top_k=k_d,
+                            hidden_size=D_d,
+                            moe_intermediate_size=I_d,
+                            swiglu_limit=float(cfg_d.swiglu_limit),
+                            routed_scaling_factor=float(cfg_d.routed_scaling_factor),
+                            gate=gt,
+                            shared_experts=None,
+                            reduce_results=False,
+                            tp_rank=rank,
+                            tp_size=4,
+                            prefix=f"model.layers.{il}.ffn.experts",
+                        )
+                        ffn_mod = torch.nn.Module()
+                        ffn_mod.gate = gt
+                        ffn_mod.experts = ex
+                        lyr = torch.nn.Module()
+                        lyr.ffn = ffn_mod
+                        layers_r.append(lyr)
+                    inner = torch.nn.Module()
+                    inner.layers = layers_r
+                    lm_r = torch.nn.Module()
+                    lm_r.model = inner
+                    lm_r.config = cfg_d
+                    lm_r.gguf_paths = list(spec_d.weights_source)
+                    n_g, _ = load_deepseek41_gguf_experts(lm_r, device="cpu", tp_rank=rank, tp_size=4, strict=True)
+                    self.assertEqual(n_g, n_layers_d)
+                    tp4_l0_bytes += lm_r.model.layers[0].ffn.experts.local_expert_nbytes
+                    tp4_dondon_models.append(lm_r)
+
+                # Exact 1x byte ownership across 4 TP ranks (zero 4x replication!)
+                self.assertEqual(tp4_l0_bytes, exact_exp_bytes_l0)
+                x_d = torch.randn((3, D_d), generator=torch.Generator().manual_seed(707), dtype=torch.bfloat16) * 2.5
+                tp4_sum = sum(
+                    m.model.layers[0].ffn.experts.forward_local_partial(x_d).float() for m in tp4_dondon_models
+                )
+                # Reference single-rank dense dequant oracle on real exported Dondon GGUF
+                ref_gate_d = _FixedGate()
+                ref_ex_d = Deepseek41GGUFExperts(
+                    num_experts=E_d,
+                    top_k=k_d,
+                    hidden_size=D_d,
+                    moe_intermediate_size=I_d,
+                    swiglu_limit=float(cfg_d.swiglu_limit),
+                    routed_scaling_factor=float(cfg_d.routed_scaling_factor),
+                    gate=ref_gate_d,
+                    shared_experts=None,
+                    reduce_results=False,
+                    tp_rank=0,
+                    tp_size=1,
+                )
+                ref_stages_d, _ = load_deepseek41_gguf_stages_from_gguf(
+                    spec_d.weights_source,
+                    num_layers=n_layers_d,
+                    hidden_size=D_d,
+                    moe_intermediate_size=I_d,
+                    device="cpu",
+                    layer_ids=[0],
+                    tp_rank=0,
+                    tp_size=1,
+                )
+                ref_ex_d.gguf_gate_up = ref_stages_d[0]["gate_up"]
+                ref_ex_d.gguf_down = ref_stages_d[0]["down"]
+                ref_out_d = ref_ex_d.forward_local_partial(x_d).float()
+                self.assertTrue(
+                    torch.allclose(tp4_sum.to(torch.bfloat16).float(), ref_out_d, atol=2e-2, rtol=2e-2),
+                    f"Real exported Dondon TP=4 parity drifted: max={(tp4_sum - ref_out_d).abs().max().item()}",
+                )
             finally:
                 if old_env is None:
                     os.environ.pop("KAILLM_DEEPSEEK41_ENGRAM", None)
@@ -1897,7 +2040,10 @@ class TestDeepseek41Adapter(unittest.TestCase):
                             layers.append(
                                 SimpleNamespace(
                                     engram=engram_mod,
-                                    ffn=SimpleNamespace(gate=SimpleNamespace(bias_vl=None)),
+                                    ffn=SimpleNamespace(
+                                        gate=SimpleNamespace(bias_vl=None),
+                                        experts=SimpleNamespace(),
+                                    ),
                                 )
                             )
                         inner_lm = SimpleNamespace(
@@ -1908,6 +2054,9 @@ class TestDeepseek41Adapter(unittest.TestCase):
 
                         adapter.prepare_model(model)
                         self.assertIsInstance(inner_lm.model.embed_tokens, CPUPinnedBF16Embedding)
+                        for il in range(4):
+                            self.assertIsNotNone(getattr(layers[il].ffn.experts, "gguf_gate_up", None))
+                            self.assertIsNotNone(getattr(layers[il].ffn.experts, "gguf_down", None))
 
                         emb1 = layers[1].engram.embed_tokens
                         emb3 = layers[3].engram.embed_tokens
@@ -2589,6 +2738,716 @@ class TestDeepseek41Adapter(unittest.TestCase):
                     sys.modules.pop(k_m, None)
                 else:
                     sys.modules[k_m] = old
+
+    # ------------------------------------------------------------------
+    # 15. TP=4 Deepseek41GGUFExperts (mixed IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S,
+    #     1x bytes, clamped SwiGLU=10.0, 1x gate/shared/all_reduce, NaN-safe -1)
+    # ------------------------------------------------------------------
+    def test_tp4_gguf_3d_experts_mixed_iq_quants_clamped_swiglu_and_nan_safety(self) -> None:
+        import types
+        from vllm_gguf_plugin.deepseek41 import runtime_patches as rp
+
+        # `inkling/iq_cuda.py` imports `moe_triton` (which imports `triton` on GPU hosts);
+        # stub `moe_triton` cleanly on CPU-only test environments so we verify the real `iq_cuda`.
+        _moe_triton_key = "vllm_gguf_plugin.inkling.moe_triton"
+        _iq_cuda_key = "vllm_gguf_plugin.inkling.iq_cuda"
+        _saved_triton_mods = {
+            _moe_triton_key: sys.modules.get(_moe_triton_key),
+            _iq_cuda_key: sys.modules.get(_iq_cuda_key),
+        }
+        try:
+            from vllm_gguf_plugin.inkling import iq_cuda
+        except ModuleNotFoundError as exc:
+            if exc.name != "triton":
+                raise
+            stub_mt = types.ModuleType(_moe_triton_key)
+            for fn_name in (
+                "grouped_moe_triton",
+                "grouped_moe_triton_fp8",
+                "grouped_moe_triton_fp8_blk128",
+                "grouped_moe_triton_i8",
+                "grouped_moe_triton_i8_blk128",
+                "quantize_fp8_blk128",
+                "quantize_fp8_rowwise",
+                "quantize_i8_blk128",
+                "quantize_i8_rowwise",
+                "swiglu_and_quant_fp8_blk128",
+                "swiglu_and_quant_fp8_row",
+                "swiglu_and_quant_i8_blk128",
+                "swiglu_and_quant_i8_row",
+            ):
+                setattr(stub_mt, fn_name, None)
+            sys.modules[_moe_triton_key] = stub_mt
+            sys.modules.pop(_iq_cuda_key, None)
+            from vllm_gguf_plugin.inkling import iq_cuda
+
+        try:
+            self._run_tp4_gguf_3d_experts_test_body(rp, iq_cuda, types)
+        finally:
+            for km, old in _saved_triton_mods.items():
+                if old is None:
+                    sys.modules.pop(km, None)
+                else:
+                    sys.modules[km] = old
+
+    def _run_tp4_gguf_3d_experts_test_body(self, rp, iq_cuda, types) -> None:
+
+        # Verify Blackwell sm_120 `can_run_gguf_moe_cuda` passes for ALL target GGML expert types
+        # at full DeepSeek-V4.1 dims (`hidden=5120`, `moe_inter=2304 = 9 * 256`)!
+        for qname in (
+            "IQ1_S",
+            "IQ1_M",
+            "IQ2_XXS",
+            "IQ2_XS",
+            "IQ2_S",
+            "IQ3_XXS",
+            "IQ3_S",
+            "IQ4_NL",
+            "IQ4_XS",
+            "Q2_K",
+            "Q3_K",
+            "Q4_K",
+            "Q5_K",
+            "Q6_K",
+            "Q8_0",
+            "BF16",
+        ):
+            qid = int(getattr(gguf.GGMLQuantizationType, qname))
+            self.assertTrue(iq_cuda.can_run_gguf_moe_cuda(qid, 5120), f"{qname} failed cols=5120")
+            self.assertTrue(iq_cuda.can_run_gguf_moe_cuda(qid, 2304), f"{qname} failed cols=2304")
+            # Confirm why stock TP=4 column-sharding (`2304 // 4 = 576`) fails on QK_K=256 types!
+            if qname not in ("IQ4_NL", "Q8_0", "BF16"):
+                self.assertFalse(iq_cuda.can_run_gguf_moe_cuda(qid, 576), f"{qname} unexpectedly accepted cols=576")
+
+        def _synth_iq_3d(E: int, rows: int, cols: int, qtype: gguf.GGMLQuantizationType, seed: int) -> np.ndarray:
+            bs, ts = gguf.GGML_QUANT_SIZES[qtype]
+            assert cols % bs == 0
+            n_blk = cols // bs
+            rng_np = np.random.default_rng(seed)
+            raw = rng_np.integers(0, 256, size=(E, rows, n_blk, ts), dtype=np.uint8)
+            if qtype == gguf.GGMLQuantizationType.IQ1_M:
+                sc = np.full((E, rows, n_blk, 4), 0x3400, dtype=np.uint16).view(np.uint8)
+                raw[..., 48:56] = sc
+            else:
+                d_u8 = rng_np.uniform(0.01, 0.04, size=(E, rows, n_blk, 1)).astype(np.float16).view(np.uint8)
+                raw[..., 0:2] = d_u8
+            return np.ascontiguousarray(raw.reshape(E, rows, n_blk * ts))
+
+        D, I, E, k, n_layers = 256, 256, 8, 2, 2
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            shard1 = tmp / "ds41-mixed-iq-00001-of-00002.gguf"
+            shard2 = tmp / "ds41-mixed-iq-00002-of-00002.gguf"
+
+            # Layer 0: mixed per-projection quant types (IQ1_S gate, IQ1_M up, IQ2_XXS down) -> SplitGGUFGateUp
+            # Layer 1: matching gate/up (IQ2_XS/IQ2_XS) + IQ2_S down -> fused GGUF3DExpertStage!
+            # Also split layer 0 across shard1 (gate) and shard2 (up, down) to verify cross-shard pairing!
+            l0_gate = _synth_iq_3d(E, I, D, gguf.GGMLQuantizationType.IQ1_S, seed=101)
+            l0_up = _synth_iq_3d(E, I, D, gguf.GGMLQuantizationType.IQ1_M, seed=102)
+            l0_down = _synth_iq_3d(E, D, I, gguf.GGMLQuantizationType.IQ2_XXS, seed=103)
+            l1_gate = _synth_iq_3d(E, I, D, gguf.GGMLQuantizationType.IQ2_XS, seed=201)
+            l1_up = _synth_iq_3d(E, I, D, gguf.GGMLQuantizationType.IQ2_XS, seed=202)
+            l1_down = _synth_iq_3d(E, D, I, gguf.GGMLQuantizationType.IQ2_S, seed=203)
+
+            w1 = gguf.GGUFWriter(str(shard1), "deepseek41")
+            w1.add_uint32("deepseek41.block_count", n_layers)
+            w1.add_tensor("blk.0.ffn_gate_exps.weight", l0_gate, raw_dtype=gguf.GGMLQuantizationType.IQ1_S)
+            w1.add_tensor("blk.1.ffn_gate_exps.weight", l1_gate, raw_dtype=gguf.GGMLQuantizationType.IQ2_XS)
+            w1.write_header_to_file()
+            w1.write_kv_data_to_file()
+            w1.write_tensors_to_file()
+            w1.close()
+
+            w2 = gguf.GGUFWriter(str(shard2), "deepseek41")
+            w2.add_uint32("deepseek41.block_count", n_layers)
+            w2.add_tensor("blk.0.ffn_up_exps.weight", l0_up, raw_dtype=gguf.GGMLQuantizationType.IQ1_M)
+            w2.add_tensor("blk.0.ffn_down_exps.weight", l0_down, raw_dtype=gguf.GGMLQuantizationType.IQ2_XXS)
+            w2.add_tensor("blk.1.ffn_up_exps.weight", l1_up, raw_dtype=gguf.GGMLQuantizationType.IQ2_XS)
+            w2.add_tensor("blk.1.ffn_down_exps.weight", l1_down, raw_dtype=gguf.GGMLQuantizationType.IQ2_S)
+            w2.write_header_to_file()
+            w2.write_kv_data_to_file()
+            w2.write_tensors_to_file()
+            w2.close()
+
+            exact_l0_bytes = int(l0_gate.nbytes + l0_up.nbytes + l0_down.nbytes)
+            exact_l1_bytes = int(l1_gate.nbytes + l1_up.nbytes + l1_down.nbytes)
+
+            rng = torch.Generator().manual_seed(555)
+            gate_w_by_l = [torch.randn((E, D), generator=rng) * 0.1 for _ in range(n_layers)]
+            gate_b_by_l = [torch.linspace(-0.2, 0.2, E) for _ in range(n_layers)]
+            shared_scale = 0.125
+
+            class _DetGate(torch.nn.Module):
+                def __init__(self, w: torch.Tensor, b: torch.Tensor):
+                    super().__init__()
+                    self.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+                    self.e_score_correction_bias = torch.nn.Parameter(b.clone(), requires_grad=False)
+                    self.bias_vl = None
+
+                def forward(self, inp):
+                    return F.linear(inp.float(), self.weight.float()), None
+
+            class _TP4SharedPartial(torch.nn.Module):
+                def forward(self, inp):
+                    # Each of 4 ranks contributes 1/4 so AllReduce sums to `inp * shared_scale`.
+                    return (inp.float() * (shared_scale / 4.0)).to(inp.dtype)
+
+            cfg = SimpleNamespace(
+                num_hidden_layers=n_layers,
+                hidden_size=D,
+                moe_intermediate_size=I,
+                n_routed_experts=E,
+                num_experts_per_tok=k,
+                swiglu_limit=10.0,
+                routed_scaling_factor=1.5,
+                deepseek41_has_gguf_moe=True,
+                deepseek41_gguf_moe_layers=[0, 1],
+            )
+
+            rank_models = []
+            bytes_l0_total = 0
+            bytes_l1_total = 0
+            for rank in range(4):
+                layers_r = torch.nn.ModuleList()
+                for il in range(n_layers):
+                    gt = _DetGate(gate_w_by_l[il], gate_b_by_l[il])
+                    sh = _TP4SharedPartial()
+                    ex = Deepseek41GGUFExperts(
+                        num_experts=E,
+                        top_k=k,
+                        hidden_size=D,
+                        moe_intermediate_size=I,
+                        swiglu_limit=10.0,
+                        routed_scaling_factor=1.5,
+                        gate=gt,
+                        shared_experts=sh,
+                        reduce_results=False,
+                        tp_rank=rank,
+                        tp_size=4,
+                        prefix=f"model.layers.{il}.ffn.experts",
+                    )
+                    ffn = torch.nn.Module()
+                    ffn.gate = gt
+                    ffn.shared_experts = sh
+                    ffn.experts = ex
+                    lyr = torch.nn.Module()
+                    lyr.ffn = ffn
+                    layers_r.append(lyr)
+                inner = torch.nn.Module()
+                inner.layers = layers_r
+                lm = torch.nn.Module()
+                lm.model = inner
+                lm.config = cfg
+                lm.gguf_paths = [str(shard1), str(shard2)]
+
+                n_g, n_c = load_deepseek41_gguf_experts(lm, device="cpu", tp_rank=rank, tp_size=4, strict=True)
+                self.assertEqual((n_g, n_c), (2, 0))
+                ex0 = lm.model.layers[0].ffn.experts
+                ex1 = lm.model.layers[1].ffn.experts
+                # Layer 0 has mixed gate/up quant types -> SplitGGUFGateUp
+                self.assertIsInstance(ex0.gguf_gate_up, SplitGGUFGateUp)
+                self.assertEqual(ex0.gguf_gate_up.gate.qtype_name, "IQ1_S")
+                self.assertEqual(ex0.gguf_gate_up.up.qtype_name, "IQ1_M")
+                self.assertEqual(ex0.gguf_down.qtype_name, "IQ2_XXS")
+                # Layer 1 has matching gate/up quant types -> single fused GGUF3DExpertStage!
+                self.assertIsInstance(ex1.gguf_gate_up, GGUF3DExpertStage)
+                self.assertEqual(ex1.gguf_gate_up.qtype_name, "IQ2_XS")
+                self.assertEqual(ex1.gguf_gate_up.rows, 2 * I)
+                self.assertEqual(ex1.gguf_down.qtype_name, "IQ2_S")
+                self.assertEqual((ex0.expert_start, ex0.expert_end, ex0.num_local_experts), (rank * 2, rank * 2 + 2, 2))
+                self.assertEqual((ex1.expert_start, ex1.expert_end, ex1.num_local_experts), (rank * 2, rank * 2 + 2, 2))
+                bytes_l0_total += ex0.local_expert_nbytes
+                bytes_l1_total += ex1.local_expert_nbytes
+                rank_models.append(lm)
+
+            # (a) Exact 1x byte ownership across 4 TP ranks (zero 4x replication!)
+            self.assertEqual(bytes_l0_total, exact_l0_bytes)
+            self.assertEqual(bytes_l1_total, exact_l1_bytes)
+
+            # (b) Exact numerical forward parity vs manual dequantized reference INCLUDING swiglu_limit=10.0!
+            # Use large input magnitude so gate/up activations exceed ±10.0 and clamping is actively exercised!
+            x_big = torch.randn((4, D), generator=torch.Generator().manual_seed(808), dtype=torch.bfloat16) * 8.0
+            for il, (g_raw, g_qt, u_raw, u_qt, d_raw, d_qt) in enumerate(
+                [
+                    (
+                        l0_gate,
+                        gguf.GGMLQuantizationType.IQ1_S,
+                        l0_up,
+                        gguf.GGMLQuantizationType.IQ1_M,
+                        l0_down,
+                        gguf.GGMLQuantizationType.IQ2_XXS,
+                    ),
+                    (
+                        l1_gate,
+                        gguf.GGMLQuantizationType.IQ2_XS,
+                        l1_up,
+                        gguf.GGMLQuantizationType.IQ2_XS,
+                        l1_down,
+                        gguf.GGMLQuantizationType.IQ2_S,
+                    ),
+                ]
+            ):
+                tp4_out = sum(
+                    m.model.layers[il].ffn.experts.forward_local_partial(x_big).float() for m in rank_models
+                )
+                # Manual reference from raw GGUF bytes
+                wg = torch.from_numpy(np.ascontiguousarray(gguf.quants.dequantize(g_raw, g_qt), dtype=np.float32)).reshape(E, I, D)
+                wu = torch.from_numpy(np.ascontiguousarray(gguf.quants.dequantize(u_raw, u_qt), dtype=np.float32)).reshape(E, I, D)
+                wd = torch.from_numpy(np.ascontiguousarray(gguf.quants.dequantize(d_raw, d_qt), dtype=np.float32)).reshape(E, D, I)
+                logits = F.linear(x_big.float(), gate_w_by_l[il].float())
+                scores = F.softplus(logits).sqrt()
+                topk_ids = (scores + gate_b_by_l[il]).topk(k, dim=-1).indices
+                topk_w = scores.gather(1, topk_ids)
+                topk_w = (topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-20)) * 1.5
+
+                ref_clamped = torch.zeros((4, D), dtype=torch.float32)
+                ref_unclamped = torch.zeros((4, D), dtype=torch.float32)
+                max_pre_act = 0.0
+                for ti in range(4):
+                    xf = x_big[ti : ti + 1].float()
+                    for si in range(k):
+                        ei = int(topk_ids[ti, si].item())
+                        g_val = xf @ wg[ei].t()
+                        u_val = xf @ wu[ei].t()
+                        max_pre_act = max(max_pre_act, float(g_val.abs().max().item()), float(u_val.abs().max().item()))
+                        act_c = clamped_swiglu(g_val, u_val, limit=10.0).to(torch.bfloat16).float()
+                        act_u = (F.silu(g_val) * u_val).to(torch.bfloat16).float()
+                        ref_clamped[ti] += topk_w[ti, si] * (act_c @ wd[ei].t()).squeeze(0)
+                        ref_unclamped[ti] += topk_w[ti, si] * (act_u @ wd[ei].t()).squeeze(0)
+                ref_clamped += x_big.float() * shared_scale
+                ref_unclamped += x_big.float() * shared_scale
+
+                # Ensure test actually triggered >10.0 clamping so unclamped bug would be caught!
+                self.assertGreater(max_pre_act, 15.0, f"Layer {il} test input did not trigger swiglu_limit=10.0!")
+                rel_clamped = float((tp4_out - ref_clamped).abs().max().item()) / max(
+                    float(ref_clamped.abs().max().item()), 1e-6
+                )
+                rel_unclamped = float((tp4_out - ref_unclamped).abs().max().item()) / max(
+                    float(ref_unclamped.abs().max().item()), 1e-6
+                )
+                self.assertLess(rel_clamped, 2e-2, f"Layer {il} TP=4 clamped parity failed: rel={rel_clamped}")
+                self.assertGreater(rel_unclamped, 0.25, f"Layer {il} failed to enforce swiglu_limit=10.0!")
+
+            # (c) Patched DeepseekV4MoE.forward delegates cleanly to Deepseek41GGUFExperts:
+            #     1x gate, 1x shared_experts, 1x all_reduce, 0 stock forward, get_expert_mapping == []!
+            counts = {"gate": 0, "shared": 0, "allreduce": 0, "stock": 0}
+
+            class _CntGate(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.weight = torch.nn.Parameter(gate_w_by_l[0].clone(), requires_grad=False)
+                    self.e_score_correction_bias = torch.nn.Parameter(gate_b_by_l[0].clone(), requires_grad=False)
+                    self.bias_vl = None
+
+                def forward(self, inp):
+                    counts["gate"] += 1
+                    return F.linear(inp.float(), self.weight.float()), None
+
+            class _CntShared(torch.nn.Module):
+                def forward(self, inp):
+                    counts["shared"] += 1
+                    return inp * 0.25
+
+            class _StubMoE(torch.nn.Module):
+                def forward(self, hidden_states, input_ids=None, mega_gate_metadata=None):
+                    counts["stock"] += 1
+                    raise AssertionError("Stock DeepseekV4MoE.forward must NOT run for Deepseek41GGUFExperts!")
+
+                def defer_finalize(self):
+                    raise AssertionError("Stock defer_finalize must NOT run for Deepseek41GGUFExperts!")
+
+                def defers_finalize(self, num_tokens: int) -> bool:
+                    return True
+
+            class _StubModel:
+                def __init__(self, ffn_layer):
+                    self.start_layer = 0
+                    self.end_layer = 1
+                    self.layers = [SimpleNamespace(ffn=ffn_layer)]
+
+                def get_expert_mapping(self):
+                    return [("should_not_be_returned",)]
+
+            stub_dist = types.ModuleType("vllm.distributed")
+
+            def _cnt_ar(t: torch.Tensor) -> torch.Tensor:
+                counts["allreduce"] += 1
+                return t
+
+            stub_dist.tensor_model_parallel_all_reduce = _cnt_ar
+            stub_dist.get_tensor_model_parallel_rank = lambda: 0
+            stub_dist.get_tensor_model_parallel_world_size = lambda: 4
+
+            stub_model_mod = types.ModuleType("vllm.models.deepseek_v41.nvidia.model")
+            stub_model_mod._make_deepseek_v4_weights_mapper = lambda ed, lsn="weight_scale_inv": SimpleNamespace(
+                orig_to_new_prefix={"layers.": "model.layers."},
+                orig_to_new_suffix={"head.weight": "lm_head.weight"},
+            )
+            stub_model_mod.DeepseekV4MoE = _StubMoE
+            stub_model_mod.DeepseekV4Model = _StubModel
+            stub_model_mod.DeepseekV41LLMForCausalLM = type(
+                "DeepseekV41LLMForCausalLM",
+                (),
+                {
+                    "packed_modules_mapping": {"gate_up_proj": ["w1", "w3"]},
+                    "__init__": lambda self, **kw: None,
+                    "load_weights": lambda self, w: set(),
+                },
+            )
+            stub_vl_mod = types.ModuleType("vllm.models.deepseek_v41.nvidia.vl_model")
+            stub_vl_mod._make_deepseek_v4_vl_weights_mapper = lambda ed, lsn: SimpleNamespace(
+                orig_to_new_prefix={"layers.": "language_model.model.layers."},
+                orig_to_new_suffix={"head.weight": "language_model.lm_head.weight"},
+            )
+            stub_vl_mod.DeepseekV41ForCausalLM = type("DeepseekV41ForCausalLM", (), {})
+
+            stub_pkg_vllm = types.ModuleType("vllm")
+            stub_pkg_models = types.ModuleType("vllm.models")
+            stub_pkg_ds41 = types.ModuleType("vllm.models.deepseek_v41")
+            stub_pkg_nv = types.ModuleType("vllm.models.deepseek_v41.nvidia")
+            stub_pkg_vllm.distributed = stub_dist
+            stub_pkg_vllm.models = stub_pkg_models
+            stub_pkg_models.deepseek_v41 = stub_pkg_ds41
+            stub_pkg_ds41.nvidia = stub_pkg_nv
+            stub_pkg_nv.model = stub_model_mod
+            stub_pkg_nv.vl_model = stub_vl_mod
+            mod_map = {
+                "vllm": stub_pkg_vllm,
+                "vllm.distributed": stub_dist,
+                "vllm.models": stub_pkg_models,
+                "vllm.models.deepseek_v41": stub_pkg_ds41,
+                "vllm.models.deepseek_v41.nvidia": stub_pkg_nv,
+                "vllm.models.deepseek_v41.nvidia.model": stub_model_mod,
+                "vllm.models.deepseek_v41.nvidia.vl_model": stub_vl_mod,
+            }
+            saved = {km: sys.modules.get(km) for km in mod_map}
+            try:
+                sys.modules.update(mod_map)
+                rp._patch_nvidia_models()
+                moe = object.__new__(_StubMoE)
+                torch.nn.Module.__init__(moe)
+                moe.gate = _CntGate()
+                moe.shared_experts = _CntShared()
+                moe.experts = Deepseek41GGUFExperts(
+                    num_experts=E,
+                    top_k=k,
+                    hidden_size=D,
+                    moe_intermediate_size=I,
+                    swiglu_limit=10.0,
+                    routed_scaling_factor=1.5,
+                    gate=moe.gate,
+                    shared_experts=moe.shared_experts,
+                    reduce_results=True,
+                    tp_rank=0,
+                    tp_size=4,
+                )
+                moe.experts.gguf_gate_up = rank_models[0].model.layers[0].ffn.experts.gguf_gate_up
+                moe.experts.gguf_down = rank_models[0].model.layers[0].ffn.experts.gguf_down
+
+                out_moe = moe(x_big[:2], input_ids=torch.tensor([1, 2]))
+                self.assertEqual(tuple(out_moe.shape), (2, D))
+                self.assertEqual(counts, {"gate": 1, "shared": 1, "allreduce": 1, "stock": 0})
+                self.assertFalse(moe.defers_finalize(2))
+                moe.defer_finalize()
+                stub_mdl = object.__new__(_StubModel)
+                stub_mdl.start_layer = 0
+                stub_mdl.end_layer = 1
+                stub_mdl.layers = [SimpleNamespace(ffn=moe)]
+                self.assertEqual(stub_mdl.get_expert_mapping(), [])
+            finally:
+                for km, old in saved.items():
+                    if old is None:
+                        sys.modules.pop(km, None)
+                    else:
+                        sys.modules[km] = old
+
+            # (d) Zero NaN/Inf on `ids < 0` even when a stage returns poisoned NaN/Inf on skipped rows!
+            clean_ex = rank_models[0].model.layers[0].ffn.experts
+            clean_partial = clean_ex.forward_local_partial(x_big)
+
+            class _PoisonedStage:
+                def __init__(self, inner_stage):
+                    self.inner = inner_stage
+
+                def run(self, x, ids, shared):
+                    res = self.inner.run(x, ids, shared=shared).clone()
+                    neg = (ids.reshape(-1) < 0)
+                    if bool(neg.any().item()):
+                        res[neg] = float("nan")
+                        neg_idx = torch.nonzero(neg, as_tuple=False).squeeze(-1)
+                        res[neg_idx[0]] = float("inf")
+                    return res
+
+            poison_ex = Deepseek41GGUFExperts(
+                num_experts=E,
+                top_k=k,
+                hidden_size=D,
+                moe_intermediate_size=I,
+                swiglu_limit=10.0,
+                routed_scaling_factor=1.5,
+                gate=clean_ex._gate_ref,
+                shared_experts=clean_ex._shared_ref,
+                reduce_results=False,
+                tp_rank=0,
+                tp_size=4,
+            )
+            poison_ex.gguf_gate_up = _PoisonedStage(clean_ex.gguf_gate_up)
+            poison_ex.gguf_down = _PoisonedStage(clean_ex.gguf_down)
+            poison_partial = poison_ex.forward_local_partial(x_big)
+            self.assertTrue(bool(torch.isfinite(poison_partial).all()), "NaN/Inf leaked from ids < 0 slots!")
+            self.assertTrue(torch.equal(poison_partial, clean_partial))
+
+            # Verify GGUF3DExpertStage.run CUDA path pre-zeros `out` when `allow_negative_ids=True`
+            # and passes exact args to `iq_cuda.run_iq_moe_cuda`!
+            stage_cuda_test = GGUF3DExpertStage(
+                int(gguf.GGMLQuantizationType.IQ1_S),
+                torch.from_numpy(l0_gate[:2]),
+                I,
+                D,
+                device="cpu",
+                allow_negative_ids=True,
+            )
+            captured_cuda_calls: list[dict] = []
+            orig_run_iq = iq_cuda.run_iq_moe_cuda
+
+            def _fake_run_iq_moe_cuda(x, w, ids, qt, rows, cols, shared, out=None):
+                captured_cuda_calls.append(
+                    {
+                        "qt": qt,
+                        "rows": rows,
+                        "cols": cols,
+                        "shared": shared,
+                        "out_is_zero": out is not None and bool((out == 0).all().item()),
+                        "out_shape": tuple(out.shape) if out is not None else None,
+                    }
+                )
+                return out if out is not None else torch.zeros((ids.numel(), rows), dtype=torch.float32)
+
+            class _FakeCudaTensor(torch.Tensor):
+                @property
+                def is_cuda(self):
+                    return True
+
+            try:
+                iq_cuda.run_iq_moe_cuda = _fake_run_iq_moe_cuda
+                stage_cuda_test._can_iq_cuda = True
+                stage_cuda_test.data = stage_cuda_test.data.as_subclass(_FakeCudaTensor)
+                x_fake_cuda = x_big[:2].as_subclass(_FakeCudaTensor)
+                ids_neg = torch.tensor([[0, -1], [-1, 1]], dtype=torch.long)
+                out_c = stage_cuda_test.run(x_fake_cuda, ids_neg, shared=True)
+                self.assertEqual(len(captured_cuda_calls), 1)
+                self.assertEqual(captured_cuda_calls[0]["qt"], int(gguf.GGMLQuantizationType.IQ1_S))
+                self.assertEqual(captured_cuda_calls[0]["rows"], I)
+                self.assertEqual(captured_cuda_calls[0]["cols"], D)
+                self.assertTrue(captured_cuda_calls[0]["shared"])
+                self.assertTrue(captured_cuda_calls[0]["out_is_zero"])
+                self.assertEqual(captured_cuda_calls[0]["out_shape"], (4, I))
+                self.assertTrue(bool(torch.isfinite(out_c).all()))
+            finally:
+                iq_cuda.run_iq_moe_cuda = orig_run_iq
+
+    # ------------------------------------------------------------------
+    # 16. Unsloth UD-IQ1_* hardening: missing deepseek41.vocab_size, native shard-5 Engram
+    #     (no env var), quantized token_embd -> CPU BF16, & QK_K=256 ffn_down_shexp TP=4 fallback
+    # ------------------------------------------------------------------
+    def test_unsloth_ud_iq1_hardening_missing_vocab_native_shard5_quant_embed_and_shexp_tp4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Use D=512, I=512 so Q6_K (QK_K=256) is valid globally (512 % 256 == 0)
+            # while under TP=4 `ffn_down_shexp` has `512 // 4 = 128`, `128 % 256 != 0`!
+            D, I, V, E, top_k, n_layers = 512, 512, 32, 4, 2, 2
+            compress_ratios = [0, 4]
+            kv_sources = [1]
+            idx_sources = [1]
+            engram_layers = [1]
+            engram_head_dim = 32
+            n_cols = 6
+            primes_flat = [11, 13, 17, 19, 23, 29]
+            offs_flat = []
+            acc = 0
+            for p_val in primes_flat:
+                offs_flat.append(acc)
+                acc += p_val
+            total_engram_rows = acc
+            mults_flat = [11, 23, 37, 53]
+            token_map = list(range(V))
+
+            shard1 = tmp / "DeepSeek-V4.1-UD-IQ1_S-00001-of-00003.gguf"
+            shard2 = tmp / "DeepSeek-V4.1-UD-IQ1_S-00002-of-00003.gguf"
+            shard3 = tmp / "DeepSeek-V4.1-UD-IQ1_S-00003-of-00003.gguf"
+            ext_engram = tmp / "external-engram-IQ4_NL.gguf"
+            rng = torch.Generator().manual_seed(919)
+
+            # Shard 1: OMITS `deepseek41.vocab_size` (like Unsloth!), quantizes `token_embd.weight` to Q8_0,
+            # and quantizes `ffn_{gate,up,down}_shexp.weight` to Q6_K (QK_K=256)!
+            w1 = gguf.GGUFWriter(str(shard1), "deepseek41")
+            _write_ds41_common_kv(
+                w1,
+                num_layers=n_layers,
+                hidden_size=D,
+                moe_inter=I,
+                vocab_size=V,
+                n_experts=E,
+                top_k=top_k,
+                compress_ratios=compress_ratios,
+                kv_sources=kv_sources,
+                index_sources=idx_sources,
+                engram_layers=engram_layers,
+                engram_head_dim=engram_head_dim,
+                engram_primes_flat=primes_flat,
+                engram_offsets_flat=offs_flat,
+                engram_multipliers_flat=mults_flat,
+                engram_token_map=token_map,
+            )
+            # Remove `deepseek41.vocab_size` to mirror Unsloth UD-IQ1_S metadata!
+            w1.kv_data[0].pop("deepseek41.vocab_size", None)
+            embed_f32 = torch.randn((V, D), generator=rng) * 0.05
+            embed_q8 = gguf.quants.quantize(embed_f32.numpy(), gguf.GGMLQuantizationType.Q8_0)
+            w1.add_tensor("token_embd.weight", embed_q8, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+
+            def _add_unsloth_layer(writer: gguf.GGUFWriter, il: int) -> None:
+                p = f"blk.{il}."
+                _add_f32(writer, p + "attn_norm.weight", torch.ones(D))
+                _add_f32(writer, p + "attn_sinks.weight", torch.zeros(4))
+                _add_quant(writer, p + "attn_q_a.weight", torch.randn((32, D), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q8_0)
+                _add_f32(writer, p + "attn_q_a_norm.weight", torch.ones(32))
+                _add_quant(writer, p + "attn_q_b.weight", torch.randn((128, 32), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q8_0)
+                _add_quant(writer, p + "attn_kv.weight", torch.randn((32, D), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q8_0)
+                _add_f32(writer, p + "attn_kv_a_norm.weight", torch.ones(32))
+                _add_quant(writer, p + "attn_output_a.weight", torch.randn((64, 128), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q8_0)
+                _add_quant(writer, p + "attn_output_b.weight", torch.randn((D, 64), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q8_0)
+                for hc_name in ("hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale"):
+                    shp = (6, 4) if hc_name.endswith("base") else ((4, D) if hc_name.endswith("fn") else (3,))
+                    _add_f32(writer, p + hc_name + ".weight", torch.ones(shp))
+                _add_f32(writer, p + "ffn_norm.weight", torch.ones(D))
+                _add_f32(writer, p + "ffn_gate_inp.weight", torch.randn((E, D), generator=rng) * 0.05)
+                _add_f32(writer, p + "exp_probs_b.bias", torch.zeros(E))
+                # Shared experts in Q6_K (QK_K=256!)
+                _add_quant(writer, p + "ffn_gate_shexp.weight", torch.randn((I, D), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q6_K)
+                _add_quant(writer, p + "ffn_up_shexp.weight", torch.randn((I, D), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q6_K)
+                _add_quant(writer, p + "ffn_down_shexp.weight", torch.randn((D, I), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q6_K)
+                # Routed 3D experts
+                _add_quant(writer, p + "ffn_gate_exps.weight", torch.randn((E, I, D), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q8_0)
+                _add_quant(writer, p + "ffn_up_exps.weight", torch.randn((E, I, D), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q8_0)
+                _add_quant(writer, p + "ffn_down_exps.weight", torch.randn((E, D, I), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q8_0)
+                if il in kv_sources:
+                    _add_f32(writer, p + "attn_compressor_kv.weight", torch.randn((32, 32 * compress_ratios[il]), generator=rng) * 0.02)
+                    _add_f32(writer, p + "attn_compressor_norm.weight", torch.ones(32))
+                    _add_f32(writer, p + "attn_compressor_gate.weight", torch.randn((compress_ratios[il], 32), generator=rng) * 0.02)
+                    _add_f32(writer, p + "indexer.attn_k.weight", torch.randn((16, D), generator=rng) * 0.02)
+                    _add_f32(writer, p + "indexer.k_norm.weight", torch.ones(16))
+                if il in idx_sources:
+                    _add_quant(writer, p + "indexer.attn_q_b.weight", torch.randn((64, 32), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q8_0)
+                    _add_f32(writer, p + "indexer.proj.weight", torch.randn((4, D), generator=rng) * 0.02)
+                if il in engram_layers:
+                    _add_quant(writer, p + "engram_kv.weight", torch.randn((5 * D, engram_head_dim * n_cols), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q8_0)
+                    _add_f32(writer, p + "engram_gate.weight", torch.ones(D))
+
+            _add_unsloth_layer(w1, 0)
+            w1.write_header_to_file()
+            w1.write_kv_data_to_file()
+            w1.write_tensors_to_file()
+            w1.close()
+
+            w2 = gguf.GGUFWriter(str(shard2), "deepseek41")
+            _add_unsloth_layer(w2, 1)
+            _add_f32(w2, "output_norm.weight", torch.ones(D))
+            _add_quant(w2, "output.weight", torch.randn((V, D), generator=rng) * 0.02, gguf.GGMLQuantizationType.Q6_K)
+            w2.write_header_to_file()
+            w2.write_kv_data_to_file()
+            w2.write_tensors_to_file()
+            w2.close()
+
+            # Shard 3: native shard-5-style `per_layer_token_embd.weight` (`IQ4_NL`)
+            iq4_native = _pack_synthetic_iq4_nl(total_engram_rows, engram_head_dim, seed=313)
+            w3 = gguf.GGUFWriter(str(shard3), "deepseek41")
+            w3.add_tensor("per_layer_token_embd.weight", iq4_native, raw_dtype=gguf.GGMLQuantizationType.IQ4_NL)
+            w3.write_header_to_file()
+            w3.write_kv_data_to_file()
+            w3.write_tensors_to_file()
+            w3.close()
+
+            # External sidecar Engram file to confirm override works too
+            iq4_ext = _pack_synthetic_iq4_nl(total_engram_rows, engram_head_dim, seed=414)
+            we = gguf.GGUFWriter(str(ext_engram), "deepseek41")
+            we.add_tensor("per_layer_token_embd.weight", iq4_ext, raw_dtype=gguf.GGMLQuantizationType.IQ4_NL)
+            we.write_header_to_file()
+            we.write_kv_data_to_file()
+            we.write_tensors_to_file()
+            we.close()
+
+            old_env = os.environ.pop("KAILLM_DEEPSEEK41_ENGRAM", None)
+            old_ple = os.environ.pop("KAILLM_QWEN4_PLE", None)
+            try:
+                # 16a. Native shard-5 Engram discovery (NO env var) + missing deepseek41.vocab_size!
+                meta_dir = ds41_meta.prepare_deepseek41_metadata(shard1, cache_dir=tmp / "cache_native")
+                self.assertIsNotNone(meta_dir)
+                cfg_dict = json.loads((meta_dir / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg_dict["vocab_size"], V)
+
+                # TP=4: triggers Q6_K `ffn_down_shexp` dequant fallback (`512 // 4 = 128 % 256 != 0`)
+                hf_cfg_tp4 = SimpleNamespace(**cfg_dict)
+                mcfg_tp4 = SimpleNamespace(hf_config=hf_cfg_tp4, tensor_parallel_size=4)
+                adp_tp4 = Deepseek41GGUFAdapter(hf_cfg_tp4)
+                spec_tp4 = adp_tp4.prepare_loading(shard1, mcfg_tp4)
+
+                # Native shard 3 mounted as 0 B VRAM Engram and excluded from active_shards!
+                self.assertEqual(hf_cfg_tp4.deepseek41_engram_table["path"], str(shard3))
+                self.assertEqual(spec_tp4.weights_source, [str(shard1), str(shard2)])
+                self.assertNotIn(str(shard3), spec_tp4.weights_source)
+                self.assertTrue(hf_cfg_tp4.deepseek41_has_gguf_moe)
+                self.assertEqual(hf_cfg_tp4.deepseek41_gguf_moe_layers, [0, 1])
+
+                # `ffn_down_shexp` marked unquantized & dequantized under TP=4, while `gate/up` stay quantized!
+                for il in range(n_layers):
+                    self.assertIn(f"layers.{il}.ffn.shared_experts.w2", spec_tp4.unquantized_modules)
+                    self.assertIn(f"blk.{il}.ffn_down_shexp.weight", adp_tp4.dequant_names)
+                    self.assertNotIn(f"blk.{il}.ffn_down_shexp.weight", spec_tp4.gguf_to_hf_name_map)
+                    self.assertIn(f"blk.{il}.ffn_gate_shexp.weight", spec_tp4.gguf_to_hf_name_map)
+                    self.assertIn(f"blk.{il}.ffn_up_shexp.weight", spec_tp4.gguf_to_hf_name_map)
+
+                emitted_tp4 = dict(adp_tp4.prepare_weights(mcfg_tp4))
+                # Quantized Q8_0 token_embd -> exact CPU BF16 `embed.weight`!
+                self.assertIn("embed.weight", emitted_tp4)
+                self.assertEqual(emitted_tp4["embed.weight"].dtype, torch.bfloat16)
+                expected_emb_bf16 = torch.from_numpy(
+                    np.ascontiguousarray(
+                        gguf.quants.dequantize(embed_q8, gguf.GGMLQuantizationType.Q8_0), dtype=np.float32
+                    ).reshape(V, D)
+                ).to(torch.bfloat16)
+                self.assertTrue(torch.equal(emitted_tp4["embed.weight"], expected_emb_bf16))
+                # `shared_experts.w2` emitted as dense `.weight` (NOT `.qweight`); `w1`/`w3` stay `.qweight`!
+                for il in range(n_layers):
+                    self.assertIn(f"layers.{il}.ffn.shared_experts.w2.weight", emitted_tp4)
+                    self.assertNotIn(f"layers.{il}.ffn.shared_experts.w2.qweight", emitted_tp4)
+                    self.assertIn(f"layers.{il}.ffn.shared_experts.w1.qweight", emitted_tp4)
+                    self.assertIn(f"layers.{il}.ffn.shared_experts.w3.qweight", emitted_tp4)
+                # 3D experts excluded from weight iterator (loaded directly off memmap by Deepseek41GGUFExperts)
+                self.assertFalse(any(".ffn.experts." in k for k in emitted_tp4))
+
+                # 16b. Under TP=1 (`512 % 256 == 0`), `ffn_down_shexp` stays quantized (zero unnecessary dequant)!
+                hf_cfg_tp1 = SimpleNamespace(**cfg_dict)
+                mcfg_tp1 = SimpleNamespace(hf_config=hf_cfg_tp1, tensor_parallel_size=1)
+                adp_tp1 = Deepseek41GGUFAdapter(hf_cfg_tp1)
+                spec_tp1 = adp_tp1.prepare_loading(shard1, mcfg_tp1)
+                for il in range(n_layers):
+                    self.assertNotIn(f"layers.{il}.ffn.shared_experts.w2", spec_tp1.unquantized_modules)
+                    self.assertIn(f"blk.{il}.ffn_down_shexp.weight", spec_tp1.gguf_to_hf_name_map)
+
+                # 16c. External sidecar override (`KAILLM_DEEPSEEK41_ENGRAM`) cleanly replaces native shard 3!
+                os.environ["KAILLM_DEEPSEEK41_ENGRAM"] = str(ext_engram)
+                hf_cfg_ext = SimpleNamespace(**cfg_dict)
+                adp_ext = Deepseek41GGUFAdapter(hf_cfg_ext)
+                spec_ext = adp_ext.prepare_loading(shard1, SimpleNamespace(hf_config=hf_cfg_ext, tensor_parallel_size=4))
+                self.assertEqual(hf_cfg_ext.deepseek41_engram_table["path"], str(ext_engram))
+                self.assertEqual(spec_ext.weights_source, [str(shard1), str(shard2)])
+            finally:
+                if old_env is None:
+                    os.environ.pop("KAILLM_DEEPSEEK41_ENGRAM", None)
+                else:
+                    os.environ["KAILLM_DEEPSEEK41_ENGRAM"] = old_env
+                if old_ple is not None:
+                    os.environ["KAILLM_QWEN4_PLE"] = old_ple
 
 
 if __name__ == "__main__":

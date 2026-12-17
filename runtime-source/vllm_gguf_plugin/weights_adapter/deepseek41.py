@@ -19,6 +19,7 @@ Supports:
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,7 @@ from ..deepseek41.engram import (
     Deepseek41EngramHashLayout,
     install_deepseek41_host_engram,
 )
-from ..deepseek41.moe import load_deepseek41_itq_and_comp
+from ..deepseek41.moe import load_deepseek41_gguf_experts, load_deepseek41_itq_and_comp
 from ..deepseek41_metadata import (
     deepseek41_config_dict,
     resolve_deepseek41_shards,
@@ -149,6 +150,34 @@ _QUANTIZED_TARGET_SUFFIXES = (
 )
 
 _QUANT_OK = frozenset(("head.weight",))
+_ROW_PARALLEL_QUANT_SUFFIXES = (
+    ".ffn.shared_experts.w2.weight",
+    ".attn.wo_b.weight",
+)
+
+
+def _infer_tp_size(model_config: Any) -> int:
+    pcfg = getattr(model_config, "parallel_config", None)
+    if pcfg is not None and getattr(pcfg, "tensor_parallel_size", None) is not None:
+        return max(1, int(pcfg.tensor_parallel_size))
+    tp = getattr(model_config, "tensor_parallel_size", None)
+    if tp is not None:
+        return max(1, int(tp))
+    try:
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        return max(1, int(get_tensor_model_parallel_world_size()))
+    except Exception:
+        pass
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vcfg = get_current_vllm_config_or_none()
+        if vcfg is not None and getattr(vcfg, "parallel_config", None) is not None:
+            return max(1, int(vcfg.parallel_config.tensor_parallel_size))
+    except Exception:
+        pass
+    return 1
 
 
 def takes_quantized(target: str) -> bool:
@@ -172,6 +201,8 @@ def _tensor_nbytes(shape: tuple[int, ...], qtype: gguf.GGMLQuantizationType) -> 
 
 def iter_dequantized(paths: list[str], names: dict[str, str]):
     """Dequantize small or BMM/unquantized GGUF tensors on CPU into dense float32."""
+    if not names:
+        return
     import numpy as np
     from gguf.quants import dequantize
 
@@ -183,6 +214,67 @@ def iter_dequantized(paths: list[str], names: dict[str, str]):
                     arr = dequantize(t.data, t.tensor_type).astype(np.float32, copy=False)
                     shape = tuple(reversed([int(x) for x in t.shape]))
                     yield names[t.name], torch.from_numpy(np.ascontiguousarray(arr).reshape(shape))
+        finally:
+            _evict_gguf_reader_pages(reader, str(path))
+            del reader
+
+
+def iter_dequantized_bf16(
+    paths: list[str],
+    names: dict[str, str],
+    *,
+    row_chunk: int = 4096,
+):
+    """Dequantize or cast non-BF16 CPU-pinned GGUF tensors (e.g. quantized `token_embd.weight`)
+    in bounded row chunks straight into contiguous CPU `torch.bfloat16`.
+    """
+    if not names:
+        return
+    import numpy as np
+    from gguf.quants import dequantize
+
+    for path in paths:
+        reader = gguf.GGUFReader(str(path))
+        try:
+            for t in reader.tensors:
+                if t.name not in names:
+                    continue
+                target = names[t.name]
+                shape = tuple(reversed([int(x) for x in t.shape]))
+                qtype = t.tensor_type
+                if qtype.name == "BF16":
+                    raw_u16 = np.array(t.data.view(np.uint8), copy=True).view(np.uint16)
+                    if getattr(reader, "byte_order", "I") == "S":
+                        raw_u16 = raw_u16.byteswap()
+                    yield target, torch.from_numpy(np.ascontiguousarray(raw_u16)).view(torch.bfloat16).reshape(shape)
+                    continue
+                if qtype.name in SCALAR_GGUF_TYPES:
+                    arr = np.array(t.data, copy=True)
+                    yield target, torch.from_numpy(arr).reshape(shape).to(dtype=torch.bfloat16).contiguous()
+                    continue
+                if len(shape) == 2:
+                    rows, cols = shape
+                    block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+                    row_bytes = (cols // block_size) * type_size
+                    data_2d = t.data.view(np.uint8).reshape(rows, row_bytes)
+                    out = torch.empty((rows, cols), dtype=torch.bfloat16, device="cpu")
+                    step = max(1, int(row_chunk))
+                    for r0 in range(0, rows, step):
+                        r1 = min(rows, r0 + step)
+                        chunk_f32 = dequantize(np.ascontiguousarray(data_2d[r0:r1]), qtype).astype(
+                            np.float32, copy=False
+                        )
+                        out[r0:r1].copy_(
+                            torch.from_numpy(np.ascontiguousarray(chunk_f32).reshape(r1 - r0, cols)).to(
+                                torch.bfloat16
+                            )
+                        )
+                    yield target, out
+                else:
+                    arr = dequantize(t.data, qtype).astype(np.float32, copy=False)
+                    yield target, torch.from_numpy(np.ascontiguousarray(arr).reshape(shape)).to(
+                        dtype=torch.bfloat16
+                    ).contiguous()
         finally:
             _evict_gguf_reader_pages(reader, str(path))
             del reader
@@ -459,8 +551,23 @@ class Deepseek41GGUFAdapter(BaseGGUFWeightsAdapter):
             )
         text_config.tie_word_embeddings = config_dict["tie_word_embeddings"]
 
-        # Validate CPU-pinned BF16 `token_embd.weight` and compute exact GPU/CPU/host placement.
-        placement_info = plan_deepseek41_placement(tensor_meta, require_bf16_token_embd=True)
+        # Validate CPU-pinned `token_embd.weight` and compute exact GPU/CPU/host placement.
+        # Fast-path keeps untouched BF16 zero-dequant; if an Unsloth GGUF quantized `token_embd.weight`,
+        # dequantize to CPU-pinned BF16 on load unless `KAILLM_DEEPSEEK41_STRICT_BF16_EMBED=1`.
+        strict_bf16_embed = os.environ.get("KAILLM_DEEPSEEK41_STRICT_BF16_EMBED", "0") == "1"
+        placement_info = plan_deepseek41_placement(
+            tensor_meta, require_bf16_token_embd=strict_bf16_embed
+        )
+        self._dequant_bf16_names: dict[str, str] = {}
+        token_embd_meta = tensor_meta.get(TOKEN_EMBD_NAME)
+        if token_embd_meta is not None and token_embd_meta["tensor_type"].name != "BF16":
+            logger.warning(
+                "DeepSeek-V4.1 %s is %s (non-BF16); dequantizing to CPU-pinned BF16 on load "
+                "(0 B GPU VRAM). Set KAILLM_DEEPSEEK41_STRICT_BF16_EMBED=1 to enforce strict BF16.",
+                TOKEN_EMBD_NAME,
+                token_embd_meta["tensor_type"].name,
+            )
+            self._dequant_bf16_names[TOKEN_EMBD_NAME] = GLOBAL[TOKEN_EMBD_NAME]
         placement_summary = {
             "gpu_vram_bytes": placement_info["gpu_vram_bytes"],
             "cpu_pinned_embed_bytes": placement_info["cpu_pinned_embed_bytes"],
@@ -498,14 +605,24 @@ class Deepseek41GGUFAdapter(BaseGGUFWeightsAdapter):
             if engram_layout is not None:
                 cfg_obj.deepseek41_engram_layout = engram_layout
 
-        # Record Chimachima `itq-moe` layers and optional BF16 MoE compensators.
+        # Record Chimachima `itq-moe` layers, Dondon / Unsloth 3D GGML MoE layers, and BF16 compensators.
         itq_layers = sorted(_collect_itq_layers(set(itq_moe_descriptors), n_layers))
+        itq_layer_set = set(itq_layers)
+        dondon_layers = sorted(
+            il
+            for il in range(n_layers)
+            if il not in itq_layer_set
+            and all(f"blk.{il}.{suf}" in raw_names for suf in LAYER_DONDON_EXPERTS)
+        )
         comp_names = {n for n in raw_names if is_comp_tensor(n)}
         for cfg_obj in (hf_cfg, text_config):
             cfg_obj.deepseek41_has_itq_moe = bool(itq_layers)
             cfg_obj.deepseek41_itq_moe_layers = itq_layers
+            cfg_obj.deepseek41_has_gguf_moe = bool(dondon_layers)
+            cfg_obj.deepseek41_gguf_moe_layers = dondon_layers
             cfg_obj.deepseek41_has_comp = bool(comp_names)
         self.itq_moe_descriptors = itq_moe_descriptors
+        self.dondon_layers = dondon_layers
         self.comp_names = sorted(comp_names)
 
         mapping = deepseek41_name_map(
@@ -514,24 +631,63 @@ class Deepseek41GGUFAdapter(BaseGGUFWeightsAdapter):
             itq_moe_logical=set(itq_moe_descriptors),
             ignored_components=components,
         )
+        # 3D stacked GGML routed experts are loaded rank-locally off memmap by `Deepseek41GGUFExperts`
+        # (1× total VRAM, preserving full `moe_intermediate_size = 2304 = 9 * 256` per expert).
+        dondon_expert_keys = {
+            f"blk.{il}.{suf}" for il in dondon_layers for suf in LAYER_DONDON_EXPERTS
+        }
 
         # Build `unquantized_modules`:
         # - Always keep `model.embed_tokens` (CPU BF16) and every `layers.{il}.attn.wo_a`
         #   (read directly via `wo_a.weight` in `deep_gemm_fp8_o_proj` BMM!) unquantized.
         # - Mark any quantized-capable linear / `lm_head` whose GGUF tensor is scalar.
+        # - Mark any RowParallel quantized tensor (e.g. `ffn_down_shexp` with `QK_K=256` under TP=4
+        #   where `2304 // 4 = 576 % 256 != 0`) unquantized and dequantize it safely on CPU!
         unquantized: list[str] = ["model.embed_tokens"]
         for il in range(n_layers):
             unquantized.append(f"layers.{il}.attn.wo_a")
 
+        tp_size = _infer_tp_size(model_config)
+        forced_dequant_row_parallel: set[str] = set()
         target_to_qtype: dict[str, str] = {}
         for g_name, target in mapping.items():
-            qtype_name = tensor_meta[g_name]["tensor_type"].name
+            if g_name in dondon_expert_keys:
+                continue
+            qtype = tensor_meta[g_name]["tensor_type"]
+            qtype_name = qtype.name
             target_to_qtype[target] = qtype_name
             if qtype_name in SCALAR_GGUF_TYPES and takes_quantized(target):
                 if target == "head.weight":
                     unquantized.append("lm_head")
                 elif target.endswith(".weight"):
                     unquantized.append(target.rsplit(".", 1)[0])
+            elif (
+                tp_size > 1
+                and qtype_name not in SCALAR_GGUF_TYPES
+                and target.endswith(_ROW_PARALLEL_QUANT_SUFFIXES)
+            ):
+                block_size, _ = gguf.GGML_QUANT_SIZES[qtype]
+                in_cols = int(tensor_meta[g_name]["shape"][0])
+                if in_cols % tp_size != 0 or (in_cols // tp_size) % block_size != 0:
+                    forced_dequant_row_parallel.add(g_name)
+                    unquantized.append(target.rsplit(".", 1)[0])
+
+        if forced_dequant_row_parallel:
+            first_g = sorted(forced_dequant_row_parallel)[0]
+            first_qt = tensor_meta[first_g]["tensor_type"]
+            first_bs, _ = gguf.GGML_QUANT_SIZES[first_qt]
+            first_cols = int(tensor_meta[first_g]["shape"][0])
+            logger.info(
+                "DeepSeek-V4.1 TP=%d: dequantizing %d RowParallel tensor(s) whose per-rank cols "
+                "are not divisible by GGML block_size (e.g. %s %s: cols=%d -> %d %% %d != 0)",
+                tp_size,
+                len(forced_dequant_row_parallel),
+                first_g,
+                first_qt.name,
+                first_cols,
+                first_cols // tp_size,
+                first_bs,
+            )
 
         # Detect mixed scalar+quantized fused shards (`fused_wqa_wkv`, `shared_experts.gate_up_proj`).
         mixed_scalar_fused: set[str] = set()
@@ -554,13 +710,17 @@ class Deepseek41GGUFAdapter(BaseGGUFWeightsAdapter):
         self.dequant_names = {
             g_name: target
             for g_name, target in mapping.items()
-            if not takes_quantized(target)
+            if g_name not in dondon_expert_keys
+            and g_name not in self._dequant_bf16_names
+            and (not takes_quantized(target) or g_name in forced_dequant_row_parallel)
             and tensor_meta[g_name]["tensor_type"].name not in SCALAR_GGUF_TYPES
         }
         direct = {
             g_name: target
             for g_name, target in mapping.items()
-            if g_name not in self.dequant_names
+            if g_name not in dondon_expert_keys
+            and g_name not in self._dequant_bf16_names
+            and g_name not in self.dequant_names
         }
         self._model_has_bias_vl = int(getattr(text_config, "vision_n_layers", 0) or 0) > 0
 
@@ -599,8 +759,9 @@ class Deepseek41GGUFAdapter(BaseGGUFWeightsAdapter):
         self._model_has_bias_vl = _model_has_bias_vl_param(model)
 
         # 4. Attach rank-local TP-sharded ITQ-MoE stages & compensators onto `.ffn` (no 4× duplication).
-        if getattr(text_cfg, "deepseek41_has_itq_moe", False) or getattr(
-            text_cfg, "deepseek41_has_comp", False
+        if getattr(text_cfg, "deepseek41_has_itq_moe", False) or (
+            getattr(text_cfg, "deepseek41_has_comp", False)
+            and not getattr(text_cfg, "deepseek41_has_gguf_moe", False)
         ):
             if not getattr(lm, "_kaillm_ds41_itq_loaded", False):
                 n_itq, n_comp = load_deepseek41_itq_and_comp(model, strict=True)
@@ -608,6 +769,17 @@ class Deepseek41GGUFAdapter(BaseGGUFWeightsAdapter):
                     "Attached DeepSeek-V4.1 rank-local ITQ-MoE extensions in prepare_model: "
                     "itq_layers=%d, compensators=%d",
                     n_itq,
+                    n_comp,
+                )
+
+        # 5. Attach rank-local TP-sharded 3D GGML experts (`UD-IQ1_*` / `dondon-120gb`) onto `.ffn`.
+        if getattr(text_cfg, "deepseek41_has_gguf_moe", False):
+            if not getattr(lm, "_kaillm_ds41_gguf_experts_loaded", False):
+                n_gguf, n_comp = load_deepseek41_gguf_experts(model, strict=True)
+                logger.info(
+                    "Attached DeepSeek-V4.1 rank-local 3D GGML experts in prepare_model: "
+                    "gguf_layers=%d, compensators=%d",
+                    n_gguf,
                     n_comp,
                 )
 
@@ -629,6 +801,10 @@ class Deepseek41GGUFAdapter(BaseGGUFWeightsAdapter):
 
     def prepare_weights(self, model_config: Any):
         del model_config
+        for name, tensor in iter_dequantized_bf16(
+            self.load_spec.weights_source, getattr(self, "_dequant_bf16_names", {})
+        ):
+            yield from self._emit_weight(name, tensor)
         for name, tensor in iter_dequantized(self.load_spec.weights_source, self.dequant_names):
             yield from self._emit_weight(name, tensor)
         for name, tensor in gguf_quant_weights_iterator_multi(

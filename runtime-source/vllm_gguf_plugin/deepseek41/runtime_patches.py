@@ -17,9 +17,11 @@ registration time:
    `Deepseek41GGUFHostEngramEmbedding` (sharing the `IQ4_NL` sidecar OS page cache across
    ranks and downgrading `FULL*` cudagraph mode to `PIECEWISE`/`NONE` for eager breaks).
 5. Replaces `DeepseekV4MoE.experts` with rank-local TP-sharded `Deepseek41ITQExperts` on
-   Chimachima `itq-moe` layers (owning `[e_start, e_end)` = `E // tp_size` experts per
-   rank — avoiding 4× expert replication across GPUs and skipping unused `FusedMoEFactory`
-   allocations!).
+   Chimachima `itq-moe` layers OR `Deepseek41GGUFExperts` on Dondon / Unsloth 3D GGML layers
+   (owning `[e_start, e_end)` = `E // tp_size` experts per rank — avoiding 4× expert
+   replication across GPUs, preserving full `moe_intermediate_size = 2304 = 9 * 256` for all
+   `QK_K=256` Blackwell CUDA kernels + `swiglu_limit=10.0`, and skipping unused
+   `FusedMoEFactory` allocations!).
 6. Guards `rope_quant_unsupported_reason` when `wo_a` has no `.weight`.
 7. Backports upstream vLLM `#59203` SM120 block-size fix (`[64]` instead of `[128]` on
    `is_device_capability_family(120)`) for `DeepseekV41IndexerBackend` and
@@ -44,7 +46,13 @@ from .engram import (
     Deepseek41HostEngramTable,
     _resolve_layer_engram_layout,
 )
-from .moe import Deepseek41ITQExperts, load_deepseek41_itq_and_comp
+from .moe import (
+    Deepseek41GGUFExperts,
+    Deepseek41ITQExperts,
+    _Deepseek41ShardedExpertsBase,
+    load_deepseek41_gguf_experts,
+    load_deepseek41_itq_and_comp,
+)
 
 try:
     from vllm.logger import init_logger
@@ -247,7 +255,7 @@ def _patch_nvidia_models() -> None:
         model_mod._make_deepseek_v4_weights_mapper = _make_mapper_with_head
         model_mod.DeepseekV41LLMForCausalLM.hf_to_vllm_mapper = _make_mapper_with_head("fp4")
 
-        # 2. Patch DeepseekV4MoE for rank-local TP-sharded Chimachima ITQ-MoE.
+        # 2. Patch DeepseekV4MoE for rank-local TP-sharded Chimachima ITQ-MoE AND 3D GGML experts.
         orig_moe_init = model_mod.DeepseekV4MoE.__init__
         orig_moe_forward = model_mod.DeepseekV4MoE.forward
         orig_defer_finalize = model_mod.DeepseekV4MoE.defer_finalize
@@ -265,16 +273,17 @@ def _patch_nvidia_models() -> None:
             config = vllm_config.model_config.hf_config
             text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
             use_itq = False
+            use_gguf_moe = False
             layer_idx = model_mod.extract_layer_index(prefix)
-            if (
-                _is_gguf_quant_config(quant_config)
-                and getattr(text_cfg, "deepseek41_has_itq_moe", False)
-                and layer_idx < int(text_cfg.num_hidden_layers)
-            ):
-                itq_layers = getattr(text_cfg, "deepseek41_itq_moe_layers", None)
-                use_itq = itq_layers is None or layer_idx in itq_layers
+            if _is_gguf_quant_config(quant_config) and layer_idx < int(text_cfg.num_hidden_layers):
+                if getattr(text_cfg, "deepseek41_has_itq_moe", False):
+                    itq_layers = getattr(text_cfg, "deepseek41_itq_moe_layers", None)
+                    use_itq = itq_layers is None or layer_idx in itq_layers
+                if not use_itq and getattr(text_cfg, "deepseek41_has_gguf_moe", False):
+                    gguf_layers = getattr(text_cfg, "deepseek41_gguf_moe_layers", None)
+                    use_gguf_moe = gguf_layers is None or layer_idx in gguf_layers
 
-            if not use_itq:
+            if not (use_itq or use_gguf_moe):
                 return orig_moe_init(
                     self,
                     vllm_config,
@@ -359,13 +368,14 @@ def _patch_nvidia_models() -> None:
                     swiglu_limit=self.swiglu_limit,
                     quant_config=quant_config,
                     reduce_results=False,
-                    # Deepseek41ITQExperts.forward already runs sp_all_gather before calling
+                    # Sharded experts forward already runs sp_all_gather before calling
                     # shared_experts (and reduces/reduce-scatters once), so keep TP sharding here.
                     is_sequence_parallel=False,
                     prefix=f"{prefix}.shared_experts",
                 )
 
-            self.experts = Deepseek41ITQExperts(
+            experts_cls = Deepseek41ITQExperts if use_itq else Deepseek41GGUFExperts
+            self.experts = experts_cls(
                 num_experts=self.n_routed_experts,
                 top_k=self.n_activated_experts,
                 hidden_size=self.hidden_size,
@@ -400,19 +410,19 @@ def _patch_nvidia_models() -> None:
             input_ids: torch.Tensor | None = None,
             mega_gate_metadata=None,
         ) -> torch.Tensor:
-            if isinstance(getattr(self, "experts", None), Deepseek41ITQExperts):
+            if isinstance(getattr(self, "experts", None), _Deepseek41ShardedExpertsBase):
                 return self.experts(hidden_states, input_ids=input_ids)
             return orig_moe_forward(self, hidden_states, input_ids, mega_gate_metadata)
 
         @wraps(orig_defer_finalize)
         def _defer_finalize(self) -> None:
-            if isinstance(getattr(self, "experts", None), Deepseek41ITQExperts):
+            if isinstance(getattr(self, "experts", None), _Deepseek41ShardedExpertsBase):
                 return
             return orig_defer_finalize(self)
 
         @wraps(orig_defers_finalize)
         def _defers_finalize(self, num_tokens: int) -> bool:
-            if isinstance(getattr(self, "experts", None), Deepseek41ITQExperts):
+            if isinstance(getattr(self, "experts", None), _Deepseek41ShardedExpertsBase):
                 return False
             return orig_defers_finalize(self, num_tokens)
 
@@ -466,7 +476,7 @@ def _patch_nvidia_models() -> None:
                 None,
             )
             if first_layer is not None and isinstance(
-                getattr(first_layer.ffn, "experts", None), Deepseek41ITQExperts
+                getattr(first_layer.ffn, "experts", None), _Deepseek41ShardedExpertsBase
             ):
                 return []
             return orig_get_expert_mapping(self)
@@ -509,13 +519,16 @@ def _patch_nvidia_models() -> None:
                         getattr(self, "_kaillm_vllm_config", None),
                         "CPU-pinned BF16 token_embd UVA unavailable",
                     )
-            # Idempotently attach rank-local ITQ-MoE stages if prepare_model did not run them yet.
+            # Idempotently attach rank-local ITQ-MoE / 3D GGML stages if prepare_model did not run them yet.
             cfg = self.config.get_text_config() if hasattr(self.config, "get_text_config") else self.config
             if (
                 not getattr(self, "_kaillm_ds41_itq_loaded", False)
                 and (
                     getattr(cfg, "deepseek41_has_itq_moe", False)
-                    or getattr(cfg, "deepseek41_has_comp", False)
+                    or (
+                        getattr(cfg, "deepseek41_has_comp", False)
+                        and not getattr(cfg, "deepseek41_has_gguf_moe", False)
+                    )
                 )
             ):
                 n_itq, n_comp = load_deepseek41_itq_and_comp(self, strict=True)
@@ -523,6 +536,17 @@ def _patch_nvidia_models() -> None:
                     "Loaded DeepSeek-V4.1 rank-local ITQ-MoE extensions in load_weights: "
                     "itq_layers=%d, compensators=%d",
                     n_itq,
+                    n_comp,
+                )
+            if (
+                not getattr(self, "_kaillm_ds41_gguf_experts_loaded", False)
+                and getattr(cfg, "deepseek41_has_gguf_moe", False)
+            ):
+                n_gguf, n_comp = load_deepseek41_gguf_experts(self, strict=True)
+                logger.info(
+                    "Loaded DeepSeek-V4.1 rank-local 3D GGML experts in load_weights: "
+                    "gguf_layers=%d, compensators=%d",
+                    n_gguf,
                     n_comp,
                 )
             return loaded
