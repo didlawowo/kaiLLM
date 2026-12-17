@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from vllm_gguf_plugin.qwen4 import qsa_fp4_kv
 
@@ -30,7 +31,7 @@ def test_roundtrip_relative_error_respects_module_bound() -> None:
     assert reconstructed.shape == kv.shape
     assert reconstructed.dtype == torch.bfloat16
 
-    error = qsa_fp4_kv.relative_error_mean(kv, reconstructed)
+    error = qsa_fp4_kv.relative_error_max(kv, reconstructed)
     assert 0.0 <= error <= qsa_fp4_kv.MAX_RELATIVE_ERROR
 
 
@@ -92,6 +93,13 @@ def test_bytes_per_token_matches_pack_output_sizes() -> None:
     assert qsa_fp4_kv.bytes_per_token(num_heads, head_dim) == format_bytes
 
 
+def test_bytes_per_token_matches_described_format_for_one_block() -> None:
+    # Format décrit, sans calcul de test :
+    # - une tête, 32 éléments K et 32 éléments V = 64 valeurs 4 bits = 32 octets ;
+    # - une échelle K et une échelle V = 2 octets.
+    assert qsa_fp4_kv.bytes_per_token(1, qsa_fp4_kv.BLOCK_SIZE) == 34
+
+
 def test_tokens_in_gib_is_exact_floor_capacity() -> None:
     num_heads = 4
     head_dim = 64
@@ -145,3 +153,35 @@ def test_pack_refuses_unexpected_dtype() -> None:
 
     message = str(exc_info.value)
     assert "torch.bfloat16" in message
+
+
+def test_unpack_refuses_inconsistent_scale_count() -> None:
+    kv = torch.zeros(
+        (1, 2, 1, qsa_fp4_kv.BLOCK_SIZE),
+        dtype=torch.bfloat16,
+    )
+
+    packed, scales = qsa_fp4_kv.pack(kv)
+    bad_scales = scales[..., :0]
+
+    with pytest.raises(ValueError) as exc_info:
+        qsa_fp4_kv.unpack(packed, bad_scales)
+
+    message = str(exc_info.value)
+    assert "échelle fp8-e4m3 par bloc de 32 éléments" in message
+
+
+def test_unpack_refuses_non_cpu_packed() -> None:
+    kv = torch.zeros(
+        (1, 2, 1, qsa_fp4_kv.BLOCK_SIZE),
+        dtype=torch.bfloat16,
+    )
+
+    packed, scales = qsa_fp4_kv.pack(kv)
+
+    with pytest.raises(ValueError) as exc_info:
+        qsa_fp4_kv.unpack(packed.to("meta"), scales)
+
+    message = str(exc_info.value)
+    assert "CPU" in message
+>>>>>>> REMPLACE

@@ -48,6 +48,11 @@ E2M1_UPPER_THRESHOLDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 # ancien ; le format décrit reste fp8-e4m3 quand le dtype est disponible.
 SCALE_DTYPE = getattr(torch, "float8_e4m3fn", torch.float32)
 
+# Plus petit sous-normal positif du format fp8-e4m3. Cette constante vient du
+# format décrit, pas d'un calcul de test.
+FP8_E4M3_MIN_SUBNORMAL = 2.0 ** -9
+FP8_E4M3_MAX = 448.0
+
 
 def _check_head_dim(head_dim: int) -> None:
     if head_dim % BLOCK_SIZE != 0:
@@ -59,7 +64,7 @@ def _check_head_dim(head_dim: int) -> None:
 
 
 def _check_kv_shape(kv_bf16: torch.Tensor) -> Tuple[int, int]:
-    if kv_bf16.ndim < 4:
+    if kv_bf16.ndim < 3:
         raise ValueError(
             "forme attendue (..., 2, têtes, tête_dim) ; "
             "empiler K et V sur la dimension -3 avant pack"
@@ -87,7 +92,7 @@ def _check_dtype(kv_bf16: torch.Tensor) -> None:
 def _encode_e2m1(values: torch.Tensor) -> torch.Tensor:
     """Encode des flottants en nibbles e2m1.
 
-    Les nibbles sont des uint8 : bit 7 signe, bits 0..2 valeur absolue.
+    Les nibbles sont des uint8 : bit 3 signe, bits 0..2 valeur absolue.
     """
     sign = values < 0
     abs_values = torch.abs(values)
@@ -95,20 +100,25 @@ def _encode_e2m1(values: torch.Tensor) -> torch.Tensor:
 
     code = torch.zeros_like(abs_values, dtype=torch.uint8)
     for threshold, code_value in zip(E2M1_UPPER_THRESHOLDS, range(1, 8)):
-        replacement = torch.tensor(code_value, dtype=torch.uint8,
-                                   device=values.device)
+        replacement = torch.tensor(
+            code_value,
+            dtype=torch.uint8,
+            device=values.device,
+        )
         code = torch.where(abs_values >= threshold, replacement, code)
 
-    code = torch.where(sign, code | 0x80, code)
+    code = torch.where(sign, code | 0x08, code)
     return code
 
 
 def _decode_e2m1(nibbles: torch.Tensor) -> torch.Tensor:
     """Décode des nibbles e2m1 en float32."""
-    sign = (nibbles & 0x80) != 0
+    sign = (nibbles & 0x08) != 0
     abs_code = nibbles & 0x07
-    values = E2M1_DECODER.to(device=nibbles.device,
-                             dtype=torch.float32)[abs_code.long()]
+    values = E2M1_DECODER.to(
+        device=nibbles.device,
+        dtype=torch.float32,
+    )[abs_code.long()]
     return torch.where(sign, -values, values)
 
 
@@ -146,19 +156,43 @@ def pack(kv_bf16: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     blocked = values.reshape(values.shape[:-1] + (num_blocks, BLOCK_SIZE))
     amax = torch.max(torch.abs(blocked), dim=-1).values
 
-    # Une échelle nulle rendrait la déquantification impossible.
-    scale = torch.where(amax == 0, torch.ones_like(amax), amax / E2M1_MAX)
+    # Une échelle nulle rendrait la déquantification impossible. Pour un bloc
+    # non nul, on borne l'échelle au plus petit sous-normal fp8-e4m3 afin que
+    # l'octet stocké reste décodable par la référence et par le noyau.
+    min_scale = torch.tensor(
+        FP8_E4M3_MIN_SUBNORMAL,
+        dtype=torch.float32,
+        device=values.device,
+    )
+    scale = torch.where(
+        amax == 0,
+        torch.ones_like(amax),
+        torch.maximum(amax / E2M1_MAX, min_scale),
+    )
+    scale = torch.clamp(scale, min=0.0, max=FP8_E4M3_MAX)
 
     # Les échelles sont stockées en fp8-e4m3. Si le dtype fp8 n'est pas
     # disponible dans cette version de torch, le repli float32 conserve la
     # sémantique de la référence hôte.
-    scale = torch.clamp(scale, min=0.0, max=448.0)
     scales = scale.to(SCALE_DTYPE)
+
+    # Sécurité contre un arrondi fp8 qui produirait zéro pour un bloc non nul.
+    if SCALE_DTYPE is not torch.float32:
+        min_scale_storage = torch.tensor(
+            FP8_E4M3_MIN_SUBNORMAL,
+            dtype=SCALE_DTYPE,
+            device=values.device,
+        )
+        scales = torch.where(
+            (scale > 0) & (scales == 0),
+            min_scale_storage,
+            scales,
+        )
 
     scale_for_quant = scales.to(torch.float32)
     scale_for_quant = torch.where(
         scale_for_quant == 0,
-        torch.ones_like(scale_for_quant),
+        min_scale,
         scale_for_quant,
     )
     scale_for_quant = scale_for_quant.repeat_interleave(BLOCK_SIZE, dim=-1)
@@ -189,7 +223,7 @@ def unpack(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
             "dtype attendu torch.uint8 pour packed ; "
             "convertir le cache packé en torch.uint8 avant unpack"
         )
-    if packed.ndim < 4:
+    if packed.ndim < 3:
         raise ValueError(
             "forme attendue (..., 2, têtes, tête_dim // 2) ; "
             "vérifier la forme du cache packé"
@@ -285,12 +319,15 @@ def tokens_in_gib(num_heads: int, head_dim: int, gib: float = 1.0) -> int:
             "vérifier num_heads et head_dim"
         )
 
-    return int(math.floor((gib * GIB) // bpt))
+    capacity_bytes = int(math.floor(gib * GIB))
+    return capacity_bytes // bpt
 
 
-def relative_error_mean(original: torch.Tensor,
-                        reconstructed: torch.Tensor) -> float:
-    """Erreur relative moyenne par bloc, dénominateur = max(abs(bloc)).
+def _blockwise_relative_errors(
+    original: torch.Tensor,
+    reconstructed: torch.Tensor,
+) -> torch.Tensor:
+    """Retourne l'erreur relative moyenne par bloc, dénominateur = max(abs(bloc)).
 
     Les blocs nuls sont ignorés pour éviter une division par zéro.
     """
@@ -323,8 +360,31 @@ def relative_error_mean(original: torch.Tensor,
 
     valid = amax > 0
     if not torch.any(valid):
-        return 0.0
+        return torch.empty(0, dtype=torch.float32, device=original.device)
 
-    relative = mean_abs_error[valid] / amax[valid]
-    return float(torch.mean(relative).item())
+    return mean_abs_error[valid] / amax[valid]
+
+
+def relative_error_mean(original: torch.Tensor,
+                        reconstructed: torch.Tensor) -> float:
+    """Erreur relative moyenne par bloc, dénominateur = max(abs(bloc)).
+
+    Les blocs nuls sont ignorés pour éviter une division par zéro.
+    """
+    errors = _blockwise_relative_errors(original, reconstructed)
+    if errors.numel() == 0:
+        return 0.0
+    return float(torch.mean(errors).item())
+
+
+def relative_error_max(original: torch.Tensor,
+                       reconstructed: torch.Tensor) -> float:
+    """Erreur relative maximale par bloc, dénominateur = max(abs(bloc)).
+
+    Les blocs nuls sont ignorés pour éviter une division par zéro.
+    """
+    errors = _blockwise_relative_errors(original, reconstructed)
+    if errors.numel() == 0:
+        return 0.0
+    return float(torch.max(errors).item())
 >>>>>>> REMPLACE

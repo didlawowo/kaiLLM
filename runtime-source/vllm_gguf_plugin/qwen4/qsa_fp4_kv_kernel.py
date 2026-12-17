@@ -21,6 +21,21 @@ import triton.language as tl
 
 BLOCK_SIZE = 32
 E2M1_MAX = 6.0
+FP8_E4M3_MIN_SUBNORMAL = 2.0 ** -9
+FP8_E4M3_MAX = 448.0
+
+
+@triton.jit
+def _decode_e2m1_abs_code_to_f16(abs_code: tl.tensor) -> tl.tensor:
+    """Décode un code absolu e2m1 en float16."""
+    value = tl.where(abs_code == 0, 0.0,
+            tl.where(abs_code == 1, 0.5,
+            tl.where(abs_code == 2, 1.0,
+            tl.where(abs_code == 3, 1.5,
+            tl.where(abs_code == 4, 2.0,
+            tl.where(abs_code == 5, 3.0,
+            tl.where(abs_code == 6, 4.0, 6.0)))))))
+    return value.to(tl.float16)
 
 
 @triton.jit
@@ -35,18 +50,8 @@ def _decode_e2m1_nibbles_to_f16(packed: tl.tensor):
     abs_low = low & 0x07
     abs_high = high & 0x07
 
-    table = tl.arange(0, 8).to(tl.float16)
-    table = tl.where(table == 0, 0.0, table)
-    table = tl.where(table == 1, 0.5, table)
-    table = tl.where(table == 2, 1.0, table)
-    table = tl.where(table == 3, 1.5, table)
-    table = tl.where(table == 4, 2.0, table)
-    table = tl.where(table == 5, 3.0, table)
-    table = tl.where(table == 6, 4.0, table)
-    table = tl.where(table == 7, 6.0, table)
-
-    val_low = tl.gather(table, abs_low.to(tl.int32), axis=0)
-    val_high = tl.gather(table, abs_high.to(tl.int32), axis=0)
+    val_low = _decode_e2m1_abs_code_to_f16(abs_low)
+    val_high = _decode_e2m1_abs_code_to_f16(abs_high)
 
     val_low = tl.where(sign_low, -val_low, val_low)
     val_high = tl.where(sign_high, -val_high, val_high)
@@ -83,9 +88,12 @@ def _encode_fp8_e4m3_byte(value: tl.tensor) -> tl.tensor:
     L'encodage est volontairement simple : clamp à 448, recherche de
     l'exposant par log2, puis construction des bits E4M3. Il n'est pas censé
     remplacer une instruction hardware fp8, mais reste compatible sm86.
+
+    Toute valeur strictement positive est forcée à l'octet minimal non nul pour
+    éviter une incohérence entre `store` et `load_dequant`.
     """
     value = tl.maximum(value, 0.0)
-    value = tl.minimum(value, 448.0)
+    value = tl.minimum(value, FP8_E4M3_MAX)
 
     is_zero = value == 0.0
     safe_value = tl.where(is_zero, 1.0, value)
@@ -109,6 +117,7 @@ def _encode_fp8_e4m3_byte(value: tl.tensor) -> tl.tensor:
     mantissa = tl.minimum(mantissa, 7)
 
     byte = (biased_exponent << 3) | mantissa
+    byte = tl.where((value > 0.0) & (byte == 0), 1, byte)
     return tl.where(is_zero, 0, byte).to(tl.uint8)
 
 
@@ -184,14 +193,23 @@ def store(
             tl.max(tl.abs(low), axis=0),
             tl.max(tl.abs(high), axis=0),
         )
-        scale = tl.where(amax == 0.0, 1.0, amax / E2M1_MAX)
-        scale = tl.minimum(scale, 448.0)
+
+        scale = tl.where(
+            amax == 0.0,
+            1.0,
+            tl.maximum(amax / E2M1_MAX, FP8_E4M3_MIN_SUBNORMAL),
+        )
+        scale = tl.minimum(scale, FP8_E4M3_MAX)
 
         scale_byte = _encode_fp8_e4m3_byte(scale)
         tl.store(scales_ptr + scales_base + block, scale_byte)
 
         scale_f = _decode_fp8_e4m3_byte(scale_byte)
-        scale_f = tl.where(scale_f == 0.0, 1.0, scale_f)
+        scale_f = tl.where(
+            scale_f == 0.0,
+            FP8_E4M3_MIN_SUBNORMAL,
+            scale_f,
+        )
 
         low_code = _encode_e2m1(low / scale_f)
         high_code = _encode_e2m1(high / scale_f)
