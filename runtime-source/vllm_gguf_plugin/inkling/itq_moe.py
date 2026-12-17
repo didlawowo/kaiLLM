@@ -214,6 +214,7 @@ class ITQExpertStage:
         self.pos = None if pos is None else pos.float().to(dev)
         ps = components.get("pass_output_scale")
         self.pass_scale = None if ps is None else ps.float().to(dev)
+        self.allow_negative_ids = False
         self._dense: dict = {}
 
     @property
@@ -243,6 +244,8 @@ class ITQExpertStage:
         out = torch.zeros(flat.numel(), self.m, dtype=torch.float32)
         xin = x.float()
         for e in flat.unique().tolist():
+            if e < 0:
+                continue
             sel = (flat == e).nonzero(as_tuple=True)[0]
             rows = xin[sel // k] if shared else xin[sel]
             if self.pis is not None and self.pis.dim() == 2 and e not in self.nv_experts:
@@ -356,7 +359,7 @@ class ITQExpertStage:
             else:
                 default_grp_r = "384"
             grouped_min_r = int(os.getenv("KAILLM_ITQ_GROUPED_MIN_R", default_grp_r))
-            if grouped_min_r > 0 and R >= grouped_min_r and self.E <= 256:
+            if grouped_min_r > 0 and R >= grouped_min_r and self.E <= 256 and not self.allow_negative_ids:
                 from . import itq_moe_fast
                 from .iq_cuda import build_grouped_tiles_small
                 use_bm8 = R >= int(os.getenv("KAILLM_ITQ_GROUPED_BM8_MIN_R", "1024"))
@@ -416,7 +419,7 @@ class ITQExpertStage:
         R = T * k
         route = (ids if shared else ids.reshape(-1, 1)).to(torch.int32)
         block_m = 64 if (R > 4096 or (not blackwell.has_tensor_cores(dev) and R >= 2048)) else 32
-        if self.nv_experts or blackwell.trust_me_bro_level() >= 2:  # NVFP4 or pruned (-1) rows -> dummy expert, skipped
+        if self.nv_experts or self.allow_negative_ids or blackwell.trust_me_bro_level() >= 2:  # NVFP4 or pruned/sharded (-1) rows -> dummy expert, skipped
             route = torch.where(route < 0, torch.full_like(route, self.E), route)
             sorted_ids, expert_ids, _ = moe_align_block_size(route, block_m, self.E + 1)
             expert_ids = torch.where(expert_ids == self.E, torch.full_like(expert_ids, -1), expert_ids)
@@ -592,7 +595,7 @@ class ITQExpertStage:
         tile_rows = N.sm86_default("KAILLM_ITQ_PREFILL_TILE_ROWS", PREFILL_TILE_ROWS, dev)
         big = tile_rows > 0 and ids.numel() >= tile_rows
         bm = 64 if big else N.moe_block_m()
-        if self.nv_experts or blackwell.trust_me_bro_level() >= 2:  # NVFP4 or pruned (-1) rows -> dummy expert, skipped
+        if self.nv_experts or self.allow_negative_ids or blackwell.trust_me_bro_level() >= 2:  # NVFP4 or pruned/sharded (-1) rows -> dummy expert, skipped
             route = torch.where(route < 0, torch.full_like(route, self.E), route)
             sorted_ids, expert_ids, n_post = moe_align_block_size(route, bm, self.E + 1)
             expert_ids = torch.where(expert_ids == self.E, torch.full_like(expert_ids, -1), expert_ids)
@@ -606,10 +609,13 @@ class ITQExpertStage:
         if not x.is_cuda:
             out = self._run_cpu(x, ids, shared)
             flat = ids.reshape(-1)
+            flat_safe = flat.clamp_min(0)
             if self.pos is not None:
-                out = out * self.pos[flat]
+                out = out * self.pos[flat_safe]
             if self.pass_scale is not None and pass_index is not None:
-                out = out * self.pass_scale[pass_index][flat]
+                out = out * self.pass_scale[pass_index][flat_safe]
+            if bool((flat < 0).any()):
+                out = torch.where((flat >= 0).unsqueeze(-1), out, torch.zeros_like(out))
             return out
         if self.nv_experts:
             return self._run_hybrid(x, ids, shared, pass_index)

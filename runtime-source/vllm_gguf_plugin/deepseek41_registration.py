@@ -1,9 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Register the DeepSeek-V4.1 (`deepseek41`) config and model with kaiLLM's vLLM."""
+"""Register the DeepSeek-V4.1 (`deepseek41`) config, text/VL models, and runtime hooks with vLLM."""
 
 from __future__ import annotations
 
 MODEL_MODULE = "vllm.model_executor.models.deepseek_v41"
+VLLM_DS41_PACKAGE = "vllm.models.deepseek_v41"
+
+
+def _resolve_llm_model_spec() -> str | None:
+    import importlib.util
+
+    use_rocm = False
+    try:
+        from vllm.platforms import current_platform
+
+        use_rocm = bool(current_platform.is_rocm())
+    except Exception:
+        use_rocm = False
+
+    candidates = (
+        [f"{VLLM_DS41_PACKAGE}.amd.model", f"{VLLM_DS41_PACKAGE}.nvidia.model", MODEL_MODULE]
+        if use_rocm
+        else [f"{VLLM_DS41_PACKAGE}.nvidia.model", f"{VLLM_DS41_PACKAGE}.amd.model", MODEL_MODULE]
+    )
+    for mod in candidates:
+        try:
+            if importlib.util.find_spec(mod) is not None:
+                return f"{mod}:DeepseekV41LLMForCausalLM"
+        except (ImportError, ModuleNotFoundError, ValueError):
+            continue
+    return None
 
 
 def register_deepseek41(register_model: bool = True) -> bool:
@@ -43,9 +69,21 @@ def register_deepseek41(register_model: bool = True) -> bool:
         except ModuleNotFoundError:
             return True
 
-        if (
-            importlib.util.find_spec(MODEL_MODULE) is not None
-            and "DeepseekV41ForCausalLM" not in ModelRegistry.get_supported_archs()
-        ):
-            ModelRegistry.register_model("DeepseekV41ForCausalLM", f"{MODEL_MODULE}:DeepseekV41ForCausalLM")
+        supported = ModelRegistry.get_supported_archs()
+        if "DeepseekV41ForCausalLM" not in supported:
+            if importlib.util.find_spec(VLLM_DS41_PACKAGE) is not None:
+                ModelRegistry.register_model(
+                    "DeepseekV41ForCausalLM", f"{VLLM_DS41_PACKAGE}:DeepseekV41ForCausalLM"
+                )
+            elif importlib.util.find_spec(MODEL_MODULE) is not None:
+                ModelRegistry.register_model(
+                    "DeepseekV41ForCausalLM", f"{MODEL_MODULE}:DeepseekV41ForCausalLM"
+                )
+        if "DeepseekV41LLMForCausalLM" not in supported:
+            llm_spec = _resolve_llm_model_spec()
+            if llm_spec is not None:
+                ModelRegistry.register_model("DeepseekV41LLMForCausalLM", llm_spec)
+        from .deepseek41.runtime_patches import install as install_deepseek41_runtime_patches
+
+        install_deepseek41_runtime_patches()
     return True

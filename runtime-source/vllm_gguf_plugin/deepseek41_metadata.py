@@ -31,7 +31,7 @@ from filelock import FileLock
 from .qwen35_metadata import resolve_gguf_shards
 from .qwen4_metadata import read_gguf_header_full
 
-DEEPSEEK41_METADATA_VERSION = 1
+DEEPSEEK41_METADATA_VERSION = 2
 ARCH = "deepseek41"
 INT32_MAX = (1 << 31) - 1
 
@@ -474,10 +474,16 @@ def deepseek41_config_dict(
 
     compressed_vocab_size = (max(token_map) + 1) if token_map else 0
     engram_vocab_base = (head_vocab_sizes[0] - 1) if head_vocab_sizes else 0
+    has_vision = bool(
+        tensor_names and any(n.startswith(("vision.", "v.", "mm.", "aligner.")) for n in tensor_names)
+    )
+    arch_name = "DeepseekV41ForCausalLM" if has_vision else "DeepseekV41LLMForCausalLM"
 
     return {
-        "architectures": ["DeepseekV41ForCausalLM"],
+        "architectures": [arch_name],
         "model_type": "deepseek_v41",
+        "vision_n_layers": int(md.get(f"{ARCH}.vision.block_count", 0)) if has_vision else 0,
+        "image_token_id": int(md.get(f"{ARCH}.image_token_id", 129264)),
         "vocab_size": vocab_size,
         "hidden_size": hidden_size,
         "intermediate_size": ffn_len,
@@ -574,7 +580,18 @@ def deepseek41_tokenizer_dicts(md: dict[str, Any]) -> tuple[dict[str, Any], dict
         for i, (t, ty) in enumerate(zip(tokens, types))
         if int(ty) in (3, 4)
     ]
-    vocab = {t: i for i, (t, ty) in enumerate(zip(tokens, types)) if int(ty) not in (3, 4)}
+    # Preserve low-ID special/control tokens (e.g. DeepSeek IDs 0, 1, 2: BOS/EOS/PAD)
+    # inside BPE `model.vocab` as well as `added_tokens`, matching upstream `tokenizer.json`
+    # so `build_compressed_token_map` produces the exact expected compressed vocab size (99,092).
+    last_base_id = max(
+        (i for i, ty in enumerate(types) if int(ty) not in (3, 4)),
+        default=-1,
+    )
+    vocab = {
+        t: i
+        for i, (t, ty) in enumerate(zip(tokens, types))
+        if int(ty) not in (3, 4) or i <= last_base_id
+    }
     tok = {
         "version": "1.0",
         "truncation": None,

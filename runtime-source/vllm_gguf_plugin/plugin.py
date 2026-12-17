@@ -510,6 +510,10 @@ def register() -> None:
 
     install_qwen4()
 
+    from .deepseek41.runtime_patches import install as install_deepseek41
+
+    install_deepseek41()
+
     from .consensus import install_consensus_hook
 
     install_consensus_hook()

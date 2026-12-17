@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-RAM concatenated Engram table & n-gram hashing for DeepSeek-V4.1 (`deepseek41`).
 
-Matches `deepseek-ai/DeepSeek-V4.1-Flash` (`inference/engram.py`) and
-`llama-cpp-ds41/src/models/deepseek41.cpp`:
+Matches `deepseek-ai/DeepSeek-V4.1-Flash` (`inference/engram.py`),
+`llama-cpp-ds41/src/models/deepseek41.cpp`, and vLLM `0.34.0`'s
+`vllm.models.deepseek_v41.common.engram`:
   - Single concatenated `per_layer_token_embd.weight` (`IQ4_NL`, `Q8_0`, `BF16`, etc.)
     holding all Engram layers back-to-back in ascending layer order (layers 1 & 14 in
     1017/1214: `[256, 384006168 + 384016682]` = `[256, 768022850]`, ~110.6 GB in IQ4_NL),
-    memory-mapped in host RAM with 0 bytes GPU VRAM.
+    memory-mapped in host RAM with 0 bytes GPU VRAM (shared OS page cache across all
+    TP worker processes!).
+  - `Deepseek41GGUFHostEngramEmbedding` drop-in replacement for vLLM's
+    `ParallelEngramEmbedding`, implementing exact TP head-sharded `lookup(indices, out)`
+    with per-layer row offset into the concatenated sidecar GGUF.
   - Per-layer rolling XOR hash over compressed token IDs (`engram.token_map`) with
     per-layer odd int64 multipliers (`ple.layer_multipliers`), prime bucket moduli
     (`ple.head_vocab_sizes`), and absolute row offsets (`ple.head_offsets`).
@@ -18,19 +23,43 @@ Matches `deepseek-ai/DeepSeek-V4.1-Flash` (`inference/engram.py`) and
 from __future__ import annotations
 
 import math
+import os
 import warnings
+import weakref
 from dataclasses import dataclass
 from typing import Sequence
 
 import gguf
 import numpy as np
 import torch
+from torch import nn
 
-from ..qwen4.engram import dequantize_engram_rows
+from ..qwen4.engram import _eager_break, _is_pin_memory_available, dequantize_engram_rows
 
 ENGRAM_TABLE_NAME = "per_layer_token_embd.weight"
 DSV41_ENGRAM_DEAD = -1
 _PLAIN_DTYPES = frozenset(("F32", "F16", "BF16", "F8_E4M3"))
+_HOST_TABLE_CACHE: weakref.WeakValueDictionary[tuple[str, int, int, str, int, int], "Deepseek41HostEngramTable"] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _resolve_tp_rank_size(
+    tp_rank: int | None = None, tp_size: int | None = None
+) -> tuple[int, int]:
+    if tp_rank is not None and tp_size is not None:
+        return int(tp_rank), int(tp_size)
+    try:
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        r = get_tensor_model_parallel_rank() if tp_rank is None else int(tp_rank)
+        s = get_tensor_model_parallel_world_size() if tp_size is None else int(tp_size)
+        return int(r), max(1, int(s))
+    except Exception:
+        return int(tp_rank or 0), max(1, int(tp_size or 1))
 
 
 @dataclass(frozen=True)
@@ -66,6 +95,11 @@ class Deepseek41EngramHashLayout:
         layer_ids = tuple(int(x) for x in (getattr(config, "engram_layer_ids", None) or ()))
         if not layer_ids:
             return None
+        raw_mult = getattr(config, "engram_layer_multipliers", None)
+        raw_offs = getattr(config, "engram_head_offsets", None)
+        raw_sizes = getattr(config, "engram_head_vocab_sizes", None)
+        if raw_mult is None or raw_offs is None or raw_sizes is None:
+            return None
         tmap = (
             token_map
             if token_map is not None
@@ -78,9 +112,9 @@ class Deepseek41EngramHashLayout:
             ngram_size=int(getattr(config, "engram_max_ngram_size", 4)),
             heads_per_ngram=int(getattr(config, "engram_n_heads", 8)),
             head_dim=int(getattr(config, "engram_head_dim", 256)),
-            multipliers=tuple(int(x) for x in getattr(config, "engram_layer_multipliers")),
-            head_offsets=tuple(int(x) for x in getattr(config, "engram_head_offsets")),
-            head_vocab_sizes=tuple(int(x) for x in getattr(config, "engram_head_vocab_sizes")),
+            multipliers=tuple(int(x) for x in raw_mult),
+            head_offsets=tuple(int(x) for x in raw_offs),
+            head_vocab_sizes=tuple(int(x) for x in raw_sizes),
             pad_token_id=int(getattr(config, "engram_pad_token_id", 2)),
             token_map=tuple(int(x) for x in tmap),
         )
@@ -99,6 +133,13 @@ class Deepseek41EngramHashLayout:
         offs = self.head_offsets[c0:c1]
         sizes = self.head_vocab_sizes[c0:c1]
         return min(offs), max(o + s for o, s in zip(offs, sizes))
+
+    def layer_head_sizes(self, layer_id: int) -> tuple[int, ...]:
+        """Return the prime bucket sizes (`n_cols` entries) for `layer_id`."""
+        e = self.module_index(layer_id)
+        c0 = e * self.n_cols
+        c1 = c0 + self.n_cols
+        return tuple(int(x) for x in self.head_vocab_sizes[c0:c1])
 
     def layer_num_rows(self, layer_id: int) -> int:
         start, end = self.layer_slice_bounds(layer_id)
@@ -230,7 +271,20 @@ class Deepseek41HostEngramTable:
             return None
         if isinstance(info, cls):
             return info
-        return cls(**info)
+        key = (
+            os.path.abspath(str(info["path"])),
+            int(info["offset"]),
+            int(info["nbytes"]),
+            str(info["ggml_type"]),
+            int(info["rows"]),
+            int(info["dim"]),
+        )
+        cached = _HOST_TABLE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        table = cls(**info)
+        _HOST_TABLE_CACHE[key] = table
+        return table
 
     def gather(
         self,
@@ -252,7 +306,10 @@ class Deepseek41HostEngramTable:
             )
         picked_cpu = self.packed.index_select(0, flat_cpu)
         if target_device.type == "cuda":
-            picked_dev = picked_cpu.to(target_device)
+            if _is_pin_memory_available():
+                picked_dev = picked_cpu.pin_memory().to(target_device, non_blocking=True)
+            else:
+                picked_dev = picked_cpu.to(target_device)
             out = dequantize_engram_rows(picked_dev, self.type, self.dim, dtype)
         else:
             out = dequantize_engram_rows(picked_cpu, self.type, self.dim, dtype).to(target_device)
@@ -280,6 +337,269 @@ class Deepseek41HostEngramTable:
         )
         rows = self.gather(row_ids, device=device, dtype=dtype)  # [L, n_cols, head_dim]
         return rows.reshape(rows.shape[0], layout.n_cols * self.dim)
+
+
+class Deepseek41GGUFHostEngramEmbedding(nn.Module):
+    """Drop-in replacement for vLLM's `ParallelEngramEmbedding` backed by host-mmap GGUF.
+
+    - Consumes 0 bytes GPU VRAM and 0 bytes duplicated per-rank pinned FP8 host RAM
+      (shares the read-only OS page cache of the `IQ4_NL` sidecar GGUF across all ranks).
+    - Implements the exact `ParallelEngramEmbedding` contract used by vLLM `0.34.0`'s
+      `Engram` module (`num_embeddings`, `dim`, `n_hash_cols`, `part_n_hash_cols`,
+      `head_start`, `vocab_start_idx`, `vocab_end_idx`, `tp_size`, `dp_size=1`,
+      `cpu_offload`, `lookup(indices, out, background=...)`, `forward(indices)`,
+      `collapse_huge_pages()`).
+    - Adds `layer_row_offset` to vLLM's layer-local hash IDs so layer 1 indexes
+      `[0, N_1)` and layer 14 indexes `[N_1, N_1 + N_14)` in the concatenated table.
+    """
+
+    def __init__(
+        self,
+        table: Deepseek41HostEngramTable,
+        *,
+        num_embeddings: int,
+        dim: int,
+        head_sizes: Sequence[int],
+        layer_row_offset: int,
+        layer_id: int | None = None,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
+        cpu_offload: bool | None = None,
+    ) -> None:
+        super().__init__()
+        if int(dim) != table.dim:
+            raise ValueError(
+                f"Engram head_dim mismatch: layer expects {dim}, host GGUF table has {table.dim}"
+            )
+        sizes = tuple(int(s) for s in head_sizes)
+        if not sizes or any(s <= 0 for s in sizes):
+            raise ValueError(f"Invalid Engram head_sizes: {sizes!r}")
+        total_layer_rows = sum(sizes)
+        if total_layer_rows > int(num_embeddings):
+            raise ValueError(
+                f"Engram head_sizes sum {total_layer_rows} exceeds num_embeddings {num_embeddings}"
+            )
+        offset = int(layer_row_offset)
+        if offset < 0 or offset + total_layer_rows > table.rows:
+            raise ValueError(
+                f"Engram layer slice [{offset}, {offset + total_layer_rows}) exceeds "
+                f"host table rows {table.rows}"
+            )
+
+        r, s = _resolve_tp_rank_size(tp_rank, tp_size)
+        if not 0 <= r < s:
+            raise ValueError(f"Invalid Engram TP rank {r} for tp_size {s}")
+
+        self.table = table
+        self.layer_id = layer_id
+        self.layer_row_offset = offset
+        self.num_embeddings = int(num_embeddings)
+        self.dim = int(dim)
+        self.head_sizes = sizes
+        self.n_hash_cols = len(sizes)
+        self.tp_rank = r
+        self.tp_size = s
+        self.dp_size = 1
+        self.dp_shared_memory = False
+        self.use_thp = False
+        self.peer_rows = 0
+        self.cpu_offload = bool(torch.cuda.is_available()) if cpu_offload is None else bool(cpu_offload)
+        self.part_n_hash_cols = (self.n_hash_cols + s - 1) // s
+        if (s - 1) * self.part_n_hash_cols >= self.n_hash_cols:
+            raise ValueError(
+                f"Engram sharding leaves ranks without hash heads: "
+                f"{self.n_hash_cols} heads over tp_size={s}"
+            )
+        self.head_start = r * self.part_n_hash_cols
+        self.head_end = min(self.head_start + self.part_n_hash_cols, self.n_hash_cols)
+        self.vocab_start_idx = sum(sizes[: self.head_start])
+        self.vocab_end_idx = sum(sizes[: self.head_end])
+        self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
+
+    @property
+    def placement(self) -> str:
+        return "host_engram"
+
+    @property
+    def gpu_vram_bytes(self) -> int:
+        return 0
+
+    def collapse_huge_pages(self) -> None:
+        """Read-only GGUF mmap uses OS page cache directly; no anonymous THP collapse needed."""
+        return
+
+    @_eager_break
+    def lookup(
+        self,
+        indices: torch.Tensor,
+        out: torch.Tensor,
+        background: bool = False,
+    ) -> None:
+        """Look up this TP rank's hash heads into `out [num_tokens, part_n_hash_cols, dim]`."""
+        del background
+        num_tokens = int(indices.shape[0])
+        if num_tokens == 0:
+            return
+        local_cols = self.head_end - self.head_start
+        local_ids = indices[:, self.head_start : self.head_end].to(torch.int64) + self.layer_row_offset
+        rows = self.table.gather(local_ids, device=out.device, dtype=out.dtype)
+        out[:num_tokens, :local_cols].copy_(rows, non_blocking=out.is_cuda)
+        if local_cols < self.part_n_hash_cols:
+            out[:num_tokens, local_cols:].zero_()
+
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        """`indices: [num_tokens, n_hash_cols]` -> `[num_tokens, n_hash_cols, dim]` BF16."""
+        out = torch.empty(
+            (indices.shape[0], self.part_n_hash_cols, self.dim),
+            dtype=torch.bfloat16,
+            device=indices.device,
+        )
+        self.lookup(indices, out)
+        if self.tp_size > 1:
+            from vllm.distributed import tensor_model_parallel_all_gather
+
+            out = tensor_model_parallel_all_gather(out, dim=1)
+        return out[:, : self.n_hash_cols]
+
+
+def _resolve_layer_engram_layout(
+    cfg,
+    engram_layers: tuple[int, ...],
+    layer_id: int,
+    layer_hash_index: int,
+) -> tuple[int, int, tuple[int, ...]]:
+    """Return `(layer_row_offset, layer_num_embeddings, head_sizes)` for `layer_id`."""
+    layout = getattr(cfg, "deepseek41_engram_layout", None)
+    if layout is None:
+        layout = Deepseek41EngramHashLayout.from_config(cfg)
+    if layout is not None:
+        start, end = layout.layer_slice_bounds(layer_id)
+        head_sizes = layout.layer_head_sizes(layer_id)
+        return start, end - start, head_sizes
+
+    num_embs = tuple(int(x) for x in (getattr(cfg, "engram_num_embeddings", None) or ()))
+    raw_sizes = getattr(cfg, "engram_head_vocab_sizes", None)
+    ngram_size = int(getattr(cfg, "engram_max_ngram_size", 4))
+    n_heads = int(getattr(cfg, "engram_n_heads", 8))
+    n_cols = (ngram_size - 1) * n_heads
+    if raw_sizes and len(raw_sizes) >= (layer_hash_index + 1) * n_cols:
+        c0 = layer_hash_index * n_cols
+        head_sizes = tuple(int(x) for x in raw_sizes[c0 : c0 + n_cols])
+        raw_offs = getattr(cfg, "engram_head_offsets", None)
+        if raw_offs and len(raw_offs) >= (layer_hash_index + 1) * n_cols:
+            offset = min(int(x) for x in raw_offs[c0 : c0 + n_cols])
+        else:
+            offset = sum(int(x) for x in raw_sizes[:c0])
+        return offset, sum(head_sizes), head_sizes
+
+    # Fallback: regenerate primes deterministically from engram_vocab_size (matches vLLM EngramLayout).
+    vocab_base = int(getattr(cfg, "engram_vocab_size", 0) or 0)
+    if vocab_base <= 0 or layer_hash_index >= len(num_embs):
+        raise ValueError(
+            f"Cannot resolve DeepSeek-V4.1 Engram slice for layer {layer_id} (missing layout metadata)"
+        )
+    from ..deepseek41_metadata import _is_prime
+
+    seen: set[int] = set()
+    per_layer_sizes: list[tuple[int, ...]] = []
+    for _ in engram_layers:
+        layer_primes: list[int] = []
+        for _ in range(ngram_size - 1):
+            cur = vocab_base - 1
+            for _ in range(n_heads):
+                cur += 1
+                while not _is_prime(cur) or cur in seen:
+                    cur += 1
+                seen.add(cur)
+                layer_primes.append(cur)
+        per_layer_sizes.append(tuple(layer_primes))
+    offset = sum(num_embs[:layer_hash_index])
+    return offset, num_embs[layer_hash_index], per_layer_sizes[layer_hash_index]
+
+
+def install_deepseek41_host_engram(
+    model: nn.Module,
+    config=None,
+    *,
+    tp_rank: int | None = None,
+    tp_size: int | None = None,
+    strict: bool = True,
+) -> dict[int, Deepseek41GGUFHostEngramEmbedding]:
+    """Attach or verify the host-RAM `IQ4_NL` Engram table on every owned Engram layer (e.g. 1, 14)."""
+    lm = getattr(model, "language_model", model)
+    cfg = config if config is not None else (getattr(lm, "config", None) or getattr(model, "config", None))
+    if cfg is not None and hasattr(cfg, "get_text_config"):
+        cfg = cfg.get_text_config()
+    table = Deepseek41HostEngramTable.from_config(cfg) if cfg is not None else None
+    if table is None:
+        return {}
+    engram_layers = tuple(int(x) for x in (getattr(cfg, "engram_layer_ids", None) or ()))
+    if not engram_layers:
+        return {}
+    inner = getattr(lm, "model", None)
+    layers = getattr(inner, "layers", None) if inner is not None else None
+    if layers is None:
+        if strict:
+            raise RuntimeError(
+                f"Cannot attach host Engram table: {type(model).__name__} has no `.model.layers`"
+            )
+        return {}
+
+    attached: dict[int, Deepseek41GGUFHostEngramEmbedding] = {}
+    for layer_hash_index, lid in enumerate(engram_layers):
+        if lid >= len(layers):
+            if strict:
+                raise RuntimeError(f"Engram layer_id {lid} >= model layers ({len(layers)})")
+            continue
+        layer = layers[lid]
+        if type(layer).__name__ == "PPMissingLayer":
+            continue
+        engram_mod = getattr(layer, "engram", None)
+        if engram_mod is None:
+            if strict:
+                raise RuntimeError(f"DeepSeek-V4.1 layer {lid} is missing `.engram` module")
+            continue
+
+        expected_offset, expected_num_emb, head_sizes = _resolve_layer_engram_layout(
+            cfg, engram_layers, lid, layer_hash_index
+        )
+        existing = getattr(engram_mod, "embed_tokens", None)
+        if isinstance(existing, Deepseek41GGUFHostEngramEmbedding):
+            if os.path.abspath(existing.table.path) != os.path.abspath(table.path):
+                raise AssertionError(
+                    f"Layer {lid} Engram attached wrong table path: {existing.table.path} != {table.path}"
+                )
+            if existing.layer_row_offset != expected_offset:
+                raise AssertionError(
+                    f"Layer {lid} Engram row offset mismatch: {existing.layer_row_offset} != {expected_offset}"
+                )
+            if existing.gpu_vram_bytes != 0:
+                raise AssertionError(
+                    f"Layer {lid} Engram must consume 0 B GPU VRAM, got {existing.gpu_vram_bytes}"
+                )
+            attached[lid] = existing
+            continue
+
+        host_emb = Deepseek41GGUFHostEngramEmbedding(
+            table,
+            num_embeddings=expected_num_emb,
+            dim=int(getattr(cfg, "engram_head_dim", table.dim)),
+            head_sizes=head_sizes,
+            layer_row_offset=expected_offset,
+            layer_id=lid,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+        )
+        engram_mod.embed_tokens = host_emb
+        staged = getattr(engram_mod, "staged_rows", None)
+        if isinstance(staged, torch.Tensor):
+            want_shape = (staged.shape[0], host_emb.part_n_hash_cols, host_emb.dim)
+            if tuple(staged.shape) != want_shape:
+                engram_mod.staged_rows = torch.empty(
+                    want_shape, dtype=staged.dtype, device=staged.device
+                )
+        attached[lid] = host_emb
+    return attached
 
 
 def _rms_norm(x: torch.Tensor, eps: float) -> torch.Tensor:

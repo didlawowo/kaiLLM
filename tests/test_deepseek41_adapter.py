@@ -55,12 +55,16 @@ from vllm_gguf_plugin import serving_defaults, yaqa_gguf
 from vllm_gguf_plugin.deepseek41 import (
     CPUPinnedBF16Embedding,
     Deepseek41EngramHashLayout,
+    Deepseek41GGUFHostEngramEmbedding,
     Deepseek41HostEngramTable,
+    Deepseek41ITQExperts,
     Deepseek41MoERouter,
     Deepseek41RoutedExperts,
     clamped_swiglu,
     compute_engram_gate_output,
     install_deepseek41_cpu_embedding,
+    install_deepseek41_host_engram,
+    load_deepseek41_itq_and_comp,
     load_deepseek41_itq_stages_from_gguf,
     normalize_deepseek41_reasoning_effort,
     parse_deepseek41_dspark_gguf,
@@ -845,14 +849,14 @@ class TestDeepseek41Adapter(unittest.TestCase):
                 mapping = deepseek41_name_map(cfg, names)
                 self.assertEqual(len(mapping), 1042)
                 self.assertEqual(len(set(mapping.values())), 1042)
-                self.assertEqual(mapping["token_embd.weight"], "model.embed_tokens.weight")
-                self.assertEqual(mapping["output.weight"], "lm_head.weight")
+                self.assertEqual(mapping["token_embd.weight"], "embed.weight")
+                self.assertEqual(mapping["output.weight"], "head.weight")
                 self.assertIn("blk.2.attn_compressor_gate.weight", mapping)
                 self.assertIn("blk.8.attn_compressor_gate.weight", mapping)
                 self.assertIn("blk.14.attn_compressor_gate.weight", mapping)
                 self.assertNotIn("blk.20.attn_compressor_gate.weight", mapping)
-                self.assertEqual(mapping["blk.1.engram_gate.weight"], "model.layers.1.engram.gate.weight")
-                self.assertEqual(mapping["blk.14.engram_kv.weight"], "model.layers.14.engram.wkv.weight")
+                self.assertEqual(mapping["blk.1.engram_gate.weight"], "layers.1.engram.q_weight")
+                self.assertEqual(mapping["blk.14.engram_kv.weight"], "layers.14.engram.wkv.weight")
 
                 with self.assertRaisesRegex(ValueError, "Unmapped"):
                     deepseek41_name_map(cfg, names | {"output.bias"})
@@ -1045,7 +1049,7 @@ class TestDeepseek41Adapter(unittest.TestCase):
                 self.assertGreater(min_kv, 0)
                 self.assertGreaterEqual(target_kv, min_kv)
 
-                dummy_model = SimpleNamespace(model=SimpleNamespace(embed_tokens=None))
+                dummy_model = SimpleNamespace(model=SimpleNamespace(embed_tokens=SimpleNamespace()))
                 emb_mod = install_deepseek41_cpu_embedding(dummy_model, num_embeddings=V, embedding_dim=D)
                 self.assertIsInstance(emb_mod, CPUPinnedBF16Embedding)
                 self.assertEqual(emb_mod.gpu_vram_bytes, 0)
@@ -1631,6 +1635,613 @@ class TestDeepseek41Adapter(unittest.TestCase):
                 actual_sha,
                 f"yaqa_raw_factor_post.POST_PINS[{fname!r}] drifted from disk SHA-256",
             )
+
+    # ------------------------------------------------------------------
+    # 9. Unwrapped (`DeepseekV41LLMForCausalLM`) & VL-wrapped (`DeepseekV41ForCausalLM`) mapping
+    # ------------------------------------------------------------------
+    def test_wrapped_and_unwrapped_vllm_mapper_and_prepare_weights(self) -> None:
+        from vllm_gguf_plugin.deepseek41.runtime_patches import _add_head_prefix_rule
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fx = _write_synthetic_dondon_multishard(tmp)
+            meta_dir = ds41_meta.prepare_deepseek41_metadata(fx["shard1"], cache_dir=tmp / "cache")
+            cfg_json = json.loads((meta_dir / "config.json").read_text(encoding="utf-8"))
+            # Text-only GGUF targets DeepseekV41LLMForCausalLM directly (no VL tower wrapper!)
+            self.assertEqual(cfg_json["architectures"], ["DeepseekV41LLMForCausalLM"])
+            self.assertEqual(cfg_json["vision_n_layers"], 0)
+
+            # Upstream HF config with trailing MTP compress_ratios (len N+3) must validate cleanly.
+            cfg_with_mtp_ratios = dict(cfg_json)
+            cfg_with_mtp_ratios["compress_ratios"] = list(cfg_json["compress_ratios"]) + [0, 0, 0]
+            hf_cfg = SimpleNamespace(**cfg_with_mtp_ratios)
+            adapter = Deepseek41GGUFAdapter(hf_cfg)
+            spec = adapter.prepare_loading(fx["shard1"], SimpleNamespace(hf_config=hf_cfg))
+
+            # `wo_a` MUST be marked unquantized (BMM reads `wo_a.weight` directly!) and dequantized.
+            for il in range(4):
+                self.assertIn(f"layers.{il}.attn.wo_a", spec.unquantized_modules)
+                self.assertIn(f"blk.{il}.attn_output_a.weight", adapter.dequant_names)
+            self.assertIn("model.embed_tokens", spec.unquantized_modules)
+
+            emitted = list(adapter.prepare_weights(SimpleNamespace(hf_config=hf_cfg)))
+            emitted_names = {n for n, _ in emitted}
+            emitted_dict = dict(emitted)
+
+            # vision_n_layers == 0 -> bias_vl MUST NOT be emitted (prevents KeyError on text-only models!).
+            self.assertFalse(any(n.endswith(".ffn.gate.bias_vl") for n in emitted_names))
+            # Quantized Q6_K output.weight yields head.qweight + head.qweight_type
+            self.assertIn("head.qweight", emitted_names)
+            self.assertIn("head.qweight_type", emitted_names)
+            # Engram folded engram_gate -> q_weight + synthesized k_weight == ones(bf16)
+            for lid in (1, 3):
+                self.assertIn(f"layers.{lid}.engram.q_weight", emitted_names)
+                self.assertIn(f"layers.{lid}.engram.k_weight", emitted_names)
+                kw = emitted_dict[f"layers.{lid}.engram.k_weight"]
+                self.assertEqual(kw.dtype, torch.bfloat16)
+                self.assertTrue(torch.equal(kw, torch.ones_like(kw)))
+            # wo_a yielded as dense .weight (NOT .qweight)
+            for il in range(4):
+                self.assertIn(f"layers.{il}.attn.wo_a.weight", emitted_names)
+                self.assertNotIn(f"layers.{il}.attn.wo_a.qweight", emitted_names)
+
+            # Simulate vLLM's exact WeightsMapper for BOTH unwrapped LLM and VL-wrapped models.
+            class _MiniMapper:
+                def __init__(self, prefix_map, suffix_map, substr_map):
+                    self.orig_to_new_prefix = dict(prefix_map)
+                    self.orig_to_new_suffix = dict(suffix_map)
+                    self.orig_to_new_substr = dict(substr_map)
+
+                def apply(self, name: str) -> str:
+                    for old, new in self.orig_to_new_prefix.items():
+                        if name.startswith(old):
+                            name = new + name[len(old) :]
+                            break
+                    for old, new in self.orig_to_new_suffix.items():
+                        if name.endswith(old):
+                            name = name[: -len(old)] + new
+                            break
+                    for old, new in self.orig_to_new_substr.items():
+                        if old in name:
+                            name = name.replace(old, new)
+                    return name
+
+            llm_mapper = _add_head_prefix_rule(
+                _MiniMapper(
+                    {"layers.": "model.layers.", "embed.": "model.embed.", "norm.": "model.norm."},
+                    {
+                        "head.weight": "lm_head.weight",
+                        "embed.weight": "embed_tokens.weight",
+                        ".ffn.gate.bias": ".ffn.gate.e_score_correction_bias",
+                    },
+                    {".shared_experts.w2": ".shared_experts.down_proj"},
+                ),
+                "lm_head.",
+            )
+            vl_mapper = _add_head_prefix_rule(
+                _MiniMapper(
+                    {
+                        "layers.": "language_model.model.layers.",
+                        "embed.": "language_model.model.embed.",
+                        "norm.": "language_model.model.norm.",
+                    },
+                    {
+                        "head.weight": "language_model.lm_head.weight",
+                        "embed.weight": "embed_tokens.weight",
+                        ".ffn.gate.bias": ".ffn.gate.e_score_correction_bias",
+                    },
+                    {".shared_experts.w2": ".shared_experts.down_proj"},
+                ),
+                "language_model.lm_head.",
+            )
+
+            for root_prefix, mapper in (("", llm_mapper), ("language_model.", vl_mapper)):
+                mapped_names = {mapper.apply(n) for n in emitted_names}
+                self.assertIn(f"{root_prefix}model.embed_tokens.weight", mapped_names)
+                self.assertIn(f"{root_prefix}model.norm.weight", mapped_names)
+                self.assertIn(f"{root_prefix}lm_head.qweight", mapped_names)
+                self.assertIn(f"{root_prefix}lm_head.qweight_type", mapped_names)
+                self.assertIn(f"{root_prefix}model.layers.0.ffn.gate.e_score_correction_bias", mapped_names)
+                self.assertIn(f"{root_prefix}model.layers.0.ffn.shared_experts.down_proj.qweight", mapped_names)
+                self.assertIn(f"{root_prefix}model.layers.0.attn.wo_a.weight", mapped_names)
+                self.assertIn(f"{root_prefix}model.layers.1.engram.q_weight", mapped_names)
+                self.assertIn(f"{root_prefix}model.layers.1.engram.k_weight", mapped_names)
+                # No un-rerooted `layers.` or `head.` names left behind
+                self.assertFalse(any(m.startswith(("layers.", "head.", "embed.", "norm.")) for m in mapped_names))
+
+    # ------------------------------------------------------------------
+    # 10. Fail-closed CPU BF16 embedding installer + UVA wiring & replay
+    # ------------------------------------------------------------------
+    def test_cpu_bf16_embedding_fail_closed_uva_and_replay(self) -> None:
+        V, D = 32, 64
+        w_ref = torch.randn((V, D), generator=torch.Generator().manual_seed(1234)).to(torch.bfloat16)
+
+        # Unwrapped (`DeepseekV41LLMForCausalLM`) AND VL-wrapped (`DeepseekV41ForCausalLM`) both work!
+        unwrapped = SimpleNamespace(model=SimpleNamespace(embed_tokens=SimpleNamespace()))
+        wrapped = SimpleNamespace(
+            language_model=SimpleNamespace(model=SimpleNamespace(embed_tokens=SimpleNamespace()))
+        )
+        for label, mdl in (("unwrapped", unwrapped), ("vl_wrapped", wrapped)):
+            with self.subTest(model=label):
+                emb = install_deepseek41_cpu_embedding(mdl, num_embeddings=V, embedding_dim=D, strict=True)
+                self.assertIsInstance(emb, CPUPinnedBF16Embedding)
+                self.assertEqual(emb.weight.device.type, "cpu")
+                self.assertEqual(emb.weight.dtype, torch.bfloat16)
+                self.assertEqual(emb.gpu_vram_bytes, 0)
+                # `.to()` must never silently move weight off CPU.
+                emb._apply(lambda t: t)
+                emb.assert_cpu_bf16_placement()
+
+                # Wire mock UVA alias hook & verify load_bf16_weight calls maybe_register_uva() immediately!
+                uva_calls: list[int] = []
+
+                def _mock_uva_hook(cpu_tensor: torch.Tensor) -> torch.Tensor:
+                    uva_calls.append(int(cpu_tensor.data_ptr()))
+                    # Return a zero-copy alias view over the exact same CPU storage to simulate UVA replay.
+                    return cpu_tensor.view(cpu_tensor.shape)
+
+                emb._uva_hook = _mock_uva_hook
+                # Load via vLLM's weight_loader contract (`param.weight_loader(param, loaded_weight)`)
+                emb.weight.weight_loader(emb.weight, w_ref)
+                self.assertTrue(emb._uva_registration_attempted)
+                self.assertEqual(len(uva_calls), 1)
+                self.assertTrue(emb.has_uva)
+
+                # Replay with two distinct token ID batches through the UVA alias path!
+                ids_a = torch.tensor([0, 5, 17, V - 1], dtype=torch.long)
+                ids_b = torch.tensor([3, 12, 2, 19], dtype=torch.long)
+                out_a = emb(ids_a)
+                out_b = emb(ids_b)
+                self.assertEqual(out_a.dtype, torch.bfloat16)
+                self.assertEqual(out_b.dtype, torch.bfloat16)
+                self.assertTrue(torch.equal(out_a, w_ref[ids_a]))
+                self.assertTrue(torch.equal(out_b, w_ref[ids_b]))
+
+                # Fallback when UVA returns None still returns exact rows cleanly.
+                emb._uva_alias = None
+                emb._uva_alias_ptr = None
+                emb._uva_hook = lambda _t: None
+                self.assertFalse(emb.maybe_register_uva())
+                self.assertFalse(emb.has_uva)
+                self.assertTrue(torch.equal(emb(ids_b), w_ref[ids_b]))
+
+        # Non-first PP rank (`PPMissingLayer`) skips cleanly without error.
+        PPMissingLayer = type("PPMissingLayer", (), {})
+        pp_nonfirst = SimpleNamespace(model=SimpleNamespace(embed_tokens=PPMissingLayer()))
+        self.assertIsNone(install_deepseek41_cpu_embedding(pp_nonfirst, num_embeddings=V, embedding_dim=D, strict=True))
+
+        # Fail-closed when `.model` or `.embed_tokens` is missing!
+        with self.assertRaises(RuntimeError):
+            install_deepseek41_cpu_embedding(SimpleNamespace(), num_embeddings=V, embedding_dim=D, strict=True)
+        with self.assertRaises(RuntimeError):
+            install_deepseek41_cpu_embedding(
+                SimpleNamespace(model=SimpleNamespace(embed_tokens=None)),
+                num_embeddings=V,
+                embedding_dim=D,
+                strict=True,
+            )
+
+    # ------------------------------------------------------------------
+    # 11. prepare_model Host-RAM IQ4_NL Engram attachment + known row match
+    # ------------------------------------------------------------------
+    def test_prepare_model_host_engram_attachment_and_sidecar_row_match(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fx = _write_synthetic_dondon_multishard(tmp)
+            shard1 = fx["shard1"]
+            engram_shard = fx["engram_shard"]
+            engram_deq = fx["engram_deq"]  # exact f32 [total_rows, 32]
+            primes = fx["primes"]
+            layer0_rows = sum(primes[:6])
+            layer1_rows = sum(primes[6:])
+
+            old_env = os.environ.get("KAILLM_DEEPSEEK41_ENGRAM")
+            os.environ["KAILLM_DEEPSEEK41_ENGRAM"] = str(engram_shard)
+            try:
+                meta_dir = ds41_meta.prepare_deepseek41_metadata(shard1, cache_dir=tmp / "cache")
+                cfg_json = json.loads((meta_dir / "config.json").read_text(encoding="utf-8"))
+
+                for label, wrap_vl in (("unwrapped", False), ("vl_wrapped", True)):
+                    with self.subTest(model=label):
+                        hf_cfg = SimpleNamespace(**cfg_json)
+                        adapter = Deepseek41GGUFAdapter(hf_cfg)
+                        adapter.prepare_loading(shard1, SimpleNamespace(hf_config=hf_cfg))
+
+                        layers = []
+                        for il in range(4):
+                            engram_mod = (
+                                SimpleNamespace(
+                                    embed_tokens=SimpleNamespace(placeholder=True),
+                                    staged_rows=torch.empty((8, 6, 32), dtype=torch.bfloat16),
+                                )
+                                if il in (1, 3)
+                                else None
+                            )
+                            layers.append(
+                                SimpleNamespace(
+                                    engram=engram_mod,
+                                    ffn=SimpleNamespace(gate=SimpleNamespace(bias_vl=None)),
+                                )
+                            )
+                        inner_lm = SimpleNamespace(
+                            config=hf_cfg,
+                            model=SimpleNamespace(embed_tokens=SimpleNamespace(), layers=layers),
+                        )
+                        model = SimpleNamespace(language_model=inner_lm, config=hf_cfg) if wrap_vl else inner_lm
+
+                        adapter.prepare_model(model)
+                        self.assertIsInstance(inner_lm.model.embed_tokens, CPUPinnedBF16Embedding)
+
+                        emb1 = layers[1].engram.embed_tokens
+                        emb3 = layers[3].engram.embed_tokens
+                        self.assertIsInstance(emb1, Deepseek41GGUFHostEngramEmbedding)
+                        self.assertIsInstance(emb3, Deepseek41GGUFHostEngramEmbedding)
+                        self.assertEqual(emb1.gpu_vram_bytes, 0)
+                        self.assertEqual(emb3.gpu_vram_bytes, 0)
+                        self.assertEqual(emb1.layer_row_offset, 0)
+                        self.assertEqual(emb3.layer_row_offset, layer0_rows)
+                        self.assertEqual(emb1.num_embeddings, layer0_rows)
+                        self.assertEqual(emb3.num_embeddings, layer1_rows)
+                        # Both layers share the exact same host mmap table handle!
+                        self.assertIs(emb1.table, emb3.table)
+
+                        # Known-row dequantization parity against sidecar GGUF for BOTH layers (TP=1)!
+                        idx_l1 = torch.tensor([[0, 11, 24, 41, 60, 83], [5, 15, 30, 50, 70, 100]], dtype=torch.long)
+                        out_l1 = torch.empty((2, 6, 32), dtype=torch.float32)
+                        emb1.lookup(idx_l1, out_l1)
+                        want_l1 = torch.from_numpy(engram_deq[idx_l1.numpy()])
+                        self.assertLess(float((out_l1 - want_l1).abs().max().item()), 1e-5)
+
+                        idx_l3 = torch.tensor([[0, 31, 68, 109, 152, 199], [7, 40, 80, 120, 160, 210]], dtype=torch.long)
+                        out_l3 = torch.empty((2, 6, 32), dtype=torch.float32)
+                        emb3.lookup(idx_l3, out_l3)
+                        want_l3 = torch.from_numpy(engram_deq[(idx_l3 + layer0_rows).numpy()])
+                        self.assertLess(float((out_l3 - want_l3).abs().max().item()), 1e-5)
+
+                        # TP=2 head-sharded lookup parity (rank 0 owns heads 0..2, rank 1 owns heads 3..5)!
+                        r0 = Deepseek41GGUFHostEngramEmbedding(
+                            emb3.table,
+                            num_embeddings=layer1_rows,
+                            dim=32,
+                            head_sizes=primes[6:],
+                            layer_row_offset=layer0_rows,
+                            layer_id=3,
+                            tp_rank=0,
+                            tp_size=2,
+                        )
+                        r1 = Deepseek41GGUFHostEngramEmbedding(
+                            emb3.table,
+                            num_embeddings=layer1_rows,
+                            dim=32,
+                            head_sizes=primes[6:],
+                            layer_row_offset=layer0_rows,
+                            layer_id=3,
+                            tp_rank=1,
+                            tp_size=2,
+                        )
+                        out_r0 = torch.empty((2, 3, 32), dtype=torch.float32)
+                        out_r1 = torch.empty((2, 3, 32), dtype=torch.float32)
+                        r0.lookup(idx_l3, out_r0)
+                        r1.lookup(idx_l3, out_r1)
+                        gathered = torch.cat([out_r0, out_r1], dim=1)
+                        self.assertLess(float((gathered - want_l3).abs().max().item()), 1e-5)
+            finally:
+                if old_env is None:
+                    os.environ.pop("KAILLM_DEEPSEEK41_ENGRAM", None)
+                else:
+                    os.environ["KAILLM_DEEPSEEK41_ENGRAM"] = old_env
+
+    # ------------------------------------------------------------------
+    # 12. Rank-local TP-sharded ITQ-MoE on `.ffn` across ALL 40 layers (ZERO 4× replication!)
+    # ------------------------------------------------------------------
+    def test_tp_rank_local_itq_moe_ffn_40_layers_no_replication(self) -> None:
+        num_layers = 40
+        hidden_size = 64
+        moe_inter = 32
+        n_experts = 16  # 4 experts/rank on TP=4 (exact analogue of 384 -> 96/rank!)
+        top_k = 4
+        comp_rank = 8
+        tp_size = 4
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            gguf_path = tmp / "ds41-chima-40L.gguf"
+            lut_rng = np.random.default_rng(777)
+            table_v4 = lut_rng.integers(-120, 121, size=(4096, 4), dtype=np.int8)
+            Vs = [4] * n_experts
+            bps_list = [4 + (e % 3) * 2 for e in range(n_experts)]  # mixed bps across experts!
+
+            w = gguf.GGUFWriter(str(gguf_path), arch="deepseek41")
+            w.add_name("DeepSeek-V4.1-40L-TP-Test")
+            w.add_uint32(KEY_VERSION, COMP_VERSION)
+            w.add_uint32(KEY_RANK, comp_rank)
+            w.add_uint32(KEY_PASS_RANK, 0)
+            manifest = {"version": 1, "tensors": {}}
+            rng = torch.Generator().manual_seed(2027)
+
+            for il in range(num_layers):
+                su_gu = lut_rng.choice(np.array([-1, 1], dtype=np.int8), size=(hidden_size,))
+                for part, m, n, rot_in, rot_out in (
+                    ("gate", moe_inter, hidden_size, "block64", "block32"),
+                    ("up", moe_inter, hidden_size, "block64", "block32"),
+                    ("down", hidden_size, moe_inter, "block32", "block64"),
+                ):
+                    logical = f"blk.{il}.ffn_{part}_exps.weight"
+                    stem = f"blk.{il}.ffn_{part}_exps.itq"
+                    total_bytes = sum(
+                        yaqa_gguf.itq_moe_stream_bytes(m, n, V, bps) for V, bps in zip(Vs, bps_list)
+                    )
+                    stream_i8 = lut_rng.integers(-128, 128, size=(total_bytes,), dtype=np.int8)
+                    su = su_gu if part in ("gate", "up") else lut_rng.choice(np.array([-1, 1], dtype=np.int8), size=(n,))
+                    sv = lut_rng.choice(np.array([-1, 1], dtype=np.int8), size=(m,))
+                    wscale = lut_rng.uniform(0.001, 0.003, size=(n_experts,)).astype(np.float32)
+                    pos = lut_rng.uniform(0.9, 1.1, size=(n_experts, m)).astype(np.float16)
+                    comps = {
+                        "stream": f"{stem}.stream",
+                        "su": f"{stem}.su",
+                        "sv": f"{stem}.sv",
+                        "wscale": f"{stem}.wscale",
+                        "post_output_scale": f"{stem}.post_output_scale",
+                        "table_v4": "itq.table.v4t12",
+                    }
+                    w.add_tensor(comps["stream"], stream_i8, raw_dtype=gguf.GGMLQuantizationType.I8)
+                    w.add_tensor(comps["su"], su, raw_dtype=gguf.GGMLQuantizationType.I8)
+                    w.add_tensor(comps["sv"], sv, raw_dtype=gguf.GGMLQuantizationType.I8)
+                    w.add_tensor(comps["wscale"], wscale, raw_dtype=gguf.GGMLQuantizationType.F32)
+                    w.add_tensor(comps["post_output_scale"], pos, raw_dtype=gguf.GGMLQuantizationType.F16)
+                    manifest["tensors"][logical] = {
+                        "version": 1,
+                        "codec": "itq-moe",
+                        "shape": [n_experts, m, n],
+                        "L": 16,
+                        "hash": "mul",
+                        "layout": "tile16-rowmajor-steps-lsb",
+                        "V": list(Vs),
+                        "bps": list(bps_list),
+                        "rotation_in": rot_in,
+                        "rotation_out": rot_out,
+                        "components": comps,
+                    }
+                ca = (torch.randn((comp_rank, hidden_size), generator=rng) * 0.05).to(torch.bfloat16)
+                cb = (torch.randn((hidden_size, comp_rank), generator=rng) * 0.05).to(torch.bfloat16)
+                _add_bf16(w, f"blk.{il}.ffn_comp_a.weight", ca)
+                _add_bf16(w, f"blk.{il}.ffn_comp_b.weight", cb)
+
+            w.add_tensor("itq.table.v4t12", table_v4, raw_dtype=gguf.GGMLQuantizationType.I8)
+            w.add_string("yaqa.manifest", json.dumps(manifest, separators=(",", ":")))
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file(progress=False)
+            w.close()
+
+            cfg = SimpleNamespace(
+                num_hidden_layers=num_layers,
+                hidden_size=hidden_size,
+                moe_intermediate_size=moe_inter,
+                n_routed_experts=n_experts,
+                num_experts_per_tok=top_k,
+                deepseek41_has_itq_moe=True,
+                deepseek41_itq_moe_layers=list(range(num_layers)),
+                deepseek41_has_comp=True,
+            )
+
+            # Shared deterministic gate + shared_experts weights across TP=1 reference and TP=4 ranks.
+            gate_w = torch.randn((n_experts, hidden_size), generator=torch.Generator().manual_seed(55)) * 0.1
+            gate_b = torch.linspace(-0.2, 0.2, n_experts)
+            sh_w1 = torch.randn((moe_inter, hidden_size), generator=torch.Generator().manual_seed(56)) * 0.05
+            sh_w3 = torch.randn((moe_inter, hidden_size), generator=torch.Generator().manual_seed(57)) * 0.05
+            sh_w2 = torch.randn((hidden_size, moe_inter), generator=torch.Generator().manual_seed(58)) * 0.05
+
+            class _MockGate(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.weight = torch.nn.Parameter(gate_w.clone(), requires_grad=False)
+                    self.e_score_correction_bias = torch.nn.Parameter(gate_b.clone(), requires_grad=False)
+                    self.bias_vl = None
+
+                def forward(self, x):
+                    return F.linear(x.float(), self.weight.float()), None
+
+            class _MockSharedShard(torch.nn.Module):
+                def __init__(self, r: int, s: int):
+                    super().__init__()
+                    step = moe_inter // s
+                    self.w1 = sh_w1[r * step : (r + 1) * step]
+                    self.w3 = sh_w3[r * step : (r + 1) * step]
+                    self.w2 = sh_w2[:, r * step : (r + 1) * step]
+
+                def forward(self, x):
+                    g = F.linear(x.float(), self.w1)
+                    u = F.linear(x.float(), self.w3)
+                    act = clamped_swiglu(g, u, limit=10.0)
+                    return F.linear(act, self.w2).to(x.dtype)
+
+            def _build_mock_model(r: int, s: int, *, wrap_vl: bool):
+                layers = []
+                for il in range(num_layers):
+                    gate = _MockGate()
+                    shared = _MockSharedShard(r, s)
+                    ex = Deepseek41ITQExperts(
+                        num_experts=n_experts,
+                        top_k=top_k,
+                        hidden_size=hidden_size,
+                        moe_intermediate_size=moe_inter,
+                        swiglu_limit=10.0,
+                        renormalize=True,
+                        scoring_func="sqrtsoftplus",
+                        routed_scaling_factor=1.5,
+                        gate=gate,
+                        shared_experts=shared,
+                        reduce_results=False,
+                        tp_rank=r,
+                        tp_size=s,
+                        prefix=f"model.layers.{il}.ffn.experts",
+                    )
+                    layers.append(SimpleNamespace(ffn=SimpleNamespace(gate=gate, shared_experts=shared, experts=ex)))
+                lm = SimpleNamespace(config=cfg, gguf_paths=[str(gguf_path)], model=SimpleNamespace(layers=layers))
+                return SimpleNamespace(language_model=lm, config=cfg, gguf_paths=[str(gguf_path)]) if wrap_vl else lm
+
+            # Load unsharded TP=1 reference (wrapped in VL to exercise unwrap path too!)
+            ref_model = _build_mock_model(0, 1, wrap_vl=True)
+            n_itq_ref, n_comp_ref = load_deepseek41_itq_and_comp(ref_model, device="cpu", tp_rank=0, tp_size=1, strict=True)
+            self.assertEqual(n_itq_ref, num_layers)
+            self.assertEqual(n_comp_ref, num_layers)
+
+            ref_layers = ref_model.language_model.model.layers
+            ref_stream_bytes = sum(
+                l.ffn.experts.itq_gate_up.gate.words.nbytes
+                + l.ffn.experts.itq_gate_up.up.words.nbytes
+                + l.ffn.experts.itq_down.words.nbytes
+                for l in ref_layers
+            )
+
+            # Load 4 TP ranks onto `.ffn` (alternating wrapped/unwrapped!) and verify ZERO 4× replication!
+            rank_models = []
+            total_rank_stream_bytes = 0
+            covered_ranges_l0: list[tuple[int, int]] = []
+            for r in range(tp_size):
+                m_r = _build_mock_model(r, tp_size, wrap_vl=(r % 2 == 1))
+                n_itq, n_comp = load_deepseek41_itq_and_comp(m_r, device="cpu", tp_rank=r, tp_size=tp_size, strict=True)
+                self.assertEqual(n_itq, num_layers)
+                # Only rank 0 loads LayerCompensator so AllReduce adds comp exactly 1×!
+                self.assertEqual(n_comp, num_layers if r == 0 else 0)
+                lm_r = getattr(m_r, "language_model", m_r)
+                for il in range(num_layers):
+                    ex = lm_r.model.layers[il].ffn.experts
+                    self.assertEqual(ex.expert_start, r * (n_experts // tp_size))
+                    self.assertEqual(ex.expert_end, (r + 1) * (n_experts // tp_size))
+                    self.assertEqual(ex.num_local_experts, n_experts // tp_size)
+                    self.assertEqual(ex.itq_gate_up.E, n_experts // tp_size)
+                    self.assertEqual(ex.itq_down.E, n_experts // tp_size)
+                    self.assertTrue(ex.itq_down.allow_negative_ids)
+                    self.assertEqual(ex.comp is not None, r == 0)
+                    total_rank_stream_bytes += (
+                        ex.itq_gate_up.gate.words.nbytes
+                        + ex.itq_gate_up.up.words.nbytes
+                        + ex.itq_down.words.nbytes
+                    )
+                ex0 = lm_r.model.layers[0].ffn.experts
+                covered_ranges_l0.append((ex0.expert_start, ex0.expert_end))
+                rank_models.append(lm_r)
+
+            self.assertEqual(covered_ranges_l0, [(0, 4), (4, 8), (8, 12), (12, 16)])
+            # Sum of stream bytes across ALL 4 ranks equals 1× unsharded (up to <=4B/stage word alignment pad)!
+            max_align_pad = num_layers * 3 * tp_size * 4
+            self.assertLessEqual(abs(total_rank_stream_bytes - ref_stream_bytes), max_align_pad)
+            self.assertLess(total_rank_stream_bytes, ref_stream_bytes * 1.1)
+
+            # Numerical forward parity: sum of 4 rank-local partials == TP=1 full output across layers 0 & 39!
+            x = torch.randn((6, hidden_size), generator=torch.Generator().manual_seed(999), dtype=torch.bfloat16)
+            for check_layer in (0, 39):
+                ref_out = ref_layers[check_layer].ffn.experts.forward_local_partial(x).float()
+                tp_sum = sum(
+                    rm.model.layers[check_layer].ffn.experts.forward_local_partial(x).float()
+                    for rm in rank_models
+                )
+                max_diff = float((tp_sum - ref_out).abs().max().item())
+                self.assertLess(
+                    max_diff,
+                    2e-2,
+                    f"Layer {check_layer} TP=4 sharded ITQ-MoE partial sum drifted from TP=1: {max_diff}",
+                )
+
+    # ------------------------------------------------------------------
+    # 13. Synthesized GGUF tokenizer preserves low-ID specials & exact 99,092 Engram cvocab
+    # ------------------------------------------------------------------
+    def test_synthesized_gguf_tokenizer_compressed_vocab_99092(self) -> None:
+        from tokenizers import Regex, Tokenizer, normalizers
+
+        def _build_compressed_vocab(tok: Tokenizer) -> tuple[list[int], int]:
+            sentinel = "\ue000"
+            norm = normalizers.Sequence(
+                [
+                    normalizers.NFKC(),
+                    normalizers.NFD(),
+                    normalizers.StripAccents(),
+                    normalizers.Lowercase(),
+                    normalizers.Replace(Regex(r"[ \t\r\n]+"), " "),
+                    normalizers.Replace(Regex(r"^ $"), sentinel),
+                    normalizers.Strip(),
+                    normalizers.Replace(sentinel, " "),
+                ]
+            )
+            k2i: dict[str, int] = {}
+            out: list[int] = []
+            for tid in range(tok.get_vocab_size()):
+                txt = tok.decode([tid], skip_special_tokens=False)
+                key = tok.id_to_token(tid) if "\ufffd" in txt else (norm.normalize_str(txt) or txt)
+                cid = k2i.get(key)
+                if cid is None:
+                    cid = len(k2i)
+                    k2i[key] = cid
+                out.append(cid)
+            return out, len(k2i)
+
+        # Synthetic low-ID special tokens (0, 1, 2) + normal base tokens + trailing added tokens
+        synth_tokens = [
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜▁pad▁｜>",
+            "hello",
+            "Hello",
+            "world",
+            "<｜place▁holder▁no▁0｜>",
+        ]
+        synth_types = [3, 3, 3, 1, 1, 1, 3]
+        tok_dict, _ = ds41_meta.deepseek41_tokenizer_dicts(
+            {
+                "tokenizer.ggml.pre": "deepseek-v3",
+                "tokenizer.ggml.tokens": synth_tokens,
+                "tokenizer.ggml.token_type": synth_types,
+                "tokenizer.ggml.merges": [],
+                "tokenizer.ggml.bos_token_id": 0,
+                "tokenizer.ggml.eos_token_id": 1,
+                "tokenizer.ggml.padding_token_id": 2,
+            }
+        )
+        # IDs 0, 1, 2 MUST be present in BOTH model.vocab AND added_tokens; ID 6 only in added_tokens!
+        for tid in (0, 1, 2):
+            self.assertEqual(tok_dict["model"]["vocab"][synth_tokens[tid]], tid)
+        self.assertNotIn(synth_tokens[6], tok_dict["model"]["vocab"])
+        t_small = Tokenizer.from_str(json.dumps(tok_dict))
+        self.assertEqual(t_small.decode([0], skip_special_tokens=False), "<｜begin▁of▁sentence｜>")
+        self.assertEqual(t_small.decode([1], skip_special_tokens=False), "<｜end▁of▁sentence｜>")
+        self.assertEqual(t_small.decode([2], skip_special_tokens=False), "<｜▁pad▁｜>")
+        _, small_cvocab = _build_compressed_vocab(t_small)
+        # "hello" & "Hello" collapse -> 7 tokens become 6 distinct compressed IDs!
+        self.assertEqual(small_cvocab, 6)
+
+        # Full 129,280-token exact parity against upstream/tokenizer.json (when present)
+        upstream_tok_path = FORGE_DIR / "upstream" / "tokenizer.json"
+        if upstream_tok_path.is_file():
+            raw = json.loads(upstream_tok_path.read_text(encoding="utf-8"))
+            mv = raw["model"]["vocab"]
+            at_by_id = {x["id"]: x for x in raw["added_tokens"]}
+            n_tok = max(max(mv.values()), max(at_by_id)) + 1
+            tokens = [""] * n_tok
+            types = [1] * n_tok
+            for t, idx in mv.items():
+                tokens[idx] = t
+            for idx, x in at_by_id.items():
+                tokens[idx] = x["content"]
+                types[idx] = 3 if x.get("special") else 4
+            merges = [" ".join(m) if isinstance(m, list) else m for m in raw["model"]["merges"]]
+            syn_dict, _ = ds41_meta.deepseek41_tokenizer_dicts(
+                {
+                    "tokenizer.ggml.pre": "deepseek-v3",
+                    "tokenizer.ggml.tokens": tokens,
+                    "tokenizer.ggml.token_type": types,
+                    "tokenizer.ggml.merges": merges,
+                    "tokenizer.ggml.bos_token_id": 0,
+                    "tokenizer.ggml.eos_token_id": 1,
+                    "tokenizer.ggml.padding_token_id": 2,
+                }
+            )
+            m_up, c_up = _build_compressed_vocab(Tokenizer.from_str(json.dumps(raw)))
+            m_syn, c_syn = _build_compressed_vocab(Tokenizer.from_str(json.dumps(syn_dict)))
+            self.assertEqual(c_up, 99092)
+            self.assertEqual(c_syn, 99092)
+            self.assertEqual(m_syn, m_up)
 
 
 if __name__ == "__main__":
