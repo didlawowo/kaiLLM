@@ -626,7 +626,6 @@
     "vllm_gguf_plugin/qwen4/qsa_prepare_sm86.py": "95e5c77282d84fc149d3d8e110a8f5fbe2bd6bae76a3527c29740cf03f8017d4",
     "vllm_gguf_plugin/qwen4/qsa_prepare_sm86_kernel.py": "ed51beebb9d9cb2811d2f85ebb34a3b163a9b215ebbda5450a4716de3686d15f",
     "vllm-overrides/vllm/models/qwen4_exp/nvidia/ops/qsa_kv_packing.py": "8ba5f87b3299c01eb1fa644a6d49211f33611e33d8882f6d9649f24bda091002",
-    "vllm_gguf_plugin/qwen4/qsa_fp4_kv.py": "ad79edd87ddd9ed63a9178bfc53fc62ec53408ae029e15741c5cab7dfe058263",
-    "vllm_gguf_plugin/qwen4/qsa_fp4_kv_kernel.py": "0c67c95731f77b51fbd01ee606c166c87db4fd6c20f9167f6279527aebb9974e"
+    "vllm_gguf_plugin/qwen4/qsa_fp4_kv.py": "ad79edd87ddd9ed63a9178bfc53fc62ec53408ae029e15741c5cab7dfe058263"
   }
 }
