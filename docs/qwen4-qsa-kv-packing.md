@@ -42,5 +42,6 @@ gain; `fp4` is the one to use.
 
 ## Checks
 
-`tests/test_qwen4_qsa_fp4_kv.py` covers the host reference. `tests/gpu/check_qwen4_qsa_kv_packed.py`
+`tests/test_qwen4_qsa_kv_packing.py` covers the option and the layouts, and
+`tests/test_qwen4_qsa_fp4_kv.py` the host reference. `tests/gpu/check_qwen4_qsa_kv_packed.py`
 compares the kernels with it on a free card: stored bytes, attention output, timing.

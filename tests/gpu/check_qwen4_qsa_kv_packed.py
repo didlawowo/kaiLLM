@@ -8,12 +8,16 @@ For each layout (fp4, k8v4), at the size of Qwen4-35B-A3B (2 KV heads, 256 value
    other cell untouched;
 2. ``qsa_sparse_paged_attention`` over that cache must match the same attention computed in
    float32 from the dequantized values;
-3. on a card, the median time of both next to plain fp8.
+3. on a card, the median time of both next to plain fp8, and no kernel compiled by the first
+   writes after the startup warmup.
+
+The Triton interpreter gets the attention kernel wrong even on a plain BF16 cache, so without a
+card only the writes are checked.
 
 Never on a card that is serving:
 
     CUDA_VISIBLE_DEVICES=<free card> $PY tests/gpu/check_qwen4_qsa_kv_packed.py
-    TRITON_INTERPRET=1 $PY tests/gpu/check_qwen4_qsa_kv_packed.py --device cpu   # fp4 only, no timing
+    TRITON_INTERPRET=1 $PY tests/gpu/check_qwen4_qsa_kv_packed.py --device cpu   # fp4 writes only
 """
 
 from __future__ import annotations
@@ -194,8 +198,8 @@ def main() -> int:
     # The fp8 byte decode is inline PTX: the interpreter only runs the fp4 path.
     modes = (args.modes or ("off,fp4,k8v4" if cuda else "fp4")).split(",")
     tokens = args.tokens or (4096 if cuda else 8)
-    ctx, width = args.ctx or (65536 if cuda else 64), args.width or (2048 if cuda else 32)
-    rows = [int(r) for r in (args.rows or ("1,4,8,64,2048" if cuda else "2")).split(",")]
+    ctx, width = args.ctx or 65536, args.width or 2048
+    rows = [int(r) for r in (args.rows or "1,4,8,64,2048").split(",")]
     ok = True
     for mode in modes:
         if mode != packing.OFF:
@@ -204,7 +208,7 @@ def main() -> int:
                 ok &= check_store_warmup(mode, dev)
             for amplitude in (1e-3, 3e-2, 1.0, 37.0, 900.0):
                 ok &= check_store(mode, tokens, amplitude, dev)
-    for count in rows:
+    for count in rows if cuda else ():
         for mode in modes:
             ok &= check_attention(mode, count, ctx, width, count > 64, args.iters, dev)[0]
     print("PASS" if ok else "FAIL")
