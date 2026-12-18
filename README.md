@@ -24,8 +24,10 @@ inference, and exposes an OpenAI-compatible API.
   MLA support, numeric `reasoning_effort` (`1–100`), and native `deepseek_v41`
   reasoning and tool-call parsers. On [4× RTX PRO 6000](speed.md#gpu-pro-6000-4),
   `UD-IQ1_S` reaches `71.5 tok/s` at `c=1` up to `725.3 agg tok/s` at `c=64`,
-  and runs `1.82×` faster than `llama-server` on the same-suite `c=32`
-  `agentic_proxy` workload (`214.5` vs `117.8 tok/s`).
+  and achieves `1.82×` higher aggregate generated-token throughput than
+  `llama-server` on the same-suite `c=32` `agentic_proxy` workload (`214.5` vs
+  `117.8 tok/s`; `1.77×` elapsed wall-time speedup, `162.2 s` vs `287.8 s`,
+  `34,788` vs `33,895` gen tokens).
 
   **Recommended TP4 serving settings** (defaults to `--enable-prefix-caching`
   and `--max-num-batched-tokens 8192` for `deepseek41`):

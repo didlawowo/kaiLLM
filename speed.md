@@ -1722,9 +1722,9 @@ Measured end-to-end over HTTP on 1× RTX PRO 6000 Blackwell (`sm_120`, `max_mode
 
 ### DeepSeek-V4.1-Flash-1214
 
-#### Unsloth `UD-IQ1_S` TP4 serving (December 18)
+#### Unsloth `UD-IQ1_S` TP4 serving (December 17)
 
-Measured on `4 × RTX PRO 6000 Blackwell` (`--tensor-parallel-size 4`, `393K` context, CPU-pinned BF16 `token_embd`, native shard-5 host-mmap `IQ4_NL` Engram, `--enable-prefix-caching`, `--max-num-batched-tokens 8192`).
+Measured on `4 × RTX PRO 6000 Blackwell` (`--tensor-parallel-size 4`, `393K` context, CPU-pinned BF16 `token_embd`, native shard-5 host-mmap `IQ4_NL` Engram) with **prefix caching off and `--max-num-batched-tokens 2048`** (`2f0baa6` defaults; separate from the newer `e49919c` serving defaults of `--enable-prefix-caching` and `--max-num-batched-tokens 8192`).
 
 | Workload | Concurrency | kaiLLM | llama-server | Notes |
 |---|---:|---:|---:|---|
@@ -1732,7 +1732,7 @@ Measured on `4 × RTX PRO 6000 Blackwell` (`--tensor-parallel-size 4`, `393K` co
 | Short-prompt sweep (`256`-tok cap) | `c=16` | **358.9 agg tok/s** | — | batched decode |
 | Short-prompt sweep (`256`-tok cap) | `c=32` | **498.8 agg tok/s** | — | batched decode |
 | Short-prompt sweep (`256`-tok cap) | `c=64` | **725.3 agg tok/s** | — | batched decode |
-| Same-suite `agentic_proxy` (`34` items) | `c=32` | **214.5 tok/s** (`34,788` tok / `162.2 s`) | 117.8 tok/s (`33,895` tok / `287.8 s`) | **`1.82×` faster** than `llama-server` |
+| Same-suite `agentic_proxy` (`34` items) | `c=32` | **214.5 tok/s** (`34,788` tok / `162.2 s`) | 117.8 tok/s (`33,895` tok / `287.8 s`) | **`1.82×` aggregate gen-tok/s** (`1.77×` wall-time speedup: `162.2 s` vs `287.8 s`) |
 | `scicode` (`20` parents / `84` subtasks) | `c=20` | **299.1 tok/s** sustained | — | `564,697` gen tok in `31m28s` (incl. grading) |
 
 <a id="gpu-dgx-spark-1"></a>
