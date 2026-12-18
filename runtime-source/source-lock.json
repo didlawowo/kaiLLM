@@ -420,7 +420,7 @@
     "vllm_gguf_plugin/quantization/config.py": "96c189786529614008f9c41d42512b63c6e1c650028419bfddbf66d27f247ac2",
     "vllm_gguf_plugin/quantization/diffusion_config.py": "8859a890e3d9f6f9905fae5e8dc1913c5337559883707db484fefdca456a0531",
     "vllm_gguf_plugin/quantization/extra_repack.py": "66c33dd80340ee9797b6b74cd1a619c6cdd154a792ca6b364fac24039b87a4c7",
-    "vllm_gguf_plugin/quantization/fused_moe.py": "6ac36d7c5c4d913ffe5cebf479e091a23dfd52ba8e62bd973090c5fc6b7b6d38",
+    "vllm_gguf_plugin/quantization/fused_moe.py": "8ae481cada240b569e0dfaa47f83870dfbef236bb03fa2f331fe4620467c5236",
     "vllm_gguf_plugin/quantization/gguf_repack.py": "73ed009a5dbaa1efad7e589c42871a9b2ef32f022ab10b837be4a843c2205973",
     "vllm_gguf_plugin/quantization/humming.py": "a6b35c222777f5c5ad2fe5764e9814e616554be63a2dc60bb2dbc61f774ae064",
     "vllm_gguf_plugin/quantization/inactive_padding.py": "f797d8b0e21fb6b323e05fd9177b40d24efedf0545f51e16a4c9c78bb171ee38",
@@ -454,7 +454,7 @@
     "vllm_gguf_plugin/quantization/ordinary_marlin_physical.py": "e793d53071d5c6a1ba0c9422890bb8a3331e0ed1a27788a2fb74ada98e640ecf",
     "vllm_gguf_plugin/quantization/ordinary_marlin_physical_prepare.py": "aac85bc45416af05a2c88090abea89549fb732b5b4b0e41b362110e1eba137a9",
     "vllm_gguf_plugin/quantization/packed_embedding.py": "3058030e94bec3e972b2bec2296d330b8fd0bc768b4359acecab3597605e1dd4",
-    "vllm_gguf_plugin/quantization/params.py": "da70a70af352de96d9788b4fd68795c8587611d3961eb5b1a90623f30188eefd",
+    "vllm_gguf_plugin/quantization/params.py": "306e3bfaf762bf6f9c97b79165985857d12de8a961147d732b4d6b2d3231af78",
     "vllm_gguf_plugin/quantization/physical_cache_splitk.py": "594436ee9d6c8e5b117aa7104419d8a14689dca62df05047d6b984f813117808",
     "vllm_gguf_plugin/quantization/prefill_context.py": "ed535c4d89559f7d3f786d8d44b791e38038b173a712d661fb8cb5b18b101cbb",
     "vllm_gguf_plugin/quantization/q6_precision.py": "1be20b093107f7816ce435f481f34c670729cf51882cfdbe186b0dc0ee1056f4",
@@ -507,7 +507,7 @@
     "vllm_gguf_plugin/qwen35_graph_gdn.py": "82c75b0ca42550eddc65be0db8d1d437f6be055441f4bcd85eb82151d75f4f99",
     "vllm_gguf_plugin/qwen35_metadata.py": "71841d124570b43aa1b4beceb11ca91ff84b4dfa2ad64c3aaaafbb71403f0da0",
     "vllm_gguf_plugin/qwen4/__init__.py": "3e9e3d50f87635389b9a39b9727545551657f9c5b971f0a348378e5ca529b415",
-    "vllm_gguf_plugin/qwen4/draft_graphs.py": "9f6426d8a508bd9f95462d27028144f75698b6ef48b79ff424fda75e3a8ea746",
+    "vllm_gguf_plugin/qwen4/draft_graphs.py": "b5af0b500f1bb8ef021e78162eb103b57818bb087d2a1b27bd29fe4e561d5afb",
     "vllm_gguf_plugin/qwen4/engram.py": "40f26cc8e62601acb25aae83388cc53e6de65790be46a5db3efa04d84576317d",
     "vllm_gguf_plugin/qwen4/moe.py": "e513b5e9e1a1f8e2cb48e48b493a0062e3aa57f8115d2ea64a99777bc76262c2",
     "vllm_gguf_plugin/qwen4/mtp_quant.py": "680bdbd4c7b757b6042a4e1ed097cc98124e2c6917f6223da14aaee3558735cf",
@@ -624,7 +624,7 @@
     "vllm_gguf_plugin/weights_adapter/lfm3.py": "7b14b76326616f5539640eab1212f1246973eae95983a90bd95b85fdc55b091f",
     "vllm_gguf_plugin/weights_adapter/nanbeige.py": "2e7d17a0235c96a9fcf82ef905fdc7f82e18b669f9b2912afe88a6b053caba9d",
     "vllm_gguf_plugin/weights_adapter/qwen35.py": "4944bef26178e0ee59fc6ba796ccfdf5d154c62bd685bc6df40e1c0d94671707",
-    "vllm_gguf_plugin/weights_adapter/qwen4.py": "940f9ca7b9b7e4c4ba1ef6ad391f532566360c8fd1e75e0f2e1f50376c61361f",
+    "vllm_gguf_plugin/weights_adapter/qwen4.py": "d698f50f5e78af981c39efd76a6d57afe507f0008e6a6499ad793c15382e4b3b",
     "vllm_gguf_plugin/yaqa_gguf.py": "9cf739f5604a614aba485972db1f4b634f7324aa68680802e0a8d91b99c3ee58"
   }
 }
