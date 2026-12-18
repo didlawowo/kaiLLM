@@ -22,7 +22,10 @@ inference, and exposes an OpenAI-compatible API.
   clamped SwiGLU `10.0`), CPU-pinned BF16 `token_embd` with zero-copy CUDA UVA,
   zero-VRAM host-mmap `IQ4_NL` Engram (`--ple`), SM120 `block_size=64` sparse
   MLA support, numeric `reasoning_effort` (`1–100`), and native `deepseek_v41`
-  reasoning and tool-call parsers.
+  reasoning and tool-call parsers. On [4× RTX PRO 6000](speed.md#gpu-pro-6000-4),
+  `UD-IQ1_S` reaches `71.5 tok/s` at `c=1` up to `725.3 agg tok/s` at `c=64`,
+  and runs `1.82×` faster than `llama-server` on the same-suite `c=32`
+  `agentic_proxy` workload (`214.5` vs `117.8 tok/s`).
 
   **Recommended TP4 serving settings** (defaults to `--enable-prefix-caching`
   and `--max-num-batched-tokens 8192` for `deepseek41`):
