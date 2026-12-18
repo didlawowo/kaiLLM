@@ -13,39 +13,15 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
-- **December 18, 2026 · DeepSeek-V4.1-Flash-1214 (`deepseek41`: Chimachima ITQ-MoE, Dondon, and Unsloth `UD-IQ1_S/M`).**
-  Added native serving for `DeepSeek-V4.1-Flash-1214` across kaiPTQ
-  `ITQ-MoE` (`chimachima-90gb`), stock 3D-stacked GGML GGUFs (`dondon-120gb`),
-  and Unsloth `UD-IQ1_S` / `UD-IQ1_M` checkpoints. Includes rank-local TP4
-  expert sharding (`1×` total expert VRAM across GPUs, preserving full
-  `moe_intermediate_size=2304` for all `QK_K=256` Blackwell CUDA kernels and
-  clamped SwiGLU `10.0`), CPU-pinned BF16 `token_embd` with zero-copy CUDA UVA,
-  zero-VRAM host-mmap `IQ4_NL` Engram (`--ple`), SM120 `block_size=64` sparse
-  MLA support, numeric `reasoning_effort` (`1–100`), and native `deepseek_v41`
-  reasoning and tool-call parsers. On [4× RTX PRO 6000](speed.md#gpu-pro-6000-4),
-  `UD-IQ1_S` reaches `71.5 tok/s` at `c=1` up to `725.3 agg tok/s` at `c=64`,
-  and achieves `1.82×` higher aggregate generated-token throughput than
-  `llama-server` on the same-suite `c=32` `agentic_proxy` workload (`214.5` vs
-  `117.8 tok/s`; `1.77×` elapsed wall-time speedup, `162.2 s` vs `287.8 s`,
-  `34,788` vs `33,895` gen tokens).
-
-  **Recommended TP4 serving settings** (defaults to `--enable-prefix-caching`
-  and `--max-num-batched-tokens 8192` for `deepseek41`):
-  ```bash
-  kaillm serve /path/to/model-00001-of-00003.gguf \
-    --ple /path/to/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
-    --tensor-parallel-size 4 \
-    --max-model-len 393216 \
-    --max-num-seqs 64 \
-    --max-num-batched-tokens 8192 \
-    --enable-prefix-caching \
-    --enable-auto-tool-choice \
-    --tool-call-parser deepseek_v41 \
-    --reasoning-parser deepseek_v41
-  ```
-  Recommended sampling: `reasoning_effort=50`, `temperature=1.0`, `top_p=1.0`,
-  `top_k=-1`, `min_p=0.0` (omit `--ple` for Unsloth GGUFs that bundle
-  `per_layer_token_embd.weight` in their final shard).
+- **December 18, 2026 · DeepSeek-V4.1-Flash-1214 (`deepseek41`).**
+  Added TP4 serving for `DeepSeek-V4.1-Flash-1214` across Chimachima `ITQ-MoE`,
+  Dondon GGUFs, and Unsloth `UD-IQ1_S`/`UD-IQ1_M` with rank-local expert
+  sharding, zero-VRAM host Engram (`--ple`), CPU BF16 embeddings (UVA), numeric
+  `reasoning_effort`, and `deepseek_v41` reasoning/tool parsers. On
+  [4× RTX PRO 6000](speed.md#gpu-pro-6000-4), `UD-IQ1_S` reaches `71.5 tok/s`
+  at `c=1`, `725.3 tok/s` at `c=64`, and `1.82×` higher aggregate
+  generated-token throughput (`1.77×` wall-time speedup) than `llama-server` at
+  `c=32`. [Serving settings](#deepseek-v41-flash-1214-tp4-and-external-engram)
 - **December 14, 2026 · Serving plans (`--plan`), activation quantization (`--act`), unified `--consensus`, and native Windows support.**
   Added `--plan exact|balanced|fast|max-speed`, `--act auto|i8|fp8|none`,
   lossless MTP draft quantization, and automatic free-VRAM KV sizing across
@@ -102,6 +78,10 @@ inference, and exposes an OpenAI-compatible API.
   opt-in `--enable-prefix-caching` (`5.5–27×` multi-turn TTFT speedup).
   [Release notes](docs/release-notes.md#december-3-2026) ·
   [RTX 3090](speed.md#gpu-3090-1-inkling-dec3)
+
+<details>
+<summary>Older updates (December 3, 2026 and earlier)</summary>
+
 - **December 3, 2026 · Cross-architecture Inkling 2 Mini optimizations (RTX 5090, DGX Spark, RTX 3080, RTX 3050).**
   Added Triton Tensor-Core draft attention (`19.4×` faster on RTX 5090),
   inlined ITQ decode with hybrid NVFP4 side-stream overlap, GB10 batch-64 exact
@@ -122,10 +102,6 @@ inference, and exposes an OpenAI-compatible API.
   `Q1_0_XS` keeps `84.8%` of layer visits in VRAM and reaches `25.5 / 26.7 tok/s`
   exact B=1 (`28.2 tok/s` coding with lossless `--dspark K=5`).
   [RTX 3050 results](speed.md#gpu-3050-1-model-inkling)
-
-<details>
-<summary>Older updates (December 2, 2026 and earlier)</summary>
-
 - **December 2, 2026 · Available on `main`.** Faster Inkling 2 Mini serving on
   Blackwell with CUDA MoE kernels for 21 formats, fused ITQ and NVFP4 experts,
   and faster dense projections, routing, and attention at higher batch sizes.
@@ -207,6 +183,7 @@ The GPU links open the corresponding results in the speed report.
 | **Hy4 Flash** | [Xylolabs/Hy4-flash-GGUF](https://huggingface.co/Xylolabs/Hy4-flash-GGUF) (IQ2_M-E4) | [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-hy4) |
 | **Qwen4-35B-A3B** | [kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ](https://huggingface.co/kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [kaitchup/Qwen4-35B-A3B-dondon-GGUF](https://huggingface.co/kaitchup/Qwen4-35B-A3B-dondon-GGUF) (IQ2_XXS, IQ2_XS, Q2_K_S, Q3_K_S) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ1_S, UD-IQ2_XXS, UD-Q2_K_XL, UD-Q4_K_XL, 2-shard) | [GTX 1660 SUPER](speed.md#gpu-1660s-1-model-qwen4) · [RTX 2060](speed.md#gpu-2060-1-model-qwen4) · [RTX 3090](speed.md#gpu-3090-1-model-qwen4) · [RTX PRO 6000](speed.md#gpu-pro-6000-1-model-qwen4) |
 | **Nanbeige4.3-3B** | [Nanbeige/Nanbeige4.3-3B-GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF) (BF16, Q4_K_M) | [RTX 5090](speed.md#nanbeige43-3b) |
+| **DeepSeek-V4.1-Flash-1214** | [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) (UD-IQ1_S, UD-IQ1_M) · Chimachima `ITQ-MoE` · Dondon GGUF | [4× RTX PRO 6000](speed.md#gpu-pro-6000-4) |
 
 Earlier measurements cover LFM3 on RTX 3060 and A40 and Qwen3.8 Chimachima
 on RTX 3060. [Earlier short-context benchmarks](speed.md#earlier-short-context-benchmarks)
@@ -314,6 +291,23 @@ the box without `--ple`, and `--ple` / `KAILLM_QWEN4_PLE` overrides shard 2 if
 set. Reasoning (`--reasoning-parser qwen3`) and tool calling
 (`--enable-auto-tool-choice --tool-call-parser qwen3_xml`) are enabled by
 default for the GGUF's Qwen4 chat template.
+
+### DeepSeek-V4.1-Flash-1214 (TP4 and external Engram)
+
+`deepseek41` defaults to `--enable-prefix-caching` and
+`--max-num-batched-tokens 8192`. Pass `--ple` for split checkpoints that store
+the host-mmap `IQ4_NL` Engram table separately (omit `--ple` for Unsloth GGUFs
+that bundle `per_layer_token_embd.weight` in their final shard):
+
+```bash
+kaillm serve /path/to/model-00001-of-00003.gguf \
+  --ple /path/to/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
+  --tensor-parallel-size 4 --max-model-len 393216 --max-num-seqs 64 \
+  --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41
+```
+
+Recommended sampling: `reasoning_effort=50`, `temperature=1.0`, `top_p=1.0`,
+`top_k=-1`, `min_p=0.0`.
 
 ### Serving plans and dynamic activation quantization (`--plan`, `--act`)
 
