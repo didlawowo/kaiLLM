@@ -36,7 +36,7 @@ def parser():
     result.add_argument("--tensor-parallel-size", type=positive,
                         help="Shard model weights across this many CUDA devices")
     result.add_argument("--max-num-seqs", type=positive, default=8)
-    result.add_argument("--max-num-batched-tokens", type=positive, default=2048)
+    result.add_argument("--max-num-batched-tokens", type=positive, default=None)
     result.add_argument("--max-model-len", type=positive)
     result.add_argument("--kv-cache-memory-bytes", type=positive, default=None,
                         help="Explicit KV cache size in bytes (default: auto-sized from available GPU VRAM)")
@@ -262,6 +262,8 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
         raise ValueError("--consensus-top-logprobs must be between 0 and 20")
     max_num_seqs = max(args.max_num_seqs, consensus_streams)
     family = family or {}
+    if getattr(args, "max_num_batched_tokens", None) is None:
+        args.max_num_batched_tokens = int(family.get("max_num_batched_tokens") or 2048)
     speculation = family.get("speculation", "ngram")
     if getattr(args, 'dspark', None):
         if getattr(args, 'dspine', None) or getattr(args, 'speculative_config', None):
@@ -411,7 +413,8 @@ def prepare_command(args, selected, executable=sys.executable, family=None):
     forwarded = [str(x) for x in json.loads(getattr(args, "extra_vllm_args", None) or "[]")]
     overrides = {option.split("=", 1)[0] for option in forwarded}
     epc_flag = getattr(args, "enable_prefix_caching", None)
-    prefix_caching = (consensus_streams >= 2) if epc_flag is None else bool(epc_flag)
+    default_epc = bool(family.get("enable_prefix_caching", False)) or (consensus_streams >= 2)
+    prefix_caching = default_epc if epc_flag is None else bool(epc_flag)
     if "--enable-prefix-caching" in overrides:
         prefix_caching = True
     elif "--no-enable-prefix-caching" in overrides:

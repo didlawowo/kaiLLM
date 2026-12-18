@@ -13,6 +13,34 @@ inference, and exposes an OpenAI-compatible API.
 
 ## Updates
 
+- **December 18, 2026 · DeepSeek-V4.1-Flash-1214 (`deepseek41`: Chimachima ITQ-MoE, Dondon, and Unsloth `UD-IQ1_S/M`).**
+  Added native serving for `DeepSeek-V4.1-Flash-1214` across kaiPTQ
+  `ITQ-MoE` (`chimachima-90gb`), stock 3D-stacked GGML GGUFs (`dondon-120gb`),
+  and Unsloth `UD-IQ1_S` / `UD-IQ1_M` checkpoints. Includes rank-local TP4
+  expert sharding (`1×` total expert VRAM across GPUs, preserving full
+  `moe_intermediate_size=2304` for all `QK_K=256` Blackwell CUDA kernels and
+  clamped SwiGLU `10.0`), CPU-pinned BF16 `token_embd` with zero-copy CUDA UVA,
+  zero-VRAM host-mmap `IQ4_NL` Engram (`--ple`), SM120 `block_size=64` sparse
+  MLA support, numeric `reasoning_effort` (`1–100`), and native `deepseek_v41`
+  reasoning and tool-call parsers.
+
+  **Recommended TP4 serving settings** (defaults to `--enable-prefix-caching`
+  and `--max-num-batched-tokens 8192` for `deepseek41`):
+  ```bash
+  kaillm serve /path/to/model-00001-of-00003.gguf \
+    --ple /path/to/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
+    --tensor-parallel-size 4 \
+    --max-model-len 393216 \
+    --max-num-seqs 64 \
+    --max-num-batched-tokens 8192 \
+    --enable-prefix-caching \
+    --enable-auto-tool-choice \
+    --tool-call-parser deepseek_v41 \
+    --reasoning-parser deepseek_v41
+  ```
+  Recommended sampling: `reasoning_effort=50`, `temperature=1.0`, `top_p=1.0`,
+  `top_k=-1`, `min_p=0.0` (omit `--ple` for Unsloth GGUFs that bundle
+  `per_layer_token_embd.weight` in their final shard).
 - **December 14, 2026 · Serving plans (`--plan`), activation quantization (`--act`), unified `--consensus`, and native Windows support.**
   Added `--plan exact|balanced|fast|max-speed`, `--act auto|i8|fp8|none`,
   lossless MTP draft quantization, and automatic free-VRAM KV sizing across

@@ -3441,6 +3441,32 @@ class TestDeepseek41Adapter(unittest.TestCase):
                 spec_ext = adp_ext.prepare_loading(shard1, SimpleNamespace(hf_config=hf_cfg_ext, tensor_parallel_size=4))
                 self.assertEqual(hf_cfg_ext.deepseek41_engram_table["path"], str(ext_engram))
                 self.assertEqual(spec_ext.weights_source, [str(shard1), str(shard2)])
+
+                # 16d. DS4.1 serving defaults: enable_prefix_caching=True, max_num_batched_tokens=8192,
+                #      and explicit CLI flags cleanly override both!
+                fam = serving_defaults.inspect(shard1)
+                self.assertTrue(fam.get("enable_prefix_caching"))
+                self.assertEqual(fam.get("max_num_batched_tokens"), 8192)
+                p = plugin_serve.parser()
+                args_def = p.parse_args([str(shard1), "--dry-run"])
+                cmd_def = plugin_serve.prepare_command(
+                    args_def, {"environment": {}}, "/usr/bin/python3", family=fam
+                )["command"]
+                self.assertIn("--enable-prefix-caching", cmd_def)
+                self.assertNotIn("--no-enable-prefix-caching", cmd_def)
+                mbt_idx = cmd_def.index("--max-num-batched-tokens")
+                self.assertEqual(cmd_def[mbt_idx + 1], "8192")
+
+                args_ovr = p.parse_args(
+                    [str(shard1), "--no-enable-prefix-caching", "--max-num-batched-tokens", "2048", "--dry-run"]
+                )
+                cmd_ovr = plugin_serve.prepare_command(
+                    args_ovr, {"environment": {}}, "/usr/bin/python3", family=fam
+                )["command"]
+                self.assertIn("--no-enable-prefix-caching", cmd_ovr)
+                self.assertNotIn("--enable-prefix-caching", cmd_ovr)
+                mbt_idx_ovr = cmd_ovr.index("--max-num-batched-tokens")
+                self.assertEqual(cmd_ovr[mbt_idx_ovr + 1], "2048")
             finally:
                 if old_env is None:
                     os.environ.pop("KAILLM_DEEPSEEK41_ENGRAM", None)

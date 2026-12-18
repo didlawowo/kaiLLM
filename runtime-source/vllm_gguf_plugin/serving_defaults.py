@@ -154,6 +154,8 @@ def inspect(model):
         result["speculation"] = "none"
         result["tokenizer"] = None
         result["itq"] = any(name.startswith("itq.table.") for name in names) or ("yaqa.manifest" in metadata)
+        result["enable_prefix_caching"] = True
+        result["max_num_batched_tokens"] = 8192
         # Keep original untouched BF16 token_embd.weight pinned on CPU by default (excluded from GPU VRAM).
         result["environment"] = {**QWEN35_ENVIRONMENT, "KAILLM_HOST_EMBEDDING": "1"}
         full = os.getenv("KAILLM_DEEPSEEK41_FULL_GRAPHS") == "1" or bool(os.getenv("KAILLM_BENCHMARK_GRAPH_DIR"))
