@@ -107,7 +107,7 @@ class Worker:
             hidden = self.engine.predict(slots,[p-1+offset for p in starts],ids[:,-1:],hidden)
             proposal = self.engine.project(hidden[:,0]).argmax(-1,keepdim=True)
             ids = torch.cat((ids,proposal),dim=1)
-        h = self.engine.trunk(slots,starts,ids,snapshot=bool(k))
+        h = self.engine.trunk(slots,starts,ids,snapshot=bool(k),decode=True)
         if k:
             target = self.engine.project(h).argmax(-1).cpu().tolist()
             candidates = ids[:,1:].cpu().tolist()

@@ -18,6 +18,8 @@ def parse(argv=None):
     p.add_argument("--mtp",type=int,choices=range(4),default=0)
     p.add_argument("--mtp-gguf",type=Path)
     p.add_argument("--chunk",type=int,default=64)
+    p.add_argument("--profile-routes",action="store_true",
+                   help="collect trunk expert counts per phase and expose /v1/expert-routes")
     p.add_argument("--profile",type=Path)
     p.add_argument("--hot",type=int,default=512)
     p.add_argument("--reserve-gib",type=float,default=2.5)

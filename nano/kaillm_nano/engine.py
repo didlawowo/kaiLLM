@@ -11,6 +11,7 @@ from .gdp import GDP
 from .moe import SplitExperts
 from .paged import forward
 from .q8 import Q8
+from .routes import Routes, validate_order
 from .weights import dense, load_matrix, expert_batches, layout, placement, read
 
 LOG = logging.getLogger("nano")
@@ -42,6 +43,7 @@ class Block:
         }
         self.pair = {k:tensors[k] for k in EXPERT if k in tensors}
         self.experts = None
+        self.route_counter = None
         if self.pair and len(self.pair)!=2:
             raise ValueError("unpaired routed matrices")
         if draft:
@@ -79,11 +81,15 @@ class Block:
                            iq,ik,weights,context)
         return self.linear(result.flatten(1),"attn_output")
 
-    def ffn(self,x,shortcut=None):
+    def ffn(self,x,shortcut=None,decode=False):
         if shortcut is None:
             return self.linear(activation(self.linear(x,"ffn_up")),"ffn_down")
         score = F.linear(shortcut.float(),self.w["ffn_gate_inp"].float()).sigmoid()
         ids = (score+self.w["exp_probs_b.bias"]).topk(10).indices
+        if self.route_counter is not None:
+            pre,dec,one = self.route_counter
+            flat = ids.reshape(-1)
+            (dec if decode else pre).scatter_add_(0,flat,one.expand_as(flat))
         weights = score.gather(1,ids)
         weights = weights * (self.scale / weights.sum(-1,keepdim=True).clamp_min(1e-20))
         latent = self.linear(shortcut,"ffn_latent_down")
@@ -95,7 +101,7 @@ class Block:
         shared = self.linear(activation(self.linear(x,"ffn_up_shexp")),"ffn_down_shexp")
         return y+shared
 
-    def __call__(self,streams,batch,snapshot):
+    def __call__(self,streams,batch,snapshot,decode):
         def read_stream(branch,norm):
             weights = self.w["hc_"+branch+"_read"].view(1,3,1)
             return rms((streams*weights).sum(1),self.w[norm],self.eps)
@@ -105,7 +111,7 @@ class Block:
         shortcut = read_stream("moe","ffn_pre_exp_norm") if self.experts is not None else None
         streams = update("attn",self.mixer(read_stream("attn","attn_norm"),batch,snapshot))
         if "ffn_norm" in self.w:
-            streams = update("ffn",self.ffn(read_stream("ffn","ffn_norm"),shortcut))
+            streams = update("ffn",self.ffn(read_stream("ffn","ffn_norm"),shortcut,decode))
         return streams
 
     def draft(self,embed,hidden,batch):
@@ -171,6 +177,12 @@ class Engine:
                     for src in (layer.gdp.state,layer.gdp.conv):
                         self.snapshots.append((src,torch.empty_like(src)))
         profile = json.loads(Path(args.profile).read_text()) if args.profile else {}
+        moe_ids = [i for i,b in enumerate(self.blocks) if b.pair]
+        if not isinstance(profile,dict) or set(profile)-{str(i) for i in moe_ids}:
+            raise ValueError("profile must map trunk MoE block numbers to expert permutations")
+        for order in profile.values():
+            validate_order(order)
+        placement_ids = {}
         plans = []
         for d in self.devices:
             with torch.cuda.device(d):
@@ -188,11 +200,11 @@ class Engine:
             with torch.cuda.device(block.device):
                 count,budget = plans[ranks[i]]
                 order = profile.get(str(i),list(range(512)))
-                if sorted(order)!=list(range(512)):
-                    raise ValueError(f"bad expert profile in block {i}")
-                block.experts = SplitExperts(order[:count],512,expert_batches(block.pair,block.device),budget//14)
+                placement_ids[i] = order[:count]
+                block.experts = SplitExperts(placement_ids[i],512,expert_batches(block.pair,block.device),budget//14)
                 block.pair.clear()
                 LOG.info("Marlin block %d ready on %s",i,block.device)
+        self.routes = Routes(self.blocks,placement_ids) if args.profile_routes else None
         matrices = [self.embed,self.head]
         for block in self.blocks + ([self.draft] if self.draft else []):
             matrices.extend(block.w.values())
@@ -200,7 +212,7 @@ class Engine:
                  for d in self.devices]
         checkpoint_bytes = [sum(x.numel()*x.element_size() for _,x in self.snapshots
                                 if x.device == d) for d in self.devices]
-        self.stats = dict(prefix_snapshot_bytes=checkpoint_bytes,linears=args.linears,q8_saved_bytes=saved,hot=[n for n,_ in plans],pinned_bytes=needed,
+        self.stats = dict(profile_routes=args.profile_routes,prefix_snapshot_bytes=checkpoint_bytes,linears=args.linears,q8_saved_bytes=saved,hot=[n for n,_ in plans],pinned_bytes=needed,
                           allocated=[torch.cuda.memory_allocated(d) for d in self.devices])
 
     def batch(self,rank,places,starts,t):
@@ -227,7 +239,13 @@ class Engine:
                 layer.gdp.state[place].zero_()
                 layer.gdp.conv[place].zero_()
 
-    def trunk(self,places,starts,tokens,snapshot=False):
+    def trunk(self,places,starts,tokens,snapshot=False,decode=False):
+        if self.routes is None:
+            return self._trunk(places,starts,tokens,snapshot,decode)
+        with self.routes.lock:
+            return self._trunk(places,starts,tokens,snapshot,decode)
+
+    def _trunk(self,places,starts,tokens,snapshot,decode):
         b,t = tokens.shape
         streams = self.embed[tokens.to(self.devices[0])].reshape(-1,1,3072).float().expand(-1,3,-1)
         prev = None
@@ -237,7 +255,7 @@ class Engine:
                 streams = streams.to(prev)
                 batch = self.batch(prev.index,places,starts,t)
             with torch.cuda.device(prev):
-                streams = layer(streams,batch,snapshot)
+                streams = layer(streams,batch,snapshot,decode)
         return rms((streams*self.final).sum(1),self.norm,self.eps).view(b,t,3072)
 
     def commit(self,lengths):

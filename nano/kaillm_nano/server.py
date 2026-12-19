@@ -38,11 +38,31 @@ def api(args,worker,job_type,encode,decode):
     app = FastAPI()
     name = args.served_model_name
 
-    @app.get("/health")
-    def health():
+    requests_seen = 0
+
+    def ready():
         if worker.failed.is_set():
             raise HTTPException(503,"inference worker stopped")
-        return {"status":"ok","ctx":args.ctx,"places":args.places,"mtp":args.mtp,
+
+    @app.get("/v1/expert-routes")
+    def expert_routes():
+        ready()
+        routes = getattr(worker.engine,"routes",None)
+        if routes is None:
+            raise HTTPException(409,"enable --profile-routes")
+        if worker.active or not worker.incoming.empty():
+            raise HTTPException(409,"wait for the benchmark to be idle")
+        before = requests_seen
+        counts = routes.snapshot()
+        if before!=requests_seen or worker.active or not worker.incoming.empty():
+            raise HTTPException(409,"concurrent traffic during snapshot")
+        return {"run_id":routes.run_id,"requests":before,"counts":counts,"hot":routes.hot}
+
+    @app.get("/health")
+    def health():
+        ready()
+        routes = getattr(worker.engine,"routes",None)
+        return {"expert_routes":routes.health() if routes is not None else None,"status":"ok","ctx":args.ctx,"places":args.places,"mtp":args.mtp,
                 "kv":args.kv,**worker.engine.stats,**worker.counters}
 
     @app.get("/v1/models")
@@ -53,7 +73,8 @@ def api(args,worker,job_type,encode,decode):
     @app.post("/v1/completions")
     @app.post("/v1/chat/completions")
     async def generate(request:Request):
-        health()
+        nonlocal requests_seen
+        ready()
         chat = "/chat/" in request.url.path
         body = await request.json()
         if not isinstance(body,dict):
@@ -78,6 +99,7 @@ def api(args,worker,job_type,encode,decode):
         job.salt = salt
         try:
             worker.incoming.put_nowait(job)
+            requests_seen += 1
         except queue.Full:
             raise HTTPException(429,"queue full")
         base = dict(id=("chatcmpl-" if chat else "cmpl-")+uuid.uuid4().hex,

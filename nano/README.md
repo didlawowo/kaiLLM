@@ -200,6 +200,71 @@ pour chaque requête (en streaming demander `stream_options.include_usage`).
 `prefix_misses`, `prefix_evictions`, `prefix_prompt_restores` sont cumulés.
 `prefix_idle_slots` est le nombre actuel de places réutilisables.
 
+## Placement des experts et mesure des routes froides
+
+Démarrer le serveur du banc avec `--profile-routes`, désactivé par défaut.
+Exemple avec deux cartes visibles et les variables GGUF_1, GGUF_2 et TEKKEN
+pointant sur les vrais chemins du PVC sous /models/hub/.
+
+```bash
+kaillm serve --gguf "$GGUF_1" "$GGUF_2" --tokenizer "$TEKKEN" \
+  --served-model-name nemochonk-nano --host 0.0.0.0 --port 8000 \
+  --ctx 131072 --places 4 --chunk 64 --linears q8_0 --kv mxfp4 \
+  --mtp 0 --host-gib 24 --reserve-gib 2.5 --profile-routes
+```
+
+Le client tourne dans un second processus. Utiliser un répertoire de résultats
+inscriptible et persistant entre les deux lancements. Le serveur lit le modèle
+en lecture seule. La commande accepte un fichier JSONL, une requête par ligne,
+sous forme de texte JSON, d'un tableau d'IDs, de `{"prompt":"..."}` ou de
+`{"messages":[{"role":"user","content":"..."}]}`. Seuls prompt ou messages
+sont extraits. Les autres paramètres viennent de la ligne de commande.
+Chaque requête utilise un cache_salt distinct pour forcer le calcul du prompt.
+
+```bash
+python -m kaillm_nano.profile /bench/prompts.jsonl \
+  --url http://127.0.0.1:8000 --concurrency 4 --max-tokens 128 \
+  --phase decode --output /bench/experts.json > /bench/routes-before.json
+```
+
+Le client prend deux relevés de GET /v1/expert-routes au repos. Il soustrait
+les compteurs antérieurs et rejette un changement de serveur, un trafic tiers
+ou une couverture incomplète. Le fichier de sortie est remplacé atomiquement
+après validation. Ses 28 clés sont les numéros GGUF des blocs MoE, chacune
+associée aux 512 IDs triés par fréquence décroissante puis ID croissant.
+`--phase decode` optimise les routes de génération. `--phase prefill` vise le
+prompt et `--phase all` (défaut) additionne toutes les activations. Un jeu de
+prompts longs peut dominer ce dernier classement. La phase choisie doit
+contenir au moins une route.
+
+Relancer la même commande serveur en ajoutant `--profile /bench/experts.json`
+et garder `--profile-routes` pour la mesure. L'ordre est appliqué au démarrage
+selon la VRAM disponible sur chaque carte. Rejouer le même jeu avec un autre
+chemin de sortie, puis un jeu distinct représentatif des agents. Comparer les
+champs observed des deux rapports et les débits du banc à placement comparable.
+estimated_same_sample simule le classement appris sur le même échantillon et
+ne constitue pas une mesure de vitesse.
+
+```bash
+curl -fsS http://127.0.0.1:8000/health | jq '.expert_routes | {routes,cold_routes,cold_fraction,prefill,decode,layers}'
+```
+
+Les compteurs int64 sont incrémentés sur GPU après le top-10 et avant
+la séparation VRAM/UVA. Chaque choix vaut une activation, même si plusieurs
+tokens appellent le même expert. La fraction cumulée vaut la somme des routes
+froides divisée par celle des routes, avec null si aucune route. Les mêmes
+champs existent pour chaque phase et chaque bloc dans layers. Le placement
+effectif des IDs est utilisé, y compris si un profil est chargé. Les compteurs
+couvrent le tronc, y compris les tokens spéculatifs vérifiés puis rejetés.
+Le draft en Q8_0 et les experts partagés ne sont pas déportés par ce mécanisme.
+Les préfixes réutilisés ne sont pas recomptés.
+
+Les relevés synchronisent les deux cartes entre deux passages. Éviter les
+lectures fréquentes de /health pendant les mesures de latence. Sans
+`--profile-routes`, expert_routes vaut null et `--profile` reste utilisable
+sans instrumentation. La fraction froide mesure les choix de routage, pas
+les octets PCIe ni le temps passé dans Marlin.
+
 ## Sondes indépendantes • reproduction depuis la racine du fork
 
 ```bash
