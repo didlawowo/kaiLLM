@@ -6,23 +6,27 @@ import time
 import uuid
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from .chat import Markers, Reply, effort
 
 
 def build(args):
+    from mistral_common.exceptions import MistralCommonException
     from mistral_common.protocol.instruct.request import ChatCompletionRequest
     from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
     from .engine import Engine
     from .worker import Job,Worker
     tokenizer = MistralTokenizer.from_file(str(args.tokenizer))
     tekken = tokenizer.instruct_tokenizer.tokenizer
+    markers = Markers.from_tokenizer(tokenizer)
     engine = Engine(args)
     worker = Worker(engine,tekken.eos_id)
 
     def encode(body,chat):
         if chat:
-            request = ChatCompletionRequest.from_openai(
-                messages=body["messages"],reasoning_effort=body.get("reasoning_effort","none"))
-            return tokenizer.encode_chat_completion(request).tokens
+            try:
+                return markers.encode(tokenizer,ChatCompletionRequest,body)
+            except MistralCommonException as exc:
+                raise ValueError(str(exc)) from exc
         prompt = body["prompt"]
         if isinstance(prompt,str):
             return tekken.encode(prompt,bos=True,eos=False)
@@ -31,10 +35,10 @@ def build(args):
         raise ValueError("one text prompt or one list of token ids required")
 
     worker.thread.start()
-    return api(args,worker,Job,encode,tokenizer.decode)
+    return api(args,worker,Job,encode,tokenizer.decode,markers)
 
 
-def api(args,worker,job_type,encode,decode):
+def api(args,worker,job_type,encode,decode,markers=None):
     app = FastAPI()
     name = args.served_model_name
 
@@ -43,6 +47,11 @@ def api(args,worker,job_type,encode,decode):
     def ready():
         if worker.failed.is_set():
             raise HTTPException(503,"inference worker stopped")
+
+    @app.get("/v1/timings")
+    def timings():
+        ready()
+        return worker.engine.timings.report()
 
     @app.get("/v1/expert-routes")
     def expert_routes():
@@ -85,6 +94,7 @@ def api(args,worker,job_type,encode,decode):
                 or body.get("top_p",1)!=1 or body.get("logprobs")):
             raise HTTPException(400,"supports single text generations, full distribution, no stop overrides")
         try:
+            no_think = chat and markers is not None and effort(body) is None
             tokens = list(encode(body,chat))
             limit = int(body.get("max_completion_tokens",body.get("max_tokens",256)))
             temp = float(body.get("temperature",0))
@@ -97,6 +107,10 @@ def api(args,worker,job_type,encode,decode):
             raise HTTPException(400,"cache_salt must be a string of at most 256 characters")
         job = job_type(tokens,limit,temp,worker.eos)
         job.salt = salt
+        if no_think:
+            job.blocked = (markers.begin,markers.end)
+        reply = Reply(decode,markers if chat else None,
+                      bool(chat and markers and tokens[-1]==markers.begin))
         try:
             worker.incoming.put_nowait(job)
             requests_seen += 1
@@ -109,6 +123,8 @@ def api(args,worker,job_type,encode,decode):
         def usage():
             info = dict(prompt_tokens=len(tokens),completion_tokens=len(output),
                         total_tokens=len(tokens)+len(output))
+            if chat:
+                info["completion_tokens_details"] = {"reasoning_tokens":reply.reasoning_tokens}
             if args.prefix_cache:
                 info["prompt_tokens_details"] = {"cached_tokens":job.cached}
             return info
@@ -127,17 +143,17 @@ def api(args,worker,job_type,encode,decode):
                     if reason=="error":
                         raise RuntimeError("inference failed, see worker log")
                     output.append(token)
-                    yield reason
+                    yield reason,reply.push(token,reason)
                     if reason:
                         return
             finally:
                 job.cancel.set()
 
         if not body.get("stream"):
-            async for reason in events():
+            async for reason,_ in events():
                 if reason:
-                    text = decode(output)
-                    choice = {"message":{"role":"assistant","content":text}} if chat else {"text":text}
+                    message = reply.message()
+                    choice = {"message":{"role":"assistant",**message}} if chat else {"text":message["content"]}
                     return dict(**base,object="chat.completion" if chat else "text_completion",
                                 choices=[dict(index=0,finish_reason=reason,**choice)],usage=usage())
             raise HTTPException(499,"disconnected")
@@ -146,17 +162,15 @@ def api(args,worker,job_type,encode,decode):
             common = dict(**base,object="chat.completion.chunk" if chat else "text_completion")
             def frame(**kwargs):
                 return "data: "+json.dumps(dict(**common,**kwargs))+"\n\n"
-            sent = ""
+            first = True
             try:
-                async for reason in events():
-                    text = decode(output)
-                    if not reason and text.endswith("\ufffd"):
+                async for reason,delta in events():
+                    if not reason and not delta:
                         continue
-                    delta = text[len(sent):]
-                    choice = {"delta":{"content":delta}} if chat else {"text":delta}
-                    if chat and not sent:
-                        choice["delta"]["role"] = "assistant"
-                    sent = text
+                    if chat and first:
+                        delta["role"] = "assistant"
+                    first = False
+                    choice = {"delta":delta} if chat else {"text":delta.get("content","")}
                     yield frame(choices=[dict(index=0,finish_reason=reason,**choice)])
                 if (body.get("stream_options") or {}).get("include_usage"):
                     yield frame(choices=[],usage=usage())

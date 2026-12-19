@@ -18,6 +18,8 @@ def parse(argv=None):
     p.add_argument("--mtp",type=int,choices=range(4),default=0)
     p.add_argument("--mtp-gguf",type=Path)
     p.add_argument("--chunk",type=int,default=64)
+    p.add_argument("--timing-window",type=int,default=0,metavar="N",
+                   help="average CUDA timings over the last N decode steps (0 disables)")
     p.add_argument("--profile-routes",action="store_true",
                    help="collect trunk expert counts per phase and expose /v1/expert-routes")
     p.add_argument("--profile",type=Path)
@@ -27,6 +29,8 @@ def parse(argv=None):
     p.add_argument("--host",default="127.0.0.1")
     p.add_argument("--port",type=int,default=8000)
     a = p.parse_args(argv)
+    if not 0<=a.timing_window<=4096:
+        p.error("timing window must be in [0,4096]")
     if a.ctx%64 or not 64<=a.ctx<=131072 or not 1<=a.chunk<=512:
         p.error("ctx must be a multiple of 64 in [64,131072], chunk in [1,512]")
     if bool(a.mtp)!=bool(a.mtp_gguf):

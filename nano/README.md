@@ -342,3 +342,40 @@ montée. Le second appel exige l'index JSON et ses morceaux safetensors locaux.
 Il compare les octets des deux projections et des deux jeux d'échelles
 pour cet expert uniquement. Le premier vérifie les formes des 56 tenseurs,
 leur taille totale et imprime les empreintes des données converties.
+
+## Réflexion du chat et mesures de décodage (p6)
+
+Sur /v1/chat/completions, un effort absent, null, "none" ou
+`chat_template_kwargs.enable_thinking=false` demande une réponse directe.
+Le booléen false prime sur un effort explicite. Le modèle accepte low, high
+et max. On traduit medium en high. Le constructeur de réglages de
+mistral_common substitue sa valeur par défaut à null et refuse "none".
+Pour la réponse directe, kaiLLM encode low, termine le prompt par un bloc
+Tekken [THINK][/THINK] vide et masque les deux délimiteurs à la génération,
+y compris en MTP. Vérifier sur le modèle réel que la réponse reste directe,
+car le masque ne peut pas exclure une explication en texte libre.
+
+En JSON et en SSE, les jetons entre délimiteurs alimentent reasoning_content.
+Les délimiteurs sont exclus du texte et du compteur
+`usage.completion_tokens_details.reasoning_tokens`. En SSE demander
+`"stream_options":{"include_usage":true}`. Vérifier une réponse courte en
+mode direct puis avec low, en laissant assez de place pour fermer le bloc.
+
+Ajouter `--timing-window 64 --profile-routes` à la commande serveur.
+Après échauffement, produire au moins 64 pas de décodage à charge constante
+puis relever les deux réponses à vide.
+
+```sh
+curl -fsS http://127.0.0.1:8000/v1/timings
+curl -fsS http://127.0.0.1:8000/health | jq '{moe_blocks,hot,q8_saved_bytes,allocated,expert_routes}'
+```
+
+`mean_ms` donne les moyennes par pas de lot terminé, hors prefill et émission
+HTTP. Vérifier steps, pending et mean_batch. Un pas MTP peut produire plusieurs
+jetons. Les événements CUDA encadrent le pas sur cuda:1 et chaque opération
+sur sa carte. Les durées par catégorie sont cumulées sur les couches.
+moe_cold_uva inclut calcul et lectures PCIe dans les mêmes noyaux Marlin.
+Le routage, les FFN partagés, les copies entre cartes et les intervalles
+entre lancements peuvent contribuer à step sans rubrique dédiée.
+Comparer bf16 et q8_0 à MTP, contexte, prompts et concurrence identiques,
+puis remesurer le débit sans instrumentation (fenêtre 0 par défaut).

@@ -26,6 +26,7 @@ class Job:
     prompt_hidden: object = None
     cached: int = 0
     salt: str = ""
+    blocked: tuple = ()
     output: list = field(default_factory=list)
     done: bool = False
     started: float = field(default_factory=time.monotonic)
@@ -52,13 +53,21 @@ class Worker:
         self.pool = PrefixPool(engine,self.counters)
         self.thread = threading.Thread(target=self.loop,daemon=True,name="nano-worker")
 
-    def sample(self,hidden,jobs):
+    def choose(self,hidden,jobs):
         logits = self.engine.project(hidden)
-        if all(j.temperature==0 for j in jobs):
-            return logits.argmax(-1).cpu().tolist()
-        return [int(row.argmax()) if not job.temperature else
-                int(torch.multinomial((row/job.temperature).softmax(-1),1))
-                for row,job in zip(logits,jobs,strict=True)]
+        with self.engine.timings.span("sampling",logits.device):
+            # Apply the same restriction to the draft and all verification rows.
+            for row,job in enumerate(jobs):
+                for token in job.blocked:
+                    logits[row,...,token] = -torch.inf
+            if all(j.temperature==0 for j in jobs):
+                return logits.argmax(-1)
+            return torch.stack([row.argmax() if not job.temperature else
+                                torch.multinomial((row/job.temperature).softmax(-1),1)[0]
+                                for row,job in zip(logits,jobs,strict=True)])
+
+    def sample(self,hidden,jobs):
+        return self.choose(hidden,jobs).cpu().tolist()
 
     def prefill(self,group,t):
         slots = [j.slot for j in group]
@@ -95,6 +104,19 @@ class Worker:
                 LOG.info("slot=%d prompt=%d cached=%d ttft_ms=%.2f",j.slot,j.pos,j.cached,1000*(time.monotonic()-j.started))
 
     def decode(self,group):
+        timings = self.engine.timings
+        timings.begin(len(group))
+        with timings.span("step",self.engine.devices[1]):
+            results,h = self._decode(group)
+        timings.finish()
+        for r,(job,tokens) in enumerate(zip(group,results,strict=True)):
+            job.pos += len(tokens)
+            job.hidden = h[r,len(tokens)-1].clone()
+            before = len(job.output)
+            job.emit(tokens)
+            self.counters["generated"] += len(job.output)-before
+
+    def _decode(self,group):
         slots = [j.slot for j in group]
         starts = [j.pos for j in group]
         k = depth(group,self.args.mtp,self.args.ctx)
@@ -105,11 +127,11 @@ class Worker:
             self.engine.predict(slots,[p-1 for p in starts],ids,hidden)
         for offset in range(k):
             hidden = self.engine.predict(slots,[p-1+offset for p in starts],ids[:,-1:],hidden)
-            proposal = self.engine.project(hidden[:,0]).argmax(-1,keepdim=True)
+            proposal = self.choose(hidden[:,0],group)[:,None]
             ids = torch.cat((ids,proposal),dim=1)
         h = self.engine.trunk(slots,starts,ids,snapshot=bool(k),decode=True)
         if k:
-            target = self.engine.project(h).argmax(-1).cpu().tolist()
+            target = self.sample(h,group)
             candidates = ids[:,1:].cpu().tolist()
             results = [verified(a,b) for a,b in zip(candidates,target,strict=True)]
             lengths = list(map(len,results))
@@ -124,12 +146,7 @@ class Worker:
                                         ids[rows,1:n],h[rows,:size])
         else:
             results = [[token] for token in self.sample(h[:,0],group)]
-        for r,(job,tokens) in enumerate(zip(group,results,strict=True)):
-            job.pos += len(tokens)
-            job.hidden = h[r,len(tokens)-1].clone()
-            before = len(job.output)
-            job.emit(tokens)
-            self.counters["generated"] += len(job.output)-before
+        return results,h
 
     def admit(self,job):
         self.pool.acquire(job,self.free)

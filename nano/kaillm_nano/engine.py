@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from .draft import q8_experts
 from .gdp import GDP
+from .timings import DecodeTimings
 from .moe import SplitExperts
 from .paged import forward
 from .q8 import Q8
@@ -96,7 +97,7 @@ class Block:
         if self.experts is None:
             y = q8_experts(latent,self.w,weights,ids.int())
         else:
-            y = self.experts(latent,weights,ids.int())
+            y = self.experts(latent,weights,ids.int(),self.timings)
         y = self.linear(rms(y,self.w["ffn_routed_norm"],self.eps),"ffn_latent_up")
         shared = self.linear(activation(self.linear(x,"ffn_up_shexp")),"ffn_down_shexp")
         return y+shared
@@ -109,7 +110,10 @@ class Block:
             mix = self.w["hc_"+branch+"_mix"].float().view(3,3)
             return mix @ streams + self.w["hc_"+branch+"_write"].view(1,3,1)*delta[:,None,:].float()
         shortcut = read_stream("moe","ffn_pre_exp_norm") if self.experts is not None else None
-        streams = update("attn",self.mixer(read_stream("attn","attn_norm"),batch,snapshot))
+        x = read_stream("attn","attn_norm")
+        with self.timings.span("gdp" if self.gdp else "attention",self.device):
+            mixed = self.mixer(x,batch,snapshot)
+        streams = update("attn",mixed)
         if "ffn_norm" in self.w:
             streams = update("ffn",self.ffn(read_stream("ffn","ffn_norm"),shortcut,decode))
         return streams
@@ -155,6 +159,7 @@ class Engine:
         settings = (self.eps,float(fields["nemochonk.attention.layer_norm_epsilon"]),
                     float(fields.get("nemochonk.expert_weights_scale",3.16)))
         self.args = args
+        self.timings = DecodeTimings(args.timing_window)
         self.devices = [torch.device("cuda",r) for r in range(2)]
         self.tables = [torch.arange(args.places*(args.ctx//64),dtype=torch.int32,
                                     device=d).view(args.places,-1) for d in self.devices]
@@ -163,6 +168,8 @@ class Engine:
         self.final = dense(root["hc_head_read"],self.devices[1]).float().view(1,3,1)
         self.norm = dense(root["output_norm"],self.devices[1])
         self.blocks = [Block(layers[i],self.devices[r],args,settings) for i,r in enumerate(ranks)]
+        for layer in self.blocks:
+            layer.timings = self.timings
         self.draft = None
         if args.mtp:
             _,_,draft = read([args.mtp_gguf])
@@ -212,7 +219,7 @@ class Engine:
                  for d in self.devices]
         checkpoint_bytes = [sum(x.numel()*x.element_size() for _,x in self.snapshots
                                 if x.device == d) for d in self.devices]
-        self.stats = dict(profile_routes=args.profile_routes,prefix_snapshot_bytes=checkpoint_bytes,linears=args.linears,q8_saved_bytes=saved,hot=[n for n,_ in plans],pinned_bytes=needed,
+        self.stats = dict(moe_blocks=moe_ids,timing_window=args.timing_window,profile_routes=args.profile_routes,prefix_snapshot_bytes=checkpoint_bytes,linears=args.linears,q8_saved_bytes=saved,hot=[n for n,_ in plans],pinned_bytes=needed,
                           allocated=[torch.cuda.memory_allocated(d) for d in self.devices])
 
     def batch(self,rank,places,starts,t):
@@ -265,13 +272,14 @@ class Engine:
                 layer.gdp.commit(local[layer.device.index])
 
     def project(self,h):
-        if isinstance(self.head,Q8):
-            return self.head.linear(h).float()
-        return F.linear(h.to(self.head.dtype),self.head).float()
+        with self.timings.span("lm_head",h.device):
+            if isinstance(self.head,Q8):
+                return self.head.linear(h).float()
+            return F.linear(h.to(self.head.dtype),self.head).float()
 
     def predict(self,places,starts,tokens,hidden):
         b,t = tokens.shape
         embed = self.embed[tokens.to(self.devices[0])].reshape(-1,3072).to(self.devices[1])
-        with torch.cuda.device(self.devices[1]):
+        with torch.cuda.device(self.devices[1]), self.timings.span("mtp_draft",self.devices[1]):
             return self.draft.draft(embed,hidden.reshape(-1,3072),
                                     self.batch(1,places,starts,t)).view(b,t,3072)

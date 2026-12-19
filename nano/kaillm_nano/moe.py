@@ -1,5 +1,6 @@
 """Marlin MXFP4 rank-local routed contribution, before the TP reduction."""
 from types import SimpleNamespace
+from contextlib import nullcontext
 import torch
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig, MoEActivation,
@@ -76,10 +77,12 @@ class SplitExperts:
                 self.pinned.extend(storage)
                 storage[:] = [get_accelerator_view_from_cpu_tensor(t) for t in storage]
 
-    def __call__(self, x, weights, ids):
+    def __call__(self, x, weights, ids, timings=None):
         result = None
-        for _, n, mapping, storage in self.groups:
-            partial = run(x, storage, weights, ids, self.count,
-                          mapping if n < self.count else None)
+        for cold, n, mapping, storage in self.groups:
+            name = "moe_cold_uva" if cold else "moe_hot"
+            with timings.span(name,x.device) if timings is not None else nullcontext():
+                partial = run(x, storage, weights, ids, self.count,
+                              mapping if n < self.count else None)
             result = partial if result is None else result + partial
         return result
