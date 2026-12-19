@@ -24,12 +24,39 @@ def _mm(X, Codes, Scales, Y, M, N: tl.constexpr, K: tl.constexpr,
              (rows[:, None] < M) & (cols[None, :] < N))
 
 
+@triton.jit
+def _gemv(X, Codes, Scales, Y, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+          GROUPS: tl.constexpr, ROWS: tl.constexpr):
+    # One CTA per output channel. Reuse each weight across the active
+    # input rows. Cap the tile for wide FFN projections.
+    col = tl.program_id(0)
+    lane = tl.arange(0, 32)
+    rows = tl.arange(0, ROWS)
+    acc = tl.zeros((ROWS,), tl.float32)
+    for base in range(0, K // 32, GROUPS):
+        g = base + tl.arange(0, GROUPS)
+        valid = g < K // 32
+        block = col * (K // 32) + g
+        scales = tl.load(Scales + block * 17, valid, 0.).to(tl.float32)
+        codes = tl.load(Codes + block[:, None] * 34 + 2 + lane[None, :],
+                        valid[:, None], 0).to(tl.float32)
+        # Match the BF16 weight rounding in _mm before FP32 accumulation.
+        w = (codes * scales[:, None]).to(tl.bfloat16).to(tl.float32)
+        for row in tl.static_range(M):
+            x = tl.load(X + row*K + g[:, None]*32 + lane[None, :],
+                        valid[:, None], 0).to(tl.float32)
+            value = tl.sum(tl.sum(x * w, axis=1), axis=0)
+            acc += tl.where(rows == row, value, 0.)
+    tl.store(Y + rows*N + col, acc, rows < M)
+
+
 class Q8:
     def __init__(self, blocks):
         if (blocks.ndim != 3 or blocks.shape[2] != 34 or not blocks.is_cuda
                 or blocks.dtype != torch.int8 or not blocks.is_contiguous()):
             raise ValueError("Q8_0 expects contiguous CUDA int8 [N,K/32,34]")
         self.blocks = blocks
+        self.gemv = True
         self.n, self.k = len(blocks), blocks.shape[1]*32
         self.saved = self.n*self.k*2 - blocks.numel()
 
@@ -42,7 +69,7 @@ class Q8:
         scales = selected.view(torch.float16)[..., :1].float()
         return (selected[..., 2:].float()*scales).flatten(-2).bfloat16()
 
-    def linear(self, x):
+    def linear(self, x, *, force_mm=False):
         if x.shape[-1] != self.k or x.device != self.blocks.device:
             raise ValueError("incompatible Q8_0 input")
         x = x.bfloat16().contiguous()
@@ -52,6 +79,11 @@ class Q8:
         bk = 64 if self.k % 64 == 0 else 32
         if m:
             with torch.cuda.device(x.device):
+                if self.gemv and not force_mm and m <= 4:
+                    _gemv[(self.n,)](x,self.blocks,self.blocks.view(torch.float16),y,
+                                      m,self.n,self.k,min(128,triton.next_power_of_2(self.k//32)),
+                                      triton.next_power_of_2(m),num_warps=4,num_stages=1)
+                    return y
                 _mm[(triton.cdiv(m,bm),triton.cdiv(self.n,64))](
                     x,self.blocks,self.blocks.view(torch.float16),y,m,self.n,self.k,
                     bm,64,bk,num_warps=4,num_stages=2)

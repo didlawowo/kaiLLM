@@ -51,7 +51,7 @@ class GDP:
         qkv = torch.cat([linear(x, "attn_"+p) for p in "qkv"],dim=-1)
         seq = torch.cat([self.conv[slots],qkv.view(b,t,16896)],dim=1)
         self.conv[slots] = seq[:,-3:]
-        kernel = w["ssm_conv1d"].float().reshape(16896,4)
+        kernel = w["ssm_conv1d"].reshape(16896,4)
         mixed = F.silu((seq.unfold(1,4,1).float()*kernel).sum(-1)).reshape(-1,16896)
         q,k,v = mixed.split((3072,9216,4608),dim=-1)
         def norm(y):
@@ -59,8 +59,8 @@ class GDP:
             return (y*torch.rsqrt((y*y).sum(-1,keepdim=True)+1e-6)).contiguous()
         q,k = norm(q),norm(k)
         beta = linear(x,"ssm_beta").float().sigmoid().contiguous()
-        decay = (w["ssm_a"].float()*F.softplus(
-            linear(x,"ssm_alpha").float()+w["ssm_dt.bias"].float())).exp().contiguous()
+        decay = (w["ssm_a"]*F.softplus(
+            linear(x,"ssm_alpha").float()+w["ssm_dt.bias"])).exp().contiguous()
         out = torch.empty(b*t,24,64,dtype=torch.float32,device=x.device)
         history = (torch.empty(b,t,24,64,128,device=x.device,dtype=torch.float32)
                    if snapshot else self.state)

@@ -1,4 +1,4 @@
-"""Eager two-stage Nano engine using the layout of the GGUF trunk directly."""
+"""Two-stage Nano engine using the layout of the GGUF trunk directly."""
 import json
 import logging
 from pathlib import Path
@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from .draft import q8_experts
 from .gdp import GDP
+from .graphs import DecodeGraphs, context_bound
 from .timings import DecodeTimings
 from .moe import SplitExperts
 from .paged import forward
@@ -42,6 +43,13 @@ class Block:
             else dense(v,device)
             for k,v in tensors.items() if k not in EXPERT
         }
+        # dense() already makes F16/F32 constants FP32. Convert Q8 constants
+        # through the original BF16 representation once, before placement.
+        for key in ("ssm_conv1d","ssm_a","ssm_dt.bias","ffn_gate_inp","indexer.proj",
+                    "indexer.q_norm","indexer.q_norm.bias","indexer.k_norm",
+                    "indexer.k_norm.bias","hc_attn_mix","hc_ffn_mix"):
+            if key in self.w:
+                self.w[key] = self.w[key].float()
         self.pair = {k:tensors[k] for k in EXPERT if k in tensors}
         self.experts = None
         self.route_counter = None
@@ -72,11 +80,11 @@ class Block:
         if self.gdp:
             return self.gdp(x,slots,t,self.w,self.linear,self.eps,snapshot)
         def norm(y,key):
-            return F.layer_norm(y.float(),(y.shape[-1],),self.w[key].float(),
-                                self.w[key+".bias"].float(),self.norm_eps).bfloat16()
+            return F.layer_norm(y.float(),(y.shape[-1],),self.w[key],
+                                self.w[key+".bias"],self.norm_eps).bfloat16()
         iq = self.linear(norm(x,"indexer.q_norm"),"indexer.attn_q_b").view(-1,4,128)
         ik = norm(self.linear(x,"indexer.attn_k"),"indexer.k_norm")
-        weights = F.linear(x.float(),self.w["indexer.proj"].float())*(512**-.5)
+        weights = F.linear(x.float(),self.w["indexer.proj"])*(512**-.5)
         q,k,v = [self.linear(x,"attn_"+p) for p in "qkv"]
         result,_ = forward(self.rows,table,addresses,req,pos,q.view(-1,16,256),k,v,
                            iq,ik,weights,context)
@@ -85,7 +93,7 @@ class Block:
     def ffn(self,x,shortcut=None,decode=False):
         if shortcut is None:
             return self.linear(activation(self.linear(x,"ffn_up")),"ffn_down")
-        score = F.linear(shortcut.float(),self.w["ffn_gate_inp"].float()).sigmoid()
+        score = F.linear(shortcut.float(),self.w["ffn_gate_inp"]).sigmoid()
         ids = (score+self.w["exp_probs_b.bias"]).topk(10).indices
         if self.route_counter is not None:
             pre,dec,one = self.route_counter
@@ -107,7 +115,7 @@ class Block:
             weights = self.w["hc_"+branch+"_read"].view(1,3,1)
             return rms((streams*weights).sum(1),self.w[norm],self.eps)
         def update(branch,delta):
-            mix = self.w["hc_"+branch+"_mix"].float().view(3,3)
+            mix = self.w["hc_"+branch+"_mix"].view(3,3)
             return mix @ streams + self.w["hc_"+branch+"_write"].view(1,3,1)*delta[:,None,:].float()
         shortcut = read_stream("moe","ffn_pre_exp_norm") if self.experts is not None else None
         x = read_stream("attn","attn_norm")
@@ -115,7 +123,8 @@ class Block:
             mixed = self.mixer(x,batch,snapshot)
         streams = update("attn",mixed)
         if "ffn_norm" in self.w:
-            streams = update("ffn",self.ffn(read_stream("ffn","ffn_norm"),shortcut,decode))
+            with self.timings.span("ffn_total",self.device):
+                streams = update("ffn",self.ffn(read_stream("ffn","ffn_norm"),shortcut,decode))
         return streams
 
     def draft(self,embed,hidden,batch):
@@ -170,6 +179,8 @@ class Engine:
         self.blocks = [Block(layers[i],self.devices[r],args,settings) for i,r in enumerate(ranks)]
         for layer in self.blocks:
             layer.timings = self.timings
+        self.stages = [[layer for layer in self.blocks if layer.device==d] for d in self.devices]
+        self.graphs = DecodeGraphs(not args.no_graph and not args.mtp)
         self.draft = None
         if args.mtp:
             _,_,draft = read([args.mtp_gguf])
@@ -215,12 +226,19 @@ class Engine:
         matrices = [self.embed,self.head]
         for block in self.blocks + ([self.draft] if self.draft else []):
             matrices.extend(block.w.values())
+        for matrix in matrices:
+            if isinstance(matrix,Q8):
+                matrix.gemv = not args.no_q8_gemv
         saved = [sum(w.saved for w in matrices if isinstance(w,Q8) and w.blocks.device==d)
                  for d in self.devices]
         checkpoint_bytes = [sum(x.numel()*x.element_size() for _,x in self.snapshots
                                 if x.device == d) for d in self.devices]
-        self.stats = dict(moe_blocks=moe_ids,timing_window=args.timing_window,profile_routes=args.profile_routes,prefix_snapshot_bytes=checkpoint_bytes,linears=args.linears,q8_saved_bytes=saved,hot=[n for n,_ in plans],pinned_bytes=needed,
-                          allocated=[torch.cuda.memory_allocated(d) for d in self.devices])
+        self.stats = dict(
+            graphs=self.graphs.stats,q8_gemv=args.linears=="q8_0" and not args.no_q8_gemv,
+            moe_blocks=moe_ids,timing_window=args.timing_window,profile_routes=args.profile_routes,
+            prefix_snapshot_bytes=checkpoint_bytes,linears=args.linears,q8_saved_bytes=saved,
+            hot=[n for n,_ in plans],pinned_bytes=needed,
+            allocated=[torch.cuda.memory_allocated(d) for d in self.devices])
 
     def batch(self,rank,places,starts,t):
         device = self.devices[rank]
@@ -228,8 +246,7 @@ class Engine:
         req = slots.repeat_interleave(t)
         pos = (torch.tensor(starts,device=device)[:,None]+torch.arange(t,device=device)).flatten()
         # Bound Triton variants and the number of short-lived allocation sizes.
-        length = max(starts)+t
-        context = min(self.args.ctx, max(64, 1 << (length-1).bit_length()))
+        context = context_bound(starts,t,self.args.ctx)
         return slots,t,self.tables[rank],req,pos,req*self.args.ctx+pos,context
 
     def save_prompt(self,place):
@@ -253,17 +270,23 @@ class Engine:
             return self._trunk(places,starts,tokens,snapshot,decode)
 
     def _trunk(self,places,starts,tokens,snapshot,decode):
-        b,t = tokens.shape
-        streams = self.embed[tokens.to(self.devices[0])].reshape(-1,1,3072).float().expand(-1,3,-1)
-        prev = None
-        for layer in self.blocks:
-            if layer.device!=prev:
-                prev = layer.device
-                streams = streams.to(prev)
-                batch = self.batch(prev.index,places,starts,t)
-            with torch.cuda.device(prev):
-                streams = layer(streams,batch,snapshot,decode)
-        return rms((streams*self.final).sum(1),self.norm,self.eps).view(b,t,3072)
+        if decode and self.graphs.stats["enabled"] and not snapshot and tokens.shape[1]==1:
+            return self.graphs.run(self,places,starts,tokens)
+        data = tokens
+        for rank,device in enumerate(self.devices):
+            with torch.cuda.device(device):
+                batch = self.batch(rank,places,starts,tokens.shape[1])
+                data = self.stage(rank,data.to(device),batch,snapshot,decode)
+        return data
+
+    def stage(self,rank,data,batch,snapshot,decode):
+        streams = (self.embed[data].reshape(-1,1,3072).float().expand(-1,3,-1)
+                   if rank==0 else data)
+        for layer in self.stages[rank]:
+            streams = layer(streams,batch,snapshot,decode)
+        if rank==0:
+            return streams
+        return rms((streams*self.final).sum(1),self.norm,self.eps).view(len(batch[0]),batch[1],3072)
 
     def commit(self,lengths):
         local = [torch.tensor(lengths,device=d) for d in self.devices]

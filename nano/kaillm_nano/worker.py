@@ -120,8 +120,10 @@ class Worker:
         slots = [j.slot for j in group]
         starts = [j.pos for j in group]
         k = depth(group,self.args.mtp,self.args.ctx)
-        ids = torch.tensor([[j.output[-1]] for j in group],device=self.engine.devices[1])
-        hidden = torch.stack([j.hidden for j in group])[:,None]
+        device = self.engine.devices[1 if self.args.mtp else 0]
+        ids = torch.tensor([[j.output[-1]] for j in group],device=device)
+        if self.args.mtp:
+            hidden = torch.stack([j.hidden for j in group])[:,None]
         if not k and self.args.mtp and self.pool.enabled:
             # Even a non-speculative step must keep the draft prefix contiguous.
             self.engine.predict(slots,[p-1 for p in starts],ids,hidden)

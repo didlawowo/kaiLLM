@@ -1,7 +1,9 @@
-"""Image smoke tests. Run with exactly one externally selected visible GPU."""
+"""Image smoke tests. GPU tests require one visible GPU. The CPU test requires none."""
 import argparse
 import importlib.metadata
 import json
+import os
+import subprocess
 import sys
 import traceback
 import numpy as np
@@ -117,17 +119,34 @@ def marlin(args):
     return report
 
 
+def cpu(args):
+    env = dict(os.environ,OMP_NUM_THREADS=str(args.threads),OMP_DYNAMIC="false")
+    proc = subprocess.run(["kaillm-cold-cpu",str(args.routes),str(args.steps)],
+                          env=env,capture_output=True,text=True)
+    if proc.returncode:
+        raise RuntimeError(f"AVX2/FMA probe failed ({proc.returncode}): {proc.stderr}")
+    return json.loads(proc.stdout)
+
+
 def main():
     global torch
     p = argparse.ArgumentParser()
-    p.add_argument("test",choices=["attention","marlin","paged","q8"])
+    p.add_argument("test",choices=["attention","marlin","paged","q8","cpu"])
     p.add_argument("--context",type=int,choices=[4096,32768,131072],default=4096)
     p.add_argument("--batch",type=int,choices=[1,4,6],default=4)
     p.add_argument("--steps",type=int,choices=range(1,101),default=10)
+    p.add_argument("--threads",type=int,default=4)
+    p.add_argument("--routes",type=int,default=53)
     p.add_argument("--uva",action="store_true")
     args = p.parse_args()
+    if not 1<=args.threads<=256 or not 1<=args.routes<=280:
+        p.error("threads must be 1..256 and routes 1..280")
     result = dict(vars(args), ok=False)
     try:
+        if args.test == "cpu":
+            result.update(cpu(args),ok=True)
+            print(json.dumps(result),flush=True)
+            return 0
         import torch
         if torch.cuda.device_count() != 1:
             raise RuntimeError("expose exactly one authorized GPU")

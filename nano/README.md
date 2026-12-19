@@ -375,8 +375,10 @@ HTTP. Vérifier steps, pending et mean_batch. Un pas MTP peut produire plusieurs
 jetons. Les événements CUDA encadrent le pas sur cuda:1 et chaque opération
 sur sa carte. Les durées par catégorie sont cumulées sur les couches.
 moe_cold_uva inclut calcul et lectures PCIe dans les mêmes noyaux Marlin.
-Le routage, les FFN partagés, les copies entre cartes et les intervalles
-entre lancements peuvent contribuer à step sans rubrique dédiée.
+Depuis p7, ffn_other mesure le temps des FFN hors appels Marlin
+(routage, projections latentes, experts partagés, FFN denses et mise à jour
+des flux). La copie entre GPU et certaines opérations de normalisation et
+de mélange restent hors catégories.
 Comparer bf16 et q8_0 à MTP, contexte, prompts et concurrence identiques,
 puis remesurer le débit sans instrumentation (fenêtre 0 par défaut).
 
@@ -400,20 +402,18 @@ récurrence. Elle ne permet pas à elle seule d'attribuer un coût à la récurr
 
 ### Sonde optionnelle CPU AVX2 et FMA
 
-À exécuter sur le CPU du banc, hors trafic, avec un compilateur C++17 et
-OpenMP. Depuis nano/ dans le dépôt ou /opt/kaillm-nano dans l'image si
-le compilateur est disponible, choisir les nombres de cœurs physiques
-dans le quota du job. Aucun build au démarrage du serveur.
+Le Dockerfile compile la sonde au build et installe g++ si nécessaire.
+Dans l’image p7, toutes les sondes Python fonctionnent depuis un répertoire
+quelconque via PYTHONPATH. Aucun GPU requis pour cpu. Ajuster les threads
+au quota CPU du job et lancer hors trafic.
 
 ```sh
-g++ -O3 -std=c++17 -mavx2 -mfma -fopenmp kaillm_nano/cold_cpu.cpp -o /tmp/cold_cpu
 for n in 2 4 8; do
-  OMP_NUM_THREADS=$n OMP_DYNAMIC=false OMP_PROC_BIND=close OMP_PLACES=cores /tmp/cold_cpu 53 30
+  python -m kaillm_nano.probe cpu --threads "$n" --routes 53 --steps 30
 done
 ```
 
-Arguments positionnels facultatifs, nombre entier de routes froides par
-jeton (arrondir 280 × cold_fraction du décodage), puis nombre de pas.
+Utiliser pour `--routes` l'arrondi de 280 × cold_fraction du décodage.
 La sonde répartit les routes aussi uniformément que possible sur 28 couches,
 lit des poids GGML MXFP4 synthétiques (3 342 336 octets par expert),
 calcule les deux projections 768 → 4096 → 768 en FP32 avec activation
@@ -424,3 +424,42 @@ logique divisé par la médiane. Le programme ne mesure ni le trafic DRAM
 réel, ni les copies et synchronisations GPU, ni le recouvrement avec le
 calcul chaud. Comparer p50_ms et p95_ms à moe_cold_uva pour dimensionner
 un éventuel essai intégré. Aucun changement de backend dans le serveur.
+
+
+## p7 · Mesurer le GEMV et les graphes CUDA
+
+Partir du lancement à 8k avec les fichiers GGUF et Tekken du PVC. Garder
+`--ctx 8192 --places 1 --mtp 0 --linears q8_0 --profile-routes --timing-window 64`.
+Les constantes FP32 sont préparées au chargement dans les trois essais.
+
+| Options supplémentaires | Projections Q8 pour M de 1 à 4 | Tronc en décodage |
+| --- | --- | --- |
+| `--no-graph --no-q8-gemv` | Matrice p6 | Eager |
+| `--no-graph` | GEMV | Eager |
+| Aucune | GEMV | Graphes |
+
+La sonde q8 donne bf16_ms, mm_ms (noyau p6), q8_ms (chemin sélectionné),
+kernel et relative_l2. Le GEMV partage les poids entre les M lignes,
+arrondit les poids en BF16 et accumule en FP32. Au-delà de quatre lignes,
+le produit matriciel p6 reste actif.
+
+Un graphe par taille de lot observée et par carte conserve les adresses des
+entrées. Le tronc utilise la table fixe de chaque carte et actualise jetons,
+places et positions. Le transfert entre cartes, la tête, l'échantillonnage
+et la lecture CPU sont hors capture. Le prefill et le mode MTP restent eager.
+Le changement de borne de contexte (puissance de deux, plafonnée à ctx)
+remplace le graphe du lot pour conserver exactement la sélection causale
+et limiter la mémoire. Les trois premiers pas réels de chaque forme servent
+d'échauffement. Le quatrième capture puis rejoue une fois. En cas d'échec
+de capture, conserver la trace et redémarrer avec `--no-graph`.
+
+Vérifier dans /health que q8_gemv et graphs.enabled sont vrais et que
+graphs.captures et graphs.replays augmentent (deux relectures par pas
+capturé). Le champ allocated reste la mesure au chargement, avant capture.
+Relever aussi la VRAM après capture. Contrôler en greedy les sorties avec
+et sans graphes, y compris au passage de 2048 à 2049 jetons et en changeant
+les places. Pour une requête isolée de L jetons générés sans MTP ni cache de
+préfixe, vérifier que les routes decode augmentent de 280 × (L − 1).
+Lire /v1/timings après 64 pas de même forme hors capture. Les événements
+CUDA externes permettent les mesures dans les graphes. Pour le débit final,
+relancer sans profilage et avec `--timing-window 0`.

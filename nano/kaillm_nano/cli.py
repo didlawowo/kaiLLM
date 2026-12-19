@@ -15,6 +15,8 @@ def parse(argv=None):
     p.add_argument("--prefix-cache",action="store_true",
                    help="reuse exact prompt or processed history of idle slots")
     p.add_argument("--linears",choices=["bf16","q8_0"],default="bf16")
+    p.add_argument("--no-graph",action="store_true",help="disable decode CUDA graphs")
+    p.add_argument("--no-q8-gemv",action="store_true",help="use the original Q8 tiled kernel")
     p.add_argument("--mtp",type=int,choices=range(4),default=0)
     p.add_argument("--mtp-gguf",type=Path)
     p.add_argument("--chunk",type=int,default=64)
