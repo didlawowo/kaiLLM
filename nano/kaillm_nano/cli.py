@@ -24,7 +24,10 @@ def parse(argv=None):
                    help="average CUDA timings over the last N decode steps (0 disables)")
     p.add_argument("--profile-routes",action="store_true",
                    help="collect trunk expert counts per phase and expose /v1/expert-routes")
-    p.add_argument("--profile",type=Path)
+    placement = p.add_mutually_exclusive_group()
+    placement.add_argument("--profile",type=Path)
+    placement.add_argument("--placement",type=Path,help="training /v1/expert-routes snapshot")
+    p.add_argument("--placement-phase",choices=["prefill","decode","all"],default="decode")
     p.add_argument("--hot",type=int,default=512)
     p.add_argument("--reserve-gib",type=float,default=2.5)
     p.add_argument("--host-gib",type=float,default=24)

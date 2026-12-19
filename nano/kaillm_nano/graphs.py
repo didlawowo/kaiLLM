@@ -1,4 +1,4 @@
-"""One resident decode graph per device and batch size, with live warmup."""
+"""One resident decode graph per device, batch size and target width, with live warmup."""
 from contextlib import contextmanager
 import logging
 
@@ -8,6 +8,13 @@ LOG = logging.getLogger("nano")
 def context_bound(starts,t,limit):
     length = max(starts)+t
     return min(limit,max(64,1 << (length-1).bit_length()))
+
+
+def verification_indices(rows,accepted,width,offsets):
+    """Flat GDP histories and three convolution taps per committed row."""
+    last = rows*width+accepted-1
+    conv = (rows*(width+3)+accepted)[:,None]+offsets
+    return last,conv
 
 
 class Stage:
@@ -50,8 +57,8 @@ class Stage:
                 self.output = fn(self.data,self.meta,self.context)
             self.graph = graph
             stats["captures"] += 1
-            LOG.info("captured decode device=%s batch=%d context=%d",
-                     self.data.device,len(self.data),self.context)
+            LOG.info("captured decode device=%s input=%s context=%d",
+                     self.data.device,self.data.shape,self.context)
         # Capture records commands without executing them. One replay per
         # input, including the first one, on the caller's current stream.
         self.graph.replay()
@@ -65,14 +72,14 @@ class DecodeGraphs:
         self.stages = {}
         self.stats = dict(enabled=enabled,captures=0,replays=0)
 
-    def run(self,engine,places,starts,tokens):
+    def run(self,engine,places,starts,tokens,width):
         import torch
         b = len(places)
-        context = context_bound(starts,1,engine.args.ctx)
+        context = context_bound(starts,width,engine.args.ctx)
         metadata = torch.tensor([places,starts],dtype=torch.long,device="cpu")
         data = tokens
         for rank,device in enumerate(engine.devices):
-            key = (rank,b)
+            key = (rank,b,width)
             with torch.cuda.device(device):
                 stage = self.stages.get(key)
                 if stage is None or stage.context != context:
@@ -86,8 +93,15 @@ class DecodeGraphs:
                 stage.data.copy_(data)
                 def forward(x,meta,bound):
                     slots,pos = meta.unbind()
-                    batch = (slots,1,engine.tables[rank],slots,pos,
-                             slots*engine.args.ctx+pos,bound)
-                    return engine.stage(rank,x,batch,False,True)
+                    req = slots
+                    if width>1:
+                        req = slots[:,None].expand(-1,width).reshape(-1).contiguous()
+                        pos = (pos[:,None]+torch.arange(width,device=device)).flatten()
+                    batch = (slots,width,engine.tables[rank],req,pos,
+                             req*engine.args.ctx+pos,bound)
+                    return engine.stage(rank,x,batch,width>1,True)
                 data = stage.run(forward,engine.timings,self.stats)
+                if stage.graph is not None and rank==1:
+                    by_width = self.stats.setdefault("steps_by_width",{})
+                    by_width[str(width)] = by_width.get(str(width),0)+1
         return data

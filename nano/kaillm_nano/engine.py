@@ -8,10 +8,11 @@ import torch.nn.functional as F
 
 from .draft import q8_experts
 from .gdp import GDP
-from .graphs import DecodeGraphs, context_bound
+from .graphs import DecodeGraphs, context_bound, verification_indices
 from .timings import DecodeTimings
 from .moe import SplitExperts
 from .paged import forward
+from .placement import orders
 from .q8 import Q8
 from .routes import Routes, validate_order
 from .weights import dense, load_matrix, expert_batches, layout, placement, read
@@ -64,7 +65,7 @@ class Block:
                 self.w[name] = torch.from_numpy(t.data.view(np.int8)).to(device).contiguous()
             self.pair.clear()
         if "ssm_a" in self.w:
-            self.gdp = GDP(args.places,device)
+            self.gdp = GDP(args.places,device,0 if draft else args.mtp)
         else:
             self.gdp = None
             self.rows = torch.empty(args.places*(args.ctx//64),64,528,dtype=torch.uint8,device=device)
@@ -180,7 +181,7 @@ class Engine:
         for layer in self.blocks:
             layer.timings = self.timings
         self.stages = [[layer for layer in self.blocks if layer.device==d] for d in self.devices]
-        self.graphs = DecodeGraphs(not args.no_graph and not args.mtp)
+        self.graphs = DecodeGraphs(not args.no_graph)
         self.draft = None
         if args.mtp:
             _,_,draft = read([args.mtp_gguf])
@@ -196,6 +197,8 @@ class Engine:
                         self.snapshots.append((src,torch.empty_like(src)))
         profile = json.loads(Path(args.profile).read_text()) if args.profile else {}
         moe_ids = [i for i,b in enumerate(self.blocks) if b.pair]
+        if args.placement:
+            profile = orders(args.placement,moe_ids,args.placement_phase)
         if not isinstance(profile,dict) or set(profile)-{str(i) for i in moe_ids}:
             raise ValueError("profile must map trunk MoE block numbers to expert permutations")
         for order in profile.values():
@@ -234,6 +237,7 @@ class Engine:
         checkpoint_bytes = [sum(x.numel()*x.element_size() for _,x in self.snapshots
                                 if x.device == d) for d in self.devices]
         self.stats = dict(
+            placement_phase=args.placement_phase if args.placement else None,
             graphs=self.graphs.stats,q8_gemv=args.linears=="q8_0" and not args.no_q8_gemv,
             moe_blocks=moe_ids,timing_window=args.timing_window,profile_routes=args.profile_routes,
             prefix_snapshot_bytes=checkpoint_bytes,linears=args.linears,q8_saved_bytes=saved,
@@ -270,8 +274,11 @@ class Engine:
             return self._trunk(places,starts,tokens,snapshot,decode)
 
     def _trunk(self,places,starts,tokens,snapshot,decode):
-        if decode and self.graphs.stats["enabled"] and not snapshot and tokens.shape[1]==1:
-            return self.graphs.run(self,places,starts,tokens)
+        if decode and self.graphs.stats["enabled"]:
+            width = tokens.shape[1]
+            if snapshot != (width>1) or not 1<=width<=self.args.mtp+1:
+                raise ValueError("invalid decode graph verification width")
+            return self.graphs.run(self,places,starts,tokens,width)
         data = tokens
         for rank,device in enumerate(self.devices):
             with torch.cuda.device(device):
@@ -288,11 +295,15 @@ class Engine:
             return streams
         return rms((streams*self.final).sum(1),self.norm,self.eps).view(len(batch[0]),batch[1],3072)
 
-    def commit(self,lengths):
-        local = [torch.tensor(lengths,device=d) for d in self.devices]
-        for layer in self.blocks:
-            if layer.gdp:
-                layer.gdp.commit(local[layer.device.index])
+    def commit(self,slots,lengths,width):
+        for device,layers in zip(self.devices,self.stages,strict=True):
+            with torch.cuda.device(device):
+                active,accepted = torch.tensor([slots,lengths],device=device).unbind()
+                rows = torch.arange(len(slots),device=device)
+                last,conv = verification_indices(rows,accepted,width,torch.arange(3,device=device))
+                for layer in layers:
+                    if layer.gdp:
+                        layer.gdp.commit(active,last,conv)
 
     def project(self,h):
         with self.timings.span("lm_head",h.device):

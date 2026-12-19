@@ -1,10 +1,11 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
 import unittest
+import numpy as np
 from unittest.mock import MagicMock, Mock, patch
 
 from kaillm_nano.cli import parse
-from kaillm_nano.graphs import DecodeGraphs, Stage, context_bound
+from kaillm_nano.graphs import DecodeGraphs, Stage, context_bound, verification_indices
 from kaillm_nano.timings import DecodeTimings
 
 
@@ -49,19 +50,19 @@ class GraphTests(unittest.TestCase):
                                  timings=DecodeTimings(0))
         with patch.dict("sys.modules",torch=torch), patch("kaillm_nano.graphs.Stage") as make:
             make.side_effect = lambda d,b,c,x:Mock(context=c)
-            graphs.run(engine,[0],[94],[3])
-            src,dst = graphs.stages[0,1],graphs.stages[1,1]
-            graphs.run(engine,[3],[95],[4])
+            graphs.run(engine,[0],[94],[3],1)
+            src,dst = graphs.stages[0,1,1],graphs.stages[1,1,1]
+            graphs.run(engine,[3],[95],[4],1)
             self.assertEqual(make.call_count,2)
             src.data.copy_.assert_called_with([4])
             dst.data.copy_.assert_called_with(src.run.return_value)
             dst.meta.copy_.assert_called_with([[3],[95]])
-            graphs.run(engine,[2,0],[95,12],[4,2])
+            graphs.run(engine,[2,0],[95,12],[4,2],1)
             self.assertEqual(make.call_count,4)
-            graphs.run(engine,[0],[128],[7])
+            graphs.run(engine,[0],[128],[7],1)
             self.assertEqual(make.call_count,6)
             self.assertEqual(len(graphs.stages),4)
-            self.assertEqual(graphs.stages[1,1].context,256)
+            self.assertEqual(graphs.stages[1,1,1].context,256)
 
     def test_external_timing_not_pooled_or_reused_by_eager(self):
         class Event:
@@ -93,3 +94,46 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(mean["moe_hot"],3)
         self.assertEqual(mean["ffn_other"],2)
         self.assertFalse(any(t.pool.values()))
+
+    def test_mtp_indices_mixed_acceptance(self):
+        for width in (2,3,4):
+            accepted = np.array([width,1,2])
+            last,conv = verification_indices(np.arange(3),accepted,width,np.arange(3))
+            for i,n in enumerate(accepted):
+                self.assertEqual(last[i],i*width+n-1)
+                np.testing.assert_array_equal(conv[i],np.arange(n,n+3)+i*(width+3))
+
+    def test_target_width_and_positions(self):
+        graphs = DecodeGraphs(True)
+        cuda = Mock()
+        cuda.device.side_effect = lambda d:nullcontext()
+        class Array(np.ndarray):
+            def unbind(self):
+                return tuple(self)
+            def expand(self,b,t):
+                return np.broadcast_to(self,(len(self),t)).view(Array)
+            def contiguous(self):
+                return self.copy()
+        torch = SimpleNamespace(cuda=cuda,long=int,arange=lambda n,device:np.arange(n),
+                                tensor=lambda rows,**kw:np.asarray(rows).view(Array))
+        engine = SimpleNamespace(args=SimpleNamespace(ctx=8192),devices=[0,1],
+                                 tables=[0,1],stage=Mock(return_value=Mock()),timings=DecodeTimings(0))
+        def stage(d,b,c,x):
+            m = Mock(context=c)
+            m.meta.copy_.side_effect = lambda data:setattr(m,"live",data)
+            m.run.side_effect = lambda fn,*args:fn(x,m.live,c)
+            return m
+        with patch.dict("sys.modules",torch=torch), patch("kaillm_nano.graphs.Stage",side_effect=stage):
+            for width in [1,3,2,3]:
+                graphs.run(engine,[3,1],[2046,21],Mock(),width)
+                _,_,batch,snapshot,decode = engine.stage.call_args.args
+                self.assertEqual(snapshot,width>1)
+                self.assertTrue(decode)
+                self.assertEqual(batch[1],width)
+                self.assertEqual(batch[-1],4096 if width==3 else 2048)
+                np.testing.assert_array_equal(batch[3],[3]*width+[1]*width)
+                pos = [2046+i for i in range(width)]+[21+i for i in range(width)]
+                np.testing.assert_array_equal(batch[4],pos)
+                np.testing.assert_array_equal(batch[5],np.array(pos)+batch[3]*8192)
+        self.assertEqual(len(graphs.stages),6)
+        self.assertEqual(graphs.stats["steps_by_width"],{"1":1,"3":2,"2":1})

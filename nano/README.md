@@ -446,7 +446,7 @@ le produit matriciel p6 reste actif.
 Un graphe par taille de lot observée et par carte conserve les adresses des
 entrées. Le tronc utilise la table fixe de chaque carte et actualise jetons,
 places et positions. Le transfert entre cartes, la tête, l'échantillonnage
-et la lecture CPU sont hors capture. Le prefill et le mode MTP restent eager.
+et la lecture CPU sont hors capture. En p7, le prefill et le mode MTP restent eager. Voir p8 ci-dessous.
 Le changement de borne de contexte (puissance de deux, plafonnée à ctx)
 remplace le graphe du lot pour conserver exactement la sélection causale
 et limiter la mémoire. Les trois premiers pas réels de chaque forme servent
@@ -463,3 +463,66 @@ préfixe, vérifier que les routes decode augmentent de 280 × (L − 1).
 Lire /v1/timings après 64 pas de même forme hors capture. Les événements
 CUDA externes permettent les mesures dans les graphes. Pour le débit final,
 relancer sans profilage et avec `--timing-window 0`.
+
+## p8 · Placement par fréquence, évalué sur un autre jeu
+
+Les instantanés p7 conviennent. Lancer avec `--profile-routes`, sans trafic
+concurrent. Attendre la fin de chaque jeu avant de lire les compteurs.
+Utiliser des prompts différents, de même nature et à réglages identiques.
+Les fichiers ne contiennent pas les prompts, leur indépendance doit être
+assurée au moment de la collecte.
+
+```sh
+url=http://127.0.0.1:8000/v1/expert-routes
+curl -fsS "$url" -o /bench/before.json
+# Exécuter le jeu d'apprentissage et attendre la fin des requêtes.
+curl -fsS "$url" -o /bench/train.json
+# Exécuter le jeu de test sur la même instance.
+curl -fsS "$url" -o /bench/test.json
+python -m kaillm_nano.placement /bench/train.json /bench/test.json \
+  --before /bench/before.json --save-train /bench/fit.json | jq 'del(.layers)'
+```
+
+Si le serveur était vierge avant l'apprentissage, les deux derniers
+instantanés suffisent et train.json s'utilise directement au démarrage.
+
+```sh
+python -m kaillm_nano.placement /bench/train.json /bench/test.json
+```
+
+Pour un même run_id, l'outil retranche train de test avant d'isoler
+l'apprentissage. Pour deux instances différentes, test doit contenir
+uniquement le jeu de test. Chaque couche reprend le nombre de places
+chaudes de l'instantané de test. Comparer baseline_cold_fraction (placement
+réel du test) et cold_fraction (placement simulé appris sur train).
+Les deux sont pondérées par le nombre de routes. Le détail est dans layers.
+Le résultat prédit une proportion de routes, pas un temps GPU.
+
+Pour appliquer le classement, ajouter `--placement /bench/fit.json`
+à la commande serveur. Le nombre d'experts chauds dépend de la VRAM
+actuelle et de --hot. Les ex æquo sont départagés par ID croissant.
+Par défaut, seuls les compteurs decode servent au classement. Pour changer
+de phase, choisir la même valeur prefill ou all avec `--phase` dans
+l'outil et `--placement-phase` au démarrage. L'ancienne option --profile
+lit les permutations et reste exclusive de --placement. Le profilage
+en ligne est facultatif pour utiliser un classement existant.
+
+## p8 · Vérification MTP sous graphes CUDA
+
+Ajouter `--mtp 2 --mtp-gguf "$MTP_GGUF" --timing-window 64` en remplaçant
+le réglage MTP précédent. Comparer au même lancement avec `--no-graph`.
+Le tronc cible est capturé par carte, taille de lot et largeur (jeton courant
+plus propositions). Les propositions, le choix des jetons et la réparation
+du cache draft restent eager. Les buffers GDP partagés entre largeurs sont
+réservés avant le calcul du budget d'experts. Vérifier hot après chargement.
+
+Dans /health, graphs.steps_by_width compte les pas rejoués par largeur,
+hors échauffement. La clé "3" doit progresser sur les longues sorties
+greedy à profondeur 2. Contrôler proposed, accepted, les sorties déterministes,
+les fins de requêtes décalées et la réutilisation des places. Le compteur
+des routes inclut les propositions vérifiées puis rejetées.
+Dans /v1/timings, mtp_verify mesure le temps inclusif sur cuda:1 du passage
+cible jusqu'à la validation des états GDP, hors réparation du draft.
+Il recouvre notamment attention, GDP, MoE, tête et échantillonnage.
+Ne pas l'additionner à ces rubriques. Les pas sans proposition comptent
+pour zéro dans la moyenne. Comparer aussi les jetons émis par seconde.

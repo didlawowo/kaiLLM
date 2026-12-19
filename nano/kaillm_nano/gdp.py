@@ -30,27 +30,34 @@ def _recurrence(Q, K, V, B, D, State, Out, Slots, History, T,
         tl.store(Out + (t*24 + h)*64 + v, tl.sum(s*q[None, :], 1) * 0.08838834764831845)
         if SNAPSHOT:
             tl.store(History + t*196608 + offsets, s)
-    tl.store(base, s)
+    if not SNAPSHOT:
+        tl.store(base, s)
 
 
 class GDP:
-    def __init__(self, places, device):
+    def __init__(self, places, device, mtp=0):
         self.conv = torch.zeros(places,3,16896,device=device,dtype=torch.bfloat16)
         self.state = torch.zeros(places,24,64,128,device=device,dtype=torch.float32)
-        self.pending = None
+        # Commit happens before the next target invocation. All verification
+        # graphs can share these addresses even when B and width change.
+        if mtp:
+            self.history = torch.empty(places*(mtp+1),24,64,128,device=device,dtype=torch.float32)
+            self.sequences = torch.empty(places*(mtp+4),16896,device=device,dtype=torch.bfloat16)
 
-    def commit(self, lengths):
-        slots, history, seq = self.pending
-        rows = torch.arange(len(slots),device=slots.device)
-        self.state[slots] = history[rows,lengths-1]
-        self.conv[slots] = seq[rows[:,None],lengths[:,None]+torch.arange(3,device=slots.device)]
-        self.pending = None
+    def commit(self,slots,last,conv):
+        self.state[slots] = self.history[last]
+        self.conv[slots] = self.sequences[conv]
 
     def __call__(self, x, slots, t, w, linear, eps, snapshot):
         b = len(slots)
         qkv = torch.cat([linear(x, "attn_"+p) for p in "qkv"],dim=-1)
-        seq = torch.cat([self.conv[slots],qkv.view(b,t,16896)],dim=1)
-        self.conv[slots] = seq[:,-3:]
+        parts = [self.conv[slots],qkv.view(b,t,16896)]
+        if snapshot:
+            seq = self.sequences[:b*(t+3)].view(b,t+3,16896)
+            torch.cat(parts,dim=1,out=seq)
+        else:
+            seq = torch.cat(parts,dim=1)
+            self.conv[slots] = seq[:,-3:]
         kernel = w["ssm_conv1d"].reshape(16896,4)
         mixed = F.silu((seq.unfold(1,4,1).float()*kernel).sum(-1)).reshape(-1,16896)
         q,k,v = mixed.split((3072,9216,4608),dim=-1)
@@ -62,12 +69,9 @@ class GDP:
         decay = (w["ssm_a"]*F.softplus(
             linear(x,"ssm_alpha").float()+w["ssm_dt.bias"])).exp().contiguous()
         out = torch.empty(b*t,24,64,dtype=torch.float32,device=x.device)
-        history = (torch.empty(b,t,24,64,128,device=x.device,dtype=torch.float32)
-                   if snapshot else self.state)
+        history = self.history if snapshot else self.state
         _recurrence[(b,24,8)](q,k,v.contiguous(),beta,decay,self.state,out,slots,
                               history,t,snapshot,num_warps=2)
-        if snapshot:
-            self.pending = slots,history,seq
         out *= F.silu(linear(x,"attn_gate").float()).view_as(out)
         out *= torch.rsqrt(out.square().mean(-1,keepdim=True)+eps)
         return linear((out.flatten(1)*w["ssm_norm"]).bfloat16(),"attn_output")

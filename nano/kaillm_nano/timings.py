@@ -4,7 +4,7 @@ from contextlib import contextmanager, nullcontext
 from threading import Lock
 
 
-CATEGORIES = ("step","attention","gdp","moe_hot","moe_cold_uva","lm_head","sampling","mtp_draft","ffn_other")
+CATEGORIES = ("step","attention","gdp","moe_hot","moe_cold_uva","lm_head","sampling","mtp_draft","mtp_verify","ffn_other")
 
 
 class DecodeTimings:

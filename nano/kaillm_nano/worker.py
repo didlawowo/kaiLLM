@@ -131,13 +131,15 @@ class Worker:
             hidden = self.engine.predict(slots,[p-1+offset for p in starts],ids[:,-1:],hidden)
             proposal = self.choose(hidden[:,0],group)[:,None]
             ids = torch.cat((ids,proposal),dim=1)
-        h = self.engine.trunk(slots,starts,ids,snapshot=bool(k),decode=True)
         if k:
-            target = self.sample(h,group)
-            candidates = ids[:,1:].cpu().tolist()
-            results = [verified(a,b) for a,b in zip(candidates,target,strict=True)]
-            lengths = list(map(len,results))
-            self.engine.commit(lengths)
+            # Inclusive span, overlapping the target categories in /v1/timings.
+            with self.engine.timings.span("mtp_verify",device):
+                h = self.engine.trunk(slots,starts,ids,snapshot=True,decode=True)
+                target = self.sample(h,group)
+                candidates = ids[:,1:].cpu().tolist()
+                results = [verified(a,b) for a,b in zip(candidates,target,strict=True)]
+                lengths = list(map(len,results))
+                self.engine.commit(slots,lengths,k+1)
             self.counters["proposed"] += k*len(group)
             self.counters["accepted"] += sum(lengths)-len(group)
             for n in set(lengths):
@@ -147,6 +149,7 @@ class Worker:
                     self.engine.predict([slots[r] for r in rows],[starts[r] for r in rows],
                                         ids[rows,1:n],h[rows,:size])
         else:
+            h = self.engine.trunk(slots,starts,ids,decode=True)
             results = [[token] for token in self.sample(h[:,0],group)]
         return results,h
 
