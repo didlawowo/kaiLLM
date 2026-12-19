@@ -82,3 +82,16 @@ def placement(free, reserve, layers, cap):
         raise MemoryError("insufficient free VRAM before allocating routed experts")
     hot = min(cap,(free-reserve)//(layers*size))
     return hot,(512-hot)*size*layers
+
+
+def load_matrix(tensor,device,mode):
+    if mode=="q8_0" and tensor.tensor_type.name=="Q8_0" and len(tensor.shape)==2:
+        import torch
+        from .q8 import Q8
+        k,n = map(int,tensor.shape)
+        if k%32 or tensor.data.nbytes!=n*(k//32)*34:
+            raise ValueError(f"invalid Q8_0 geometry in {tensor.name}")
+        raw = tensor.data.view(np.int8).reshape(n,k//32,34)
+        # Copy to the device once, without expanding the checkpoint on the host.
+        return Q8(torch.from_numpy(raw).to(device).contiguous())
+    return dense(tensor,device)

@@ -10,7 +10,8 @@ from .draft import q8_experts
 from .gdp import GDP
 from .moe import SplitExperts
 from .paged import forward
-from .weights import dense, expert_batches, layout, placement, read
+from .q8 import Q8
+from .weights import dense, load_matrix, expert_batches, layout, placement, read
 
 LOG = logging.getLogger("nano")
 EXPERT = ("ffn_up_exps","ffn_down_exps")
@@ -30,7 +31,15 @@ class Block:
     def __init__(self, tensors, device, args, settings, draft=False):
         self.device = device
         self.eps, self.norm_eps, self.scale = settings
-        self.w = {k:dense(v,device) for k,v in tensors.items() if k not in EXPERT}
+        # Router and index scores use FP32 linear algebra. Keep their reference path.
+        self.w = {
+            k:load_matrix(v,device,args.linears)
+            if k.startswith(("attn_q","attn_k","attn_v","attn_output","attn_gate",
+                             "ffn_up","ffn_down","ffn_latent_","ssm_alpha","ssm_beta",
+                             "indexer.attn_","nextn.eh_proj"))
+            else dense(v,device)
+            for k,v in tensors.items() if k not in EXPERT
+        }
         self.pair = {k:tensors[k] for k in EXPERT if k in tensors}
         self.experts = None
         if self.pair and len(self.pair)!=2:
@@ -51,6 +60,8 @@ class Block:
 
     def linear(self, x, name):
         w = self.w[name]
+        if isinstance(w,Q8):
+            return w.linear(x)
         return F.linear(x.to(w.dtype),w).bfloat16()
 
     def mixer(self, x, batch, snapshot=False):
@@ -141,8 +152,8 @@ class Engine:
         self.devices = [torch.device("cuda",r) for r in range(2)]
         self.tables = [torch.arange(args.places*(args.ctx//64),dtype=torch.int32,
                                     device=d).view(args.places,-1) for d in self.devices]
-        self.embed = dense(root["token_embd"],self.devices[0])
-        self.head = dense(root["output"],self.devices[1])
+        self.embed = load_matrix(root["token_embd"],self.devices[0],args.linears)
+        self.head = load_matrix(root["output"],self.devices[1],args.linears)
         self.final = dense(root["hc_head_read"],self.devices[1]).float().view(1,3,1)
         self.norm = dense(root["output_norm"],self.devices[1])
         self.blocks = [Block(layers[i],self.devices[r],args,settings) for i,r in enumerate(ranks)]
@@ -175,7 +186,12 @@ class Engine:
                 block.experts = SplitExperts(order[:count],512,expert_batches(block.pair,block.device),budget//14)
                 block.pair.clear()
                 LOG.info("Marlin block %d ready on %s",i,block.device)
-        self.stats = dict(hot=[n for n,_ in plans],pinned_bytes=needed,
+        matrices = [self.embed,self.head]
+        for block in self.blocks + ([self.draft] if self.draft else []):
+            matrices.extend(block.w.values())
+        saved = [sum(w.saved for w in matrices if isinstance(w,Q8) and w.blocks.device==d)
+                 for d in self.devices]
+        self.stats = dict(linears=args.linears,q8_saved_bytes=saved,hot=[n for n,_ in plans],pinned_bytes=needed,
                           allocated=[torch.cuda.memory_allocated(d) for d in self.devices])
 
     def batch(self,rank,places,starts,t):
@@ -214,6 +230,8 @@ class Engine:
                 layer.gdp.commit(local[layer.device.index])
 
     def project(self,h):
+        if isinstance(self.head,Q8):
+            return self.head.linear(h).float()
         return F.linear(h.to(self.head.dtype),self.head).float()
 
     def predict(self,places,starts,tokens,hidden):

@@ -5,7 +5,8 @@ from .paged import from_ml5_metadata, views
 
 
 def check(args):
-    from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import SparseMQAMetadata
+    from .compat import sparse_metadata
+    SparseMQAMetadata = sparse_metadata()
     table = torch.tensor([[2,0],[3,1]],device="cuda",dtype=torch.int32)
     backing = torch.full((4,1,65,528),217,device="cuda",dtype=torch.uint8)
     cache = backing[:,:,:64]

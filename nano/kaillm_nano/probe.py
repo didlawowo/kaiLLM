@@ -120,7 +120,7 @@ def marlin(args):
 def main():
     global torch
     p = argparse.ArgumentParser()
-    p.add_argument("test",choices=["attention","marlin","paged"])
+    p.add_argument("test",choices=["attention","marlin","paged","q8"])
     p.add_argument("--context",type=int,choices=[4096,32768,131072],default=4096)
     p.add_argument("--batch",type=int,choices=[1,4,6],default=4)
     p.add_argument("--steps",type=int,choices=range(1,101),default=10)
@@ -139,7 +139,10 @@ def main():
         torch.manual_seed(42)
         torch.backends.cuda.matmul.allow_tf32 = False
         with torch.inference_mode():
-            if args.test == "paged":
+            if args.test == "q8":
+                from .q8_probe import check
+                result.update(check(args,timed))
+            elif args.test == "paged":
                 from .integration import check
                 result.update(check(args))
             else:

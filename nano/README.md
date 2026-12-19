@@ -73,7 +73,7 @@ Un essai à 6 places est possible après ces validations.
   par GPU. Le résidu traverse le PCIe une fois par passage du tronc.
   Les deux étages s'exécutent en série. Pas de TP2 ni de NCCL dans ce chemin.
   Les essais n'évaluent donc pas le scheduler vLLM ni ses graphes CUDA.
-- Conversion des poids Q8_0 ordinaires en BF16 au chargement, tenseurs F32
+- Par défaut, conversion des poids Q8_0 ordinaires en BF16 au chargement, tenseurs F32
   conservés, experts du tronc MXFP4 reconditionnés en lots de huit avant
   placement statique Marlin/UVA. Le cache unique de 528 octets comprend
   K/V MXFP4 et la clé BF16. Chaque couche réside sur une seule carte.
@@ -98,6 +98,48 @@ Un essai à 6 places est possible après ces validations.
   par défaut 0. Pas de fonctions, d'images, de logprobs ni de stop personnalisé.
   Un échec du worker fait passer /health à 503. Conserver la première trace
   avant de poursuivre. Pas de compilation nvcc au lancement.
+
+## Comparaison p2 / Q8_0
+
+Sur une seule carte exposée, dans la même image, exécuter les contrôles suivants.
+
+```bash
+python -m kaillm_nano.probe paged
+python -m kaillm_nano.probe q8 --batch 4 --steps 20
+python -m kaillm_nano.checkpoint /models/nano/part1.gguf /models/nano/part2.gguf
+```
+
+La sonde paginée accepte les noms des deux révisions Mistral.
+La sonde q8 compare la lecture des embeddings et les produits W8A16 avec
+la déquantification de référence NumPy suivie du produit BF16. Elle teste
+aussi les échelles négatives, les dimensions non multiples de 64 et les
+fenêtres de vérification MTP. Le JSON donne les temps par appel CUDA.
+
+Sur deux cartes, reprendre les commandes de démarrage ci-dessus avec
+`--linears bf16` (défaut p2) puis `--linears q8_0`. La seconde option
+conserve les blocs GGUF de 34 octets sur GPU pour les embeddings, la tête
+et les projections Q8_0 du tronc et du draft. Le noyau Triton décode les
+tuiles en BF16 pour le produit avec accumulation FP32. Les scores du
+routeur et la pondération de l'indexeur gardent leur chemin de référence.
+
+Comparer sur /health les champs linears, q8_saved_bytes (différence théorique
+des poids résidents par carte), hot, pinned_bytes et allocated. Le placement
+réinvestit la mémoire libre en experts chauds. Mesurer aussi à --hot identique
+si l'on souhaite isoler le coût des linéaires. Comparer les tokens émis en
+greedy avant les débits. Le facteur UVA d'une couche isolée ne prédit pas
+à lui seul le gain du serveur.
+
+## Réutilisation de préfixe prévue après validation numérique
+
+Conserver par place libre les IDs réellement consommés, les pages KV avec
+clés d'indexation, les états récurrents et les convolutions GDP au même
+point. Commencer sans MTP sur une extension exacte, sinon recalculer.
+Ne jamais reprendre un préfixe tronqué avec des états GDP plus récents.
+Pour la MTP il faut aussi restaurer le draft et l'état caché cible précédent.
+Recette prévue sur 90k puis 256 tokens supplémentaires, avec comparaison
+des logits et du TTFT à froid et à chaud, puis divergence d'un token,
+éviction et quatre conversations entrelacées. Aucun cache intertour actif
+sur cette révision.
 
 ## Sondes indépendantes • reproduction depuis la racine du fork
 
