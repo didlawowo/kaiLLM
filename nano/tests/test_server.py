@@ -56,7 +56,8 @@ class API(unittest.TestCase):
         worker = SimpleNamespace(incoming=SimpleNamespace(put_nowait=submit),
                                  failed=threading.Event(),eos=0,
                                  counters={},engine=SimpleNamespace(stats={}))
-        self.client = TestClient(api(args(),worker,lambda *a:SimpleNamespace(
+        self.args = args()
+        self.client = TestClient(api(self.args,worker,lambda *a:SimpleNamespace(cached=1,
             events=queue.Queue(),cancel=threading.Event()),lambda b,c:[1,2],lambda s:"".join(map(str,s))))
 
     def test_text(self):
@@ -71,6 +72,15 @@ class API(unittest.TestCase):
                         "max_tokens":2,"stream_options":{"include_usage":True}})
         self.assertTrue(r.text.endswith("data: [DONE]\n\n"))
         self.assertIn('"completion_tokens": 2',r.text)
+
+    def test_cache_usage(self):
+        self.args.prefix_cache = True
+        body = {"prompt":"a","max_tokens":2,"cache_salt":"agent-a"}
+        r = self.client.post("/v1/completions",json=body)
+        self.assertEqual(r.json()["usage"]["prompt_tokens_details"]["cached_tokens"],1)
+        r = self.client.post("/v1/completions",json=dict(body,stream=True,stream_options={"include_usage":True}))
+        self.assertIn('"cached_tokens": 1',r.text)
+        self.assertEqual(self.client.post("/v1/completions",json=dict(body,cache_salt=5)).status_code,400)
 
     def test_reject(self):
         for req,status in [({"model":"other"},404),({"max_tokens":131072},400)]:

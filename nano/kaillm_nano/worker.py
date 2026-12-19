@@ -6,6 +6,7 @@ import threading
 import time
 import torch
 
+from .prefix import PrefixPool
 from .scheduling import prefill_groups,depth,verified,cache_repair
 
 LOG = logging.getLogger("nano")
@@ -22,6 +23,9 @@ class Job:
     pos: int = 0
     slot: int = -1
     hidden: object = None
+    prompt_hidden: object = None
+    cached: int = 0
+    salt: str = ""
     output: list = field(default_factory=list)
     done: bool = False
     started: float = field(default_factory=time.monotonic)
@@ -45,6 +49,7 @@ class Worker:
         self.free = list(range(self.args.places))
         self.failed = threading.Event()
         self.counters = dict(prompt_tokens=0,generated=0,proposed=0,accepted=0)
+        self.pool = PrefixPool(engine,self.counters)
         self.thread = threading.Thread(target=self.loop,daemon=True,name="nano-worker")
 
     def sample(self,hidden,jobs):
@@ -77,12 +82,17 @@ class Worker:
             if j.pos==len(j.prompt):
                 j.hidden = h[r,-1].clone()
                 ready.append(j)
+        self.first_tokens(ready)
+
+    def first_tokens(self,ready):
         if ready:
+            for job in ready:
+                self.pool.save_prompt(job)
             first = self.sample(torch.stack([j.hidden for j in ready]),ready)
             for j,token in zip(ready,first,strict=True):
                 j.emit([token])
                 self.counters["generated"] += 1
-                LOG.info("slot=%d prompt=%d ttft_ms=%.2f",j.slot,j.pos,1000*(time.monotonic()-j.started))
+                LOG.info("slot=%d prompt=%d cached=%d ttft_ms=%.2f",j.slot,j.pos,j.cached,1000*(time.monotonic()-j.started))
 
     def decode(self,group):
         slots = [j.slot for j in group]
@@ -90,6 +100,9 @@ class Worker:
         k = depth(group,self.args.mtp,self.args.ctx)
         ids = torch.tensor([[j.output[-1]] for j in group],device=self.engine.devices[1])
         hidden = torch.stack([j.hidden for j in group])[:,None]
+        if not k and self.args.mtp and self.pool.enabled:
+            # Even a non-speculative step must keep the draft prefix contiguous.
+            self.engine.predict(slots,[p-1 for p in starts],ids,hidden)
         for offset in range(k):
             hidden = self.engine.predict(slots,[p-1+offset for p in starts],ids[:,-1:],hidden)
             proposal = self.engine.project(hidden[:,0]).argmax(-1,keepdim=True)
@@ -118,12 +131,22 @@ class Worker:
             job.emit(tokens)
             self.counters["generated"] += len(job.output)-before
 
+    def admit(self,job):
+        self.pool.acquire(job,self.free)
+        if self.args.mtp and 0 < job.pos < len(job.prompt):
+            # At prefix length P, draft rows [0,P-1) are valid. Fill row
+            # P-1 using target hidden P-1 and the first token of the suffix.
+            self.engine.predict([job.slot],[job.pos-1],
+                                torch.tensor([[job.prompt[job.pos]]]),
+                                job.hidden.reshape(1,1,-1))
+
     @torch.inference_mode()
     def loop(self):
         try:
             while True:
                 for j in list(self.active):
                     if j.done or j.cancel.is_set():
+                        self.pool.release(j)
                         self.free.append(j.slot)
                         self.active.remove(j)
                 while self.free:
@@ -133,10 +156,10 @@ class Worker:
                         break
                     if job.cancel.is_set():
                         continue
-                    job.slot = self.free.pop()
                     self.active.append(job)
-                    self.engine.reset(job.slot)
-                decoding = [j for j in self.active if j.output]
+                    self.admit(job)
+                decoding = [j for j in self.active if j.output and not j.done]
+                self.first_tokens([j for j in self.active if not j.output and j.pos==len(j.prompt)])
                 if decoding:
                     self.decode(decoding)
                 for t,group in prefill_groups(self.active,self.args.chunk):

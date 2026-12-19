@@ -163,6 +163,13 @@ class Engine:
             if len(draft)!=1:
                 raise ValueError("expected a single separate MTP layer")
             self.draft = Block(next(iter(draft.values())),self.devices[1],args,settings,True)
+        # Account for the prompt checkpoint before sizing the hot expert pool.
+        self.snapshots = []
+        if args.prefix_cache:
+            for layer in self.blocks:
+                if layer.gdp:
+                    for src in (layer.gdp.state,layer.gdp.conv):
+                        self.snapshots.append((src,torch.empty_like(src)))
         profile = json.loads(Path(args.profile).read_text()) if args.profile else {}
         plans = []
         for d in self.devices:
@@ -191,7 +198,9 @@ class Engine:
             matrices.extend(block.w.values())
         saved = [sum(w.saved for w in matrices if isinstance(w,Q8) and w.blocks.device==d)
                  for d in self.devices]
-        self.stats = dict(linears=args.linears,q8_saved_bytes=saved,hot=[n for n,_ in plans],pinned_bytes=needed,
+        checkpoint_bytes = [sum(x.numel()*x.element_size() for _,x in self.snapshots
+                                if x.device == d) for d in self.devices]
+        self.stats = dict(prefix_snapshot_bytes=checkpoint_bytes,linears=args.linears,q8_saved_bytes=saved,hot=[n for n,_ in plans],pinned_bytes=needed,
                           allocated=[torch.cuda.memory_allocated(d) for d in self.devices])
 
     def batch(self,rank,places,starts,t):
@@ -203,6 +212,14 @@ class Engine:
         length = max(starts)+t
         context = min(self.args.ctx, max(64, 1 << (length-1).bit_length()))
         return slots,t,self.tables[rank],req,pos,req*self.args.ctx+pos,context
+
+    def save_prompt(self,place):
+        for state,backup in self.snapshots:
+            backup[place].copy_(state[place])
+
+    def restore_prompt(self,place):
+        for state,backup in self.snapshots:
+            state[place].copy_(backup[place])
 
     def reset(self,place):
         for layer in self.blocks:

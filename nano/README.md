@@ -80,7 +80,7 @@ Un essai à 6 places est possible après ces validations.
   Les états GDP restent FP32, avec trois mises à jour par token.
 - `--places` réserve de 1 à 8 conversations indépendantes. `--ctx` est un
   multiple de 64 jusqu'à 131072. `--chunk` borne le prefill par conversation.
-  Les prompts sont réévalués à chaque requête, sans réutilisation de préfixe.
+  Par défaut les prompts sont réévalués à chaque requête. Le cache intertour est facultatif.
 - `--hot` fixe le maximum d'experts chauds par couche (512 par défaut).
   Le moteur réduit ce nombre selon la mémoire libre après chargement des
   autres poids et allocation des caches. `--reserve-gib` est la marge GPU
@@ -129,17 +129,76 @@ si l'on souhaite isoler le coût des linéaires. Comparer les tokens émis en
 greedy avant les débits. Le facteur UVA d'une couche isolée ne prédit pas
 à lui seul le gain du serveur.
 
-## Réutilisation de préfixe prévue après validation numérique
+## Q8_0 à 32k et quatre places avec cache intertour
 
-Conserver par place libre les IDs réellement consommés, les pages KV avec
-clés d'indexation, les états récurrents et les convolutions GDP au même
-point. Commencer sans MTP sur une extension exacte, sinon recalculer.
-Ne jamais reprendre un préfixe tronqué avec des états GDP plus récents.
-Pour la MTP il faut aussi restaurer le draft et l'état caché cible précédent.
-Recette prévue sur 90k puis 256 tokens supplémentaires, avec comparaison
-des logits et du TTFT à froid et à chaud, puis divergence d'un token,
-éviction et quatre conversations entrelacées. Aucun cache intertour actif
-sur cette révision.
+Exposer exactement les deux GPU du banc. La commande suivante correspond
+au nouveau serveur. Pour p3 ou le témoin sans cache, retirer `--prefix-cache`.
+
+```bash
+/opt/kaillm-nano/kaillm serve --gguf /models/nano/part1.gguf /models/nano/part2.gguf \
+  --tokenizer /models/nano/tekken.json --served-model-name nemochonk-nano \
+  --host 0.0.0.0 --port 8000 --ctx 32768 --places 4 --chunk 64 \
+  --kv mxfp4 --linears q8_0 --mtp 0 --host-gib 24 --reserve-gib 2.5 --prefix-cache
+```
+
+`curl -fsS http://127.0.0.1:8000/health` doit répondre HTTP 200 après le
+chargement. Vérifier `status=ok`, `ctx=32768`, `places=4`, `kv=mxfp4`,
+`linears=q8_0`, `mtp=0` et `prefix_cache=true`. Les tableaux `hot`,
+`allocated`, `q8_saved_bytes` et `prefix_snapshot_bytes` ont deux entrées
+dans l'ordre des cartes visibles. Les économies Q8_0 sont positives.
+`pinned_bytes` est le total des experts en mémoire hôte. Les sauvegardes
+GDP représentent 113639424 octets cumulés pour quatre places avec 32 GDP,
+hors allocations de l'allocateur. Les compteurs de trafic démarrent à zéro.
+Un statut sain confirme le chargement, la première génération vérifie le JIT.
+
+Le cache conserve uniquement les places libres, avec éviction de la plus
+ancienne quand elles sont toutes occupées par des historiques. Les places
+actives restent exclusives. La recherche compare les IDs complets et choisit
+la plus longue des deux frontières valides pour chaque historique terminé.
+
+- Fin du tronc traité, y compris les tokens générés déjà consommés. Le
+  dernier token émis reste à traiter si le client le renvoie.
+- Fin du prompt précédent, avec restauration des convolutions et des états
+  récurrents GDP. Cela couvre notamment une réponse reformattée par l'agent.
+
+Les pages KV et les clés d'index restent sur place. Une position ultérieure
+est masquée jusqu'à sa réécriture. La MTP reconstruit la transition avec
+l'état caché cible précédent et le premier token du suffixe. Un EOS au milieu
+d'une fenêtre spéculative invalide la reprise sur la fin de réponse. Un
+historique raccourci avant le prompt sauvegardé exige un calcul complet.
+Une requête annulée avant sa fin ne crée aucune entrée.
+
+Le champ JSON facultatif `cache_salt` regroupe les requêtes à comparer.
+Utiliser une valeur stable par agent dans ce banc privé. La valeur vide
+partage le cache entre tous les clients. Ce champ ne fournit pas de contrôle
+d'accès. Les IDs sont conservés en RAM jusqu'à éviction ou arrêt du serveur.
+
+### Mesure du coût intertour
+
+Utiliser un fichier JSON local contenant un tableau d'IDs de tokens valides
+du modèle, sur le banc isolé. Le premier appel amorce le cache avec un seul
+token de sortie. Le deuxième prolonge exactement le prompt et le troisième
+rejoue la même entrée avec un autre sel pour forcer le calcul intégral.
+
+```bash
+python -m kaillm_nano.prefix_probe /bench/ids.json --prefix 30000 --suffix 256 --output 32
+```
+
+Pour le scénario agent, relancer le serveur avec `--ctx 131072` puis exécuter
+la même sonde avec `--prefix 90000`. Répéter avec MTP 2 et son GGUF séparé.
+Comparer `first_event_ms` après échauffement et `same_text` en greedy.
+La sonde quitte avec un code non nul si le texte ou le nombre de tokens
+diffère ou si les volumes repris sont incorrects. Les tailles de lots et
+découpages peuvent influer sur les arrondis.
+
+Sur le deuxième appel de 90k + 256, attendre les variations suivantes
+dans /health sans autre trafic. `prefix_hits` augmente de 1,
+`prefix_reused_tokens` de 90000 et `prompt_tokens` de 256. Le dernier
+compteur porte sur le prefill réellement exécuté. L'API renvoie le nombre
+complet de tokens d'entrée et `usage.prompt_tokens_details.cached_tokens`
+pour chaque requête (en streaming demander `stream_options.include_usage`).
+`prefix_misses`, `prefix_evictions`, `prefix_prompt_restores` sont cumulés.
+`prefix_idle_slots` est le nombre actuel de places réutilisables.
 
 ## Sondes indépendantes • reproduction depuis la racine du fork
 

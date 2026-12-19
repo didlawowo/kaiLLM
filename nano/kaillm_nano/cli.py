@@ -12,6 +12,8 @@ def parse(argv=None):
     p.add_argument("--ctx",type=int,default=131072)
     p.add_argument("--places",type=int,choices=range(1,9),default=4)
     p.add_argument("--kv",choices=["mxfp4"],default="mxfp4")
+    p.add_argument("--prefix-cache",action="store_true",
+                   help="reuse exact prompt or processed history of idle slots")
     p.add_argument("--linears",choices=["bf16","q8_0"],default="bf16")
     p.add_argument("--mtp",type=int,choices=range(4),default=0)
     p.add_argument("--mtp-gguf",type=Path)

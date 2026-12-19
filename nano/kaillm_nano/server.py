@@ -71,7 +71,11 @@ def api(args,worker,job_type,encode,decode):
                 raise ValueError(f"prompt={len(tokens)}, output={limit}, context={args.ctx}, T={temp}")
         except (ValueError,TypeError,KeyError,AttributeError) as exc:
             raise HTTPException(400,str(exc)) from exc
+        salt = body.get("cache_salt","")
+        if not isinstance(salt,str) or len(salt)>256:
+            raise HTTPException(400,"cache_salt must be a string of at most 256 characters")
         job = job_type(tokens,limit,temp,worker.eos)
+        job.salt = salt
         try:
             worker.incoming.put_nowait(job)
         except queue.Full:
@@ -81,8 +85,11 @@ def api(args,worker,job_type,encode,decode):
         output = []
 
         def usage():
-            return dict(prompt_tokens=len(tokens),completion_tokens=len(output),
+            info = dict(prompt_tokens=len(tokens),completion_tokens=len(output),
                         total_tokens=len(tokens)+len(output))
+            if args.prefix_cache:
+                info["prompt_tokens_details"] = {"cached_tokens":job.cached}
+            return info
 
         async def events():
             try:
