@@ -959,3 +959,41 @@ trial_profile de concurrency, à 16k puis 32k. Faire ensuite varier
 (scores et top-k ou masque court) et sparse_mqa (fusion incluse)
 sont incluses dans attention, qui comprend aussi les projections et
 normalisations. Les étapes sur deux cartes peuvent se recouvrir.
+
+## p14 · Isoler l’admission des requêtes et le transfert entre cartes
+
+Conserver p13 (63ba6e2d) comme référence pour la décision sur l’attention.
+Les deux nouvelles options sont indépendantes de --tiled-attention et
+désactivées par défaut. Garder la même option d’attention dans toute la série.
+
+1. Rejouer 2 × 16k avec --chunk 512, --mtp 0, --prefill-window 64 et
+   --timing-window 64. Comparer les compteurs par essai dans concurrency.
+2. Ajouter uniquement --prefill-join-ms 25. Après une période sans travail,
+   attendre les autres requêtes au maximum 25 ms depuis la première admission.
+   La date limite reste fixe, même avec quatre places. Aucune attente
+   supplémentaire lors d'un décodage en cours.
+3. Ajouter --pipeline-prefill avec la même attente. Cette variante utilise
+   les flux habituels. Mesurer aussi 1 × 32k pour isoler le recouvrement.
+4. Ajouter --pipeline-streams. Deux flux de calcul et deux de transfert
+   persistants séparent les dépendances des copies inter-cartes. Les
+   événements ordonnent la production, la copie puis la consommation.
+   Le worker soumet toujours les opérations Python dans un seul thread.
+   Surveiller la VRAM, les allocations temporaires peuvent varier par flux.
+   Vérifier les empreintes greedy à formes de lots identiques.
+
+Dans counters, prefill_by_batch et pipeline_by_batch comptent les morceaux
+par taille de lot, le second étant un sous-ensemble du premier. Pour deux
+prompts de 16128 jetons admis ensemble, attendre 32 morceaux de lot 2,
+dont 31 pleins. mixed_decode_steps compte les passages de l'ordonnanceur
+qui ont servi du décodage et du prefill dans la même itération.
+Le pipeline reste désactivé sur ces passages. Les latences client y incluent
+le temps du prefill intercalé entre deux jetons.
+
+Dans trial_profile.prefill, comparer host_stage0, host_stage1 et
+host_handoff aux durées CUDA stage0, stage1 et handoff. Les mesures host
+chronomètrent la soumission CPU, y compris les blocages éventuels.
+Les métadonnées sont préparées avant le premier étage de chaque fenêtre.
+Les durées CUDA incluent les trous de soumission et les attentes du flux.
+La baisse de handoff seule ne démontre aucun gain de débit. Comparer le
+TTFT du dernier agent et les deux first_text_ms. Confirmer tout gain sans
+profilage avant de changer les valeurs par défaut.

@@ -9,6 +9,7 @@ import torch
 from contextlib import nullcontext
 from .scheduling import pipeline_size, pipeline
 from .metrics import NanoMetrics
+from .pipeline_streams import PipelineStreams
 from .prefix import PrefixPool
 from .scheduling import prefill_groups,depth,verified,cache_repair,advance_draft
 
@@ -53,6 +54,8 @@ class Worker:
         self.free = list(range(self.args.places))
         self.failed = threading.Event()
         self.counters = dict(decode_by_shape={},pipelined_chunks=0,idle_generated=0,prompt_tokens=0,generated=0,proposed=0,accepted=0)
+        self.streams = None
+        self.counters.update(mixed_decode_steps=0,prefill_by_batch={},pipeline_by_batch={})
         self.metrics = NanoMetrics(self)
         self.pool = PrefixPool(engine,self.counters)
         self.thread = threading.Thread(target=self.loop,daemon=True,name="nano-worker")
@@ -101,9 +104,14 @@ class Worker:
             return e.pipeline_stage(0,ids[i],batches[i][0])
 
         with e.routes.lock if e.routes is not None else nullcontext():
-            pipeline(count,produce,lambda x:x.to(e.devices[1],non_blocking=True),
-                     lambda i,x:e.pipeline_stage(1,x,batches[i][1]),
-                     e.timings,e.devices[1],lambda h:self.complete_prefill(group,t*count,h))
+            if self.args.pipeline_streams and self.streams is None:
+                self.streams = PipelineStreams(e.devices,torch.cuda)
+            window = (self.streams.window() if self.streams else
+                      nullcontext(lambda x:x.to(e.devices[1],non_blocking=True)))
+            with window as transfer:
+                pipeline(count,produce,transfer,
+                         lambda i,x:e.pipeline_stage(1,x,batches[i][1]),
+                         e.timings,e.devices[1],lambda h:self.complete_prefill(group,t*count,h))
         self.counters["pipelined_chunks"] += count
 
     def _prefill(self,group,t):
@@ -223,23 +231,41 @@ class Worker:
                 if was_busy and not self.active:
                     self.engine.refresh_memory()
                     self.counters["idle_generated"] = self.counters["generated"]
+                join_until = 0.
                 while self.free:
                     try:
-                        job = self.incoming.get(block=not self.active)
+                        if not self.active:
+                            job = self.incoming.get()
+                        else:
+                            remaining = join_until-time.monotonic()
+                            job = (self.incoming.get(timeout=remaining) if remaining>0
+                                   else self.incoming.get_nowait())
                     except queue.Empty:
                         break
                     if job.cancel.is_set():
                         continue
+                    if not self.active and self.args.prefill_join_ms:
+                        join_until = time.monotonic()+self.args.prefill_join_ms/1000
                     self.metrics.queue.observe(time.monotonic()-job.started)
                     self.active.append(job)
                     self.admit(job)
+                    if job.pos==len(job.prompt):
+                        join_until = 0.
                 decoding = [j for j in self.active if j.output and not j.done]
                 self.first_tokens([j for j in self.active if not j.output and j.pos==len(j.prompt)])
                 if decoding:
                     self.decode(decoding)
-                for t,group in prefill_groups(self.active,self.args.chunk):
+                groups = prefill_groups(self.active,self.args.chunk)
+                if groups and decoding:
+                    self.counters["mixed_decode_steps"] += 1
+                for t,group in groups:
                     count = pipeline_size(self.active,group,t,self.args)
+                    sizes = self.counters["prefill_by_batch"]
+                    key = str(len(group))
+                    sizes[key] = sizes.get(key,0)+count
                     if count>1:
+                        sizes = self.counters["pipeline_by_batch"]
+                        sizes[key] = sizes.get(key,0)+count
                         self.pipeline_prefill(group,t,count)
                     else:
                         self.prefill(group,t)

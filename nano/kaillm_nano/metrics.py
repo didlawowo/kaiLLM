@@ -77,7 +77,7 @@ class NanoMetrics:
         timings = w.engine.timings
         samples = CounterMetricFamily("kaillm_profile_steps", "Completed profiled steps.",
                                       labels=["phase", "shape"])
-        times = CounterMetricFamily("kaillm_profile_seconds", "CUDA spans including nested spans.",
+        times = CounterMetricFamily("kaillm_profile_seconds", "CUDA spans and host submission spans, including nested spans.",
                                     labels=["phase", "shape", "operation"])
         volumes = CounterMetricFamily("kaillm_profile_experts", "Profiled trunk layer-expert counts.",
                                       labels=["phase", "shape", "kind"])

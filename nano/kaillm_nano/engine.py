@@ -266,6 +266,7 @@ class Engine:
             mtp_info=mtp_info,free_before_placement=free_before_placement,
             tiled_attention=args.tiled_attention,
             attention_blocks=[i for i,b in enumerate(self.blocks) if b.gdp is None],
+            pipeline_streams=args.pipeline_streams,prefill_join_ms=args.prefill_join_ms,
             pipeline_prefill=args.pipeline_prefill and not args.mtp,
             prefill_window=args.prefill_window,placement_phase=args.placement_phase if args.placement else None,
             draft_graphs=self.draft_graphs.stats,

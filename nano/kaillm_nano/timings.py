@@ -2,6 +2,7 @@
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from threading import Lock
+from time import perf_counter
 import numpy as np
 from .prefill_stats import Chunk, summary
 
@@ -98,6 +99,7 @@ class DecodeTimings:
     def begin_prefill(self,batch,width,context):
         if self.prefill.maxlen:
             self.chunk = Chunk(batch,width,context)
+            self.chunk.host_ms = dict(host_stage0=0.,host_stage1=0.,host_handoff=0.)
             self.current = (batch,[])
 
     def prefill_span(self,name,device):
@@ -122,9 +124,14 @@ class DecodeTimings:
         else:
             start,end = torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
         start.record(stream)
+        measured = self.chunk if name in ("stage0","stage1","handoff") else None
+        if measured is not None:
+            submitted = perf_counter()
         try:
             yield
         finally:
+            if measured is not None:
+                measured.host_ms["host_"+name] = 1000*(perf_counter()-submitted)
             end.record(stream)
             if self.capturing is not None:
                 self.capturing.append((name,start,end))
@@ -143,6 +150,7 @@ class DecodeTimings:
             self.graph_events.clear()
             if self.chunk is not None:
                 totals.update(dict.fromkeys(PREFILL,0.0))
+                totals.update(self.chunk.host_ms)
             totals["route_copy"] = 0.
             phase = "capture" if self.new_graph else "warmup" if self.warming else None
             self.pending.append((*self.current,totals,self.width,phase,self.route_sample,self.chunk))

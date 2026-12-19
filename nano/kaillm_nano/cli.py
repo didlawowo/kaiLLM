@@ -27,6 +27,10 @@ def parse(argv=None):
     p.add_argument("--chunk",type=int,default=64)
     p.add_argument("--pipeline-prefill",action="store_true",
                    help="overlap up to four full prompt chunks (MTP off)")
+    p.add_argument("--pipeline-streams",action="store_true",
+                   help="use separate compute and transfer streams with --pipeline-prefill")
+    p.add_argument("--prefill-join-ms",type=int,default=0,
+                   help="maximum wait for peers after idle, before the first prompt chunk")
     p.add_argument("--prefill-window",type=int,default=0,metavar="N",
                    help="time the last N prefill chunks and count distinct cold experts")
     p.add_argument("--timing-window",type=int,default=0,metavar="N",
@@ -45,6 +49,10 @@ def parse(argv=None):
     a = p.parse_args(argv)
     if not 1<=a.graph_cache_size<=32:
         p.error("graph cache size must be in [1,32]")
+    if not 0<=a.prefill_join_ms<=1000:
+        p.error("prefill join must be in [0,1000] ms")
+    if a.pipeline_streams and (not a.pipeline_prefill or a.mtp):
+        p.error("--pipeline-streams requires --pipeline-prefill and --mtp 0")
     if not 0<=a.prefill_window<=4096:
         p.error("prefill window must be in [0,4096]")
     if not 0<=a.timing_window<=4096:

@@ -132,7 +132,7 @@ def trial(args,inputs,context):
         time.sleep(.05)
     else:
         raise RuntimeError("server did not become idle")
-    counts = delta(before,after,["proposed","accepted","generated","prompt_tokens"])
+    counts = delta(before,after,["proposed","accepted","generated","prompt_tokens","mixed_decode_steps","pipelined_chunks"])
     if counts["generated"]!=emitted or counts["prompt_tokens"]!=prompt*batch:
         raise RuntimeError("unexpected traffic, prefix reuse or missing tokens")
     graph = {}
@@ -149,6 +149,8 @@ def trial(args,inputs,context):
                        ["routes","cold_routes"])
         counts["cold_fraction"] = counts["cold_routes"]/counts["routes"] if counts["routes"] else None
         return counts
+    for key in ("prefill_by_batch","pipeline_by_batch"):
+        counts[key] = delta(before.get(key,{}),after.get(key,{}),after.get(key,{}))
     shapes = after.get("decode_by_shape",{})
     steps = delta(before.get("decode_by_shape",{}),shapes,shapes)
     timings = settled_timings(get)
