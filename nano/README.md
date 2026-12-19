@@ -379,3 +379,48 @@ Le routage, les FFN partagés, les copies entre cartes et les intervalles
 entre lancements peuvent contribuer à step sans rubrique dédiée.
 Comparer bf16 et q8_0 à MTP, contexte, prompts et concurrence identiques,
 puis remesurer le débit sans instrumentation (fenêtre 0 par défaut).
+
+## Diagnostic du décodage à une place
+
+Avec MTP 0, comparer d'abord la sonde existante sur une seule carte,
+sans serveur sur cette carte. Lire les cas m=1, notamment n=3072 et 9216.
+
+```sh
+python -m kaillm_nano.probe q8 --batch 1 --steps 50
+```
+
+Pour isoler les coûts en service, conserver les mêmes prompts, le même
+effort et la même longueur de génération après échauffement. Comparer
+bf16 et q8_0 avec `--hot 366` sur les deux, puis q8_0 en placement automatique.
+Vérifier le nombre réellement placé dans /health. Comparer séparément
+avec et sans `--profile-routes`, fenêtre de timing identique. Interroger
+/health entre les essais car la lecture des histogrammes copie les compteurs
+sur le CPU. La rubrique gdp inclut les projections, la convolution et la
+récurrence. Elle ne permet pas à elle seule d'attribuer un coût à la récurrence.
+
+### Sonde optionnelle CPU AVX2 et FMA
+
+À exécuter sur le CPU du banc, hors trafic, avec un compilateur C++17 et
+OpenMP. Depuis nano/ dans le dépôt ou /opt/kaillm-nano dans l'image si
+le compilateur est disponible, choisir les nombres de cœurs physiques
+dans le quota du job. Aucun build au démarrage du serveur.
+
+```sh
+g++ -O3 -std=c++17 -mavx2 -mfma -fopenmp kaillm_nano/cold_cpu.cpp -o /tmp/cold_cpu
+for n in 2 4 8; do
+  OMP_NUM_THREADS=$n OMP_DYNAMIC=false OMP_PROC_BIND=close OMP_PLACES=cores /tmp/cold_cpu 53 30
+done
+```
+
+Arguments positionnels facultatifs, nombre entier de routes froides par
+jeton (arrondir 280 × cold_fraction du décodage), puis nombre de pas.
+La sonde répartit les routes aussi uniformément que possible sur 28 couches,
+lit des poids GGML MXFP4 synthétiques (3 342 336 octets par expert),
+calcule les deux projections 768 → 4096 → 768 en FP32 avec activation
+et somme pondérée à coefficients fixes. La première couche active est
+vérifiée contre une référence scalaire. Le même ensemble de poids sert à
+chaque pas, des effets de cache sont possibles. payload_GB_s est le volume
+logique divisé par la médiane. Le programme ne mesure ni le trafic DRAM
+réel, ni les copies et synchronisations GPU, ni le recouvrement avec le
+calcul chaud. Comparer p50_ms et p95_ms à moe_cold_uva pour dimensionner
+un éventuel essai intégré. Aucun changement de backend dans le serveur.
