@@ -1,4 +1,5 @@
-"""One resident decode graph per device, batch size and target width, with live warmup."""
+"""Bounded decode graph caches keyed by exact attention shape, with live warmup."""
+from collections import OrderedDict
 from contextlib import contextmanager
 import logging
 
@@ -67,11 +68,36 @@ class Stage:
         return self.output
 
 
-class DecodeGraphs:
-    def __init__(self,enabled):
-        self.stages = {}
-        self.stats = dict(enabled=enabled,captures=0,replays=0)
+class StageCache:
+    """LRU per GPU. Each entry owns static buffers and its private CUDA pool."""
+    def __init__(self,enabled,capacity=6):
+        self.stages = OrderedDict()
+        self.capacity = capacity
+        self.stats = dict(enabled=enabled,captures=0,replays=0,evictions=0,
+                          capacity_per_gpu=capacity,resident=0)
 
+    def use(self,rank,b,width,bound,device,data):
+        key = (rank,b,width,bound)
+        if key in self.stages:
+            self.stages.move_to_end(key)
+            return self.stages[key]
+        local = [k for k in self.stages if k[0]==rank]
+        if len(local)>=self.capacity:
+            del self.stages[local[0]]
+            self.stats["evictions"] += 1
+        stage = Stage(device,b,bound,data)
+        self.stages[key] = stage
+        return stage
+
+    def record(self,stage,b,width):
+        self.stats["resident"] = sum(s.graph is not None for s in self.stages.values())
+        if stage.graph is not None:
+            by_shape = self.stats.setdefault("steps_by_shape",{})
+            key = f"{b}x{width}"
+            by_shape[key] = by_shape.get(key,0)+1
+
+
+class DecodeGraphs(StageCache):
     def run(self,engine,places,starts,tokens,width):
         import torch
         b = len(places)
@@ -79,15 +105,8 @@ class DecodeGraphs:
         metadata = torch.tensor([places,starts],dtype=torch.long,device="cpu")
         data = tokens
         for rank,device in enumerate(engine.devices):
-            key = (rank,b,width)
             with torch.cuda.device(device):
-                stage = self.stages.get(key)
-                if stage is None or stage.context != context:
-                    # Preserve the exact eager attention bound and top-k
-                    # shape. Drop stale buckets to bound graph-private pools.
-                    self.stages.pop(key,None)
-                    stage = Stage(device,b,context,data)
-                    self.stages[key] = stage
+                stage = self.use(rank,b,width,context,device,data)
                 stage.meta.copy_(metadata)
                 # Cross-device transfer and host metadata are outside capture.
                 stage.data.copy_(data)
@@ -101,7 +120,38 @@ class DecodeGraphs:
                              req*engine.args.ctx+pos,bound)
                     return engine.stage(rank,x,batch,width>1,True)
                 data = stage.run(forward,engine.timings,self.stats)
+                if rank==1:
+                    self.record(stage,b,width)
                 if stage.graph is not None and rank==1:
                     by_width = self.stats.setdefault("steps_by_width",{})
                     by_width[str(width)] = by_width.get(str(width),0)+1
         return data
+
+
+class DraftGraphs(StageCache):
+    """Capture one proposal at a time. Repair and prompt ingestion stay eager."""
+    def run(self,engine,places,starts,embed,hidden):
+        import torch
+        b = len(places)
+        device = engine.devices[1]
+        bound = context_bound(starts,1,engine.args.ctx)
+        stage = self.use(1,b,1,bound,device,embed)
+        if not hasattr(stage,"hidden"):
+            stage.hidden = torch.empty((b,3072),device=device,dtype=hidden.dtype)
+        stage.meta.copy_(torch.tensor([places,starts],dtype=torch.long,device="cpu"))
+        stage.data.copy_(embed)
+        # The next proposal may use the previous replay's output. Copy it
+        # before the same graph writes that output address again.
+        stage.hidden.copy_(hidden.reshape(b,3072))
+
+        def forward(x,meta,context):
+            slots,pos = meta.unbind()
+            batch = (slots,1,engine.tables[1],slots,pos,
+                     slots*engine.args.ctx+pos,context)
+            return engine.draft.draft(x,stage.hidden,batch).view(b,1,3072)
+
+        # The mtp_draft event pair wraps each call outside capture, since
+        # replaying twice in one step would overwrite internal event times.
+        out = stage.run(forward,engine.timings,self.stats)
+        self.record(stage,b,1)
+        return out

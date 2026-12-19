@@ -32,3 +32,9 @@ def cache_repair(accepted):
     # The first draft row used an exact hidden state. Later rows need
     # replacement, including the final accepted proposal on full acceptance.
     return max(0,accepted-1)
+
+
+def advance_draft(active, prefix):
+    # A short or sampling request can force depth zero for longer peers.
+    # Their next speculative step still requires a contiguous draft cache.
+    return prefix or any(j.temperature==0 and len(j.output)+1<j.limit for j in active)

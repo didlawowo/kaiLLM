@@ -46,11 +46,15 @@ def interval(before,after):
     return dict(after,requests=requests,counts=delta(before,after,requests))
 
 
-def score(train,test,phase):
+def score(train,test,phase,budgets=None):
     if train["counts"].keys()!=test["counts"].keys():
         raise ValueError("train/test MoE layers differ")
     order = rank(train["counts"],phase)
-    hot = {k:ids[:len(test["hot"][k])] for k,ids in order.items()}
+    if budgets is not None and (len(budgets)!=2 or any(not 0<=n<=EXPERTS for n in budgets)):
+        raise ValueError("two hot budgets in 0..512 required")
+    # Same split as weights.layout: first 14 MoE layers on device zero.
+    hot = {k:order[k][:(budgets[i//14] if budgets is not None else len(test["hot"][k]))]
+           for i,k in enumerate(sorted(order,key=int))}
     old = summarize(test["counts"],test["hot"])
     new = summarize(test["counts"],hot)
     def metric(report):
@@ -58,13 +62,18 @@ def score(train,test,phase):
     observed,expected = metric(old),metric(new)
     if not expected["routes"]:
         raise ValueError(f"no {phase} routes on test")
-    return dict(phase=phase,train_requests=train["requests"],test_requests=test["requests"],
+    def fractions(report):
+        return {p:report[p]["cold_fraction"] for p in PHASES}
+    return dict(phase=phase,hot_per_gpu=budgets,by_phase=fractions(new),
+                baseline_by_phase=fractions(old),train_requests=train["requests"],test_requests=test["requests"],
                 baseline_cold_fraction=observed["cold_fraction"],
                 cold_fraction=expected["cold_fraction"],cold_routes=expected["cold_routes"],
                 routes=expected["routes"],
                 layers={k:dict(hot_experts=len(hot[k]),
+                               by_phase=fractions(v),
                                baseline_cold_fraction=metric(old["layers"][k])["cold_fraction"],
-                               **metric(v)) for k,v in new["layers"].items()})
+                               **{name:metric(v)[name] for name in ("routes","cold_routes","cold_fraction")})
+                        for k,v in new["layers"].items()})
 
 
 def main(argv=None):
@@ -74,6 +83,8 @@ def main(argv=None):
     p.add_argument("--before",type=Path,help="exclude traffic before training")
     p.add_argument("--save-train",type=Path,help="save isolated training counters for --placement")
     p.add_argument("--phase",choices=(*PHASES,"all"),default="decode")
+    p.add_argument("--hot-per-gpu",type=int,nargs=2,metavar=("GPU0","GPU1"),
+                   help="override simulated hot experts per layer, baseline stays as recorded")
     args = p.parse_args(argv)
     try:
         train,test = read_snapshot(args.train),read_snapshot(args.test)
@@ -83,7 +94,7 @@ def main(argv=None):
             test = interval(train,test)
         if args.before:
             train = interval(read_snapshot(args.before),train)
-        report = score(train,test,args.phase)
+        report = score(train,test,args.phase,args.hot_per_gpu)
         if args.save_train:
             if args.save_train.resolve() in {x.resolve() for x in (args.train,args.test,args.before) if x}:
                 raise ValueError("save-train must not overwrite an input snapshot")

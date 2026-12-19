@@ -38,10 +38,10 @@ class GraphTests(unittest.TestCase):
             for _ in range(7):
                 stage.run(fn,timer,stats)
             self.assertEqual(fn.call_count,4)  # 3 real warmups, 1 capture
-            self.assertEqual(stats,dict(enabled=True,captures=1,replays=4))
+            self.assertEqual((stats["enabled"],stats["captures"],stats["replays"]),(True,1,4))
             self.assertEqual(cuda.CUDAGraph.return_value.replay.call_count,4)
 
-    def test_reuse_slots_and_replace_bucket(self):
+    def test_reuse_slots_and_cache_buckets(self):
         graphs = DecodeGraphs(True)
         cuda = Mock()
         cuda.device.side_effect = lambda d:nullcontext()
@@ -51,7 +51,7 @@ class GraphTests(unittest.TestCase):
         with patch.dict("sys.modules",torch=torch), patch("kaillm_nano.graphs.Stage") as make:
             make.side_effect = lambda d,b,c,x:Mock(context=c)
             graphs.run(engine,[0],[94],[3],1)
-            src,dst = graphs.stages[0,1,1],graphs.stages[1,1,1]
+            src,dst = graphs.stages[0,1,1,128],graphs.stages[1,1,1,128]
             graphs.run(engine,[3],[95],[4],1)
             self.assertEqual(make.call_count,2)
             src.data.copy_.assert_called_with([4])
@@ -61,8 +61,8 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(make.call_count,4)
             graphs.run(engine,[0],[128],[7],1)
             self.assertEqual(make.call_count,6)
-            self.assertEqual(len(graphs.stages),4)
-            self.assertEqual(graphs.stages[1,1,1].context,256)
+            self.assertEqual(len(graphs.stages),6)
+            self.assertEqual(graphs.stages[1,1,1,256].context,256)
 
     def test_external_timing_not_pooled_or_reused_by_eager(self):
         class Event:

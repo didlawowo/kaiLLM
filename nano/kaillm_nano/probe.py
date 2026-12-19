@@ -43,35 +43,42 @@ def attention(args):
     zeros = torch.zeros(1, 256, device=device)
     write(zeros, zeros, cache, torch.tensor([-1], device=device))
     torch.testing.assert_close(cache[0, 0], before)
-    req = torch.arange(b, device=device)
-    pos = n - 1 - req
-    if n == 4096 and b > 1:
-        pos[0] = 63
-    idx = torch.randn(b, 4, 128, device=device, dtype=torch.bfloat16)
-    keys = torch.randn(b*pages, page, 128, device=device, dtype=torch.bfloat16)
-    weights = torch.randn(b, 4, device=device)
+    # Match the target's flattened verification window, including repeated
+    # request IDs and distinct causal positions within each conversation.
+    width = args.width
+    rows = b*width
+    slots = torch.arange(b,device=device)
+    ends = n-1-slots
+    if n==4096 and b>1:
+        ends[0] = 63
+    req = slots.repeat_interleave(width)
+    pos = (ends[:,None]-width+1+torch.arange(width,device=device)).flatten()
+    idx = torch.randn(rows,4,128,device=device,dtype=torch.bfloat16)
+    keys = torch.randn(b*pages,page,128,device=device,dtype=torch.bfloat16)
+    weights = torch.randn(rows, 4, device=device)
     def select_ids():
         return select(idx, weights, keys, table, req, pos, n)
     ids = select_ids()
-    q = torch.randn(b, 8, 256, device=device, dtype=torch.bfloat16)
+    q = torch.randn(rows,16,256,device=device,dtype=torch.bfloat16)
     def decode():
         return attend(q, cache, table, req, ids)
     out = decode()
-    for r in range(b):
+    for r in range(rows):
+        slot = r//width
         valid = ids[r][ids[r] >= 0].long()
         length = int(pos[r]) + 1
         assert len(valid) == min(length, 2048) and int(valid.max()) < length
         # Independent dense reference, compare score values to allow exact ties.
-        all_keys = keys[table[r].long()].reshape(n, 128)[:length].float()
+        all_keys = keys[table[slot].long()].reshape(n, 128)[:length].float()
         score = (all_keys @ idx[r].float().T).relu() @ weights[r]
         torch.testing.assert_close(score[valid], score.topk(len(valid)).values,
                                    rtol=2e-4, atol=2e-4)
-        raw = cache[table[r, valid // page].long(), valid % page].cpu().numpy()
+        raw = cache[table[slot, valid // page].long(), valid % page].cpu().numpy()
         kv = torch.from_numpy(unpack(raw)).cuda()
         ref = (q[r].float() @ kv[:, :256].T / 16).softmax(-1) @ kv[:, 256:]
         torch.testing.assert_close(out[r].float(), ref, atol=.002, rtol=.01)
     assert not attend(q, cache, table, req, torch.full_like(ids,-1)).count_nonzero().item()
-    return dict(cache_bytes=cache.numel(), attention_ms=timed(decode, args.steps),
+    return dict(cache_bytes=cache.numel(),heads=q.shape[1],query_rows=rows, attention_ms=timed(decode, args.steps),
                 index_ms=timed(select_ids, args.steps))
 
 
@@ -128,20 +135,43 @@ def cpu(args):
     return json.loads(proc.stdout)
 
 
-def main():
-    global torch
+def parse(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("test",choices=["attention","marlin","paged","q8","cpu"])
     p.add_argument("--context",type=int,choices=[4096,32768,131072],default=4096)
-    p.add_argument("--batch",type=int,choices=[1,4,6],default=4)
+    p.add_argument("--batch",type=int,choices=[1,2,4,6],default=4)
+    p.add_argument("--width",type=int,choices=[1,2,3,4],default=1,help="attention target window")
     p.add_argument("--steps",type=int,choices=range(1,101),default=10)
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--routes",type=int,default=53)
     p.add_argument("--uva",action="store_true")
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    if args.width!=1 and args.test!="attention":
+        p.error("--width applies only to attention")
     if not 1<=args.threads<=256 or not 1<=args.routes<=280:
         p.error("threads must be 1..256 and routes 1..280")
-    result = dict(vars(args), ok=False)
+    return args
+
+
+def header(args):
+    result = dict(test=args.test,steps=args.steps,ok=False)
+    if args.test=="cpu":
+        result.update(threads=args.threads,routes=args.routes)
+    else:
+        result["batch"] = args.batch
+        if args.test=="attention":
+            result["context"] = args.context
+            result["width"] = args.width
+        if args.test=="marlin":
+            result["uva"] = args.uva
+    return result
+
+
+def main():
+    global torch
+    args = parse()
+    result = header(args)
+    result["argv"] = sys.argv[1:]
     try:
         if args.test == "cpu":
             result.update(cpu(args),ok=True)

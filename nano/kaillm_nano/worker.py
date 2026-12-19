@@ -7,7 +7,7 @@ import time
 import torch
 
 from .prefix import PrefixPool
-from .scheduling import prefill_groups,depth,verified,cache_repair
+from .scheduling import prefill_groups,depth,verified,cache_repair,advance_draft
 
 LOG = logging.getLogger("nano")
 
@@ -49,7 +49,7 @@ class Worker:
         self.active = []
         self.free = list(range(self.args.places))
         self.failed = threading.Event()
-        self.counters = dict(prompt_tokens=0,generated=0,proposed=0,accepted=0)
+        self.counters = dict(decode_by_shape={},idle_generated=0,prompt_tokens=0,generated=0,proposed=0,accepted=0)
         self.pool = PrefixPool(engine,self.counters)
         self.thread = threading.Thread(target=self.loop,daemon=True,name="nano-worker")
 
@@ -120,15 +120,18 @@ class Worker:
         slots = [j.slot for j in group]
         starts = [j.pos for j in group]
         k = depth(group,self.args.mtp,self.args.ctx)
+        by_shape = self.counters["decode_by_shape"]
+        shape = f"{len(group)}x{k+1}"
+        by_shape[shape] = by_shape.get(shape,0)+1
         device = self.engine.devices[1 if self.args.mtp else 0]
         ids = torch.tensor([[j.output[-1]] for j in group],device=device)
         if self.args.mtp:
             hidden = torch.stack([j.hidden for j in group])[:,None]
-        if not k and self.args.mtp and self.pool.enabled:
+        if not k and self.args.mtp and advance_draft(group,self.pool.enabled):
             # Even a non-speculative step must keep the draft prefix contiguous.
             self.engine.predict(slots,[p-1 for p in starts],ids,hidden)
         for offset in range(k):
-            hidden = self.engine.predict(slots,[p-1+offset for p in starts],ids[:,-1:],hidden)
+            hidden = self.engine.predict(slots,[p-1+offset for p in starts],ids[:,-1:],hidden,proposal=True)
             proposal = self.choose(hidden[:,0],group)[:,None]
             ids = torch.cat((ids,proposal),dim=1)
         if k:
@@ -166,11 +169,15 @@ class Worker:
     def loop(self):
         try:
             while True:
+                was_busy = bool(self.active)
                 for j in list(self.active):
                     if j.done or j.cancel.is_set():
                         self.pool.release(j)
                         self.free.append(j.slot)
                         self.active.remove(j)
+                if was_busy and not self.active:
+                    self.engine.refresh_memory()
+                    self.counters["idle_generated"] = self.counters["generated"]
                 while self.free:
                     try:
                         job = self.incoming.get(block=not self.active)

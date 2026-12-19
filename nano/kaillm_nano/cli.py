@@ -16,6 +16,9 @@ def parse(argv=None):
                    help="reuse exact prompt or processed history of idle slots")
     p.add_argument("--linears",choices=["bf16","q8_0"],default="bf16")
     p.add_argument("--no-graph",action="store_true",help="disable decode CUDA graphs")
+    p.add_argument("--graph-cache-size",type=int,default=6,metavar="N",
+                   help="maximum graph shapes per device for target and separately for draft")
+    p.add_argument("--draft-graph",action="store_true",help="capture single-token draft proposals")
     p.add_argument("--no-q8-gemv",action="store_true",help="use the original Q8 tiled kernel")
     p.add_argument("--mtp",type=int,choices=range(4),default=0)
     p.add_argument("--mtp-gguf",type=Path)
@@ -34,6 +37,8 @@ def parse(argv=None):
     p.add_argument("--host",default="127.0.0.1")
     p.add_argument("--port",type=int,default=8000)
     a = p.parse_args(argv)
+    if not 1<=a.graph_cache_size<=32:
+        p.error("graph cache size must be in [1,32]")
     if not 0<=a.timing_window<=4096:
         p.error("timing window must be in [0,4096]")
     if a.ctx%64 or not 64<=a.ctx<=131072 or not 1<=a.chunk<=512:

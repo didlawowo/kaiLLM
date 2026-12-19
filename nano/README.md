@@ -526,3 +526,162 @@ cible jusqu'à la validation des états GDP, hors réparation du draft.
 Il recouvre notamment attention, GDP, MoE, tête et échantillonnage.
 Ne pas l'additionner à ces rubriques. Les pas sans proposition comptent
 pour zéro dans la moyenne. Comparer aussi les jetons émis par seconde.
+
+## Essai du graphe draft
+
+Ajouter `--draft-graph` au lancement MTP 2 avec graphes cibles actifs.
+Comparer au même lancement sans ce drapeau. `--no-graph` coupe les deux.
+À chaque proposition, la carte 1 rejoue le bloc draft avec l'embedding
+et l'état caché du pas courant. La copie de l'embedding depuis la carte 0,
+la tête, la sélection, la réparation et le prefill restent hors capture.
+Contrôler draft_graphs dans /health, proposed, accepted, les sorties greedy
+et la durée mtp_draft dans /v1/timings après échauffement. Cette durée inclut
+aussi les appels de réparation. Tester au moins deux propositions successives,
+un changement de place et un franchissement de borne de contexte.
+
+## p9 · Deux ou quatre conversations à 32k et 128k
+
+Le serveur appelle paged.forward puis indexer.select. Les groupes de 64
+portent sur les lignes de requête. À quatre places et MTP 2, les 12 lignes
+tiennent dans une itération, avec une matrice de scores FP32 de 6 Mio à
+128k. Le contexte est parcouru par les blocs Triton. La référence Torch
+dans attention.py utilise un autre découpage.
+
+Pour isoler la sélection et l'attention sur une carte, la sonde utilise
+désormais les 16 têtes du serveur. La largeur 3 reproduit la vérification
+de deux propositions. Les temps des anciennes sondes à 8 têtes ne sont
+donc pas directement comparables.
+
+```sh
+python -m kaillm_nano.probe attention --context 131072 --batch 4 --width 3 --steps 20
+python -m kaillm_nano.probe q8 --batch 1 --steps 50
+```
+
+L'en-tête rapporte argv et les paramètres applicables. threads et routes
+concernent uniquement cpu. Le champ m des cas Q8 est le nombre de lignes
+réel du produit, qui peut différer du batch demandé.
+
+Avec les chemins réels du PVC dans les variables suivantes, démarrer une
+seule fois à la capacité maximale pour garder le placement constant.
+
+```sh
+kaillm serve --gguf "$GGUF1" "$GGUF2" --tokenizer "$TEKKEN" \
+  --ctx 131072 --places 4 --chunk 64 --linears q8_0 --kv mxfp4 \
+  --mtp 2 --mtp-gguf "$MTP_GGUF" --draft-graph --placement /bench/fit.json \
+  --profile-routes --timing-window 64 --host-gib 24 --reserve-gib 2.5
+python -m kaillm_nano.concurrency /bench/a.json /bench/b.json /bench/c.json /bench/d.json \
+  --contexts 32768 131072 --batches 2 4 --output 256
+```
+
+Préparer quatre tableaux JSON distincts d'IDs de prompts valides avec au
+moins 130816 jetons chacun. Le client coupe chaque entrée à contexte moins
+sortie et attend un banc isolé. Pour un essai court de fins décalées,
+utiliser `--contexts 8192 --batches 4 --output 128 --stagger 17`.
+Chaque ligne JSON contient les empreintes des textes greedy, les débits
+après premier événement SSE, les compteurs par différence, les timings de
+la fenêtre glissante du serveur et les relevés mémoire. full_batch_steps
+compte les pas où toutes les conversations ont réellement été décodées
+ensemble. Vérifier decode_by_shape, notamment 4x3, et comparer avec
+graphs.steps_by_shape pour les relectures seules. Une terminaison EOS
+peut raccourcir la sortie. Comparer les empreintes avec et sans graphe
+draft sur les mêmes entrées. Les TTFT incluent le coût du client HTTP.
+
+La borne causale prend 10 valeurs de 64 à 32768, 12 jusqu'à 131072. Le
+prefill ne capture aucun graphe. Une croissance monotone de bout en bout
+pour un lot et une largeur fixes peut donc capturer au plus 20 ou 24
+graphes cibles cumulés sur les deux cartes et 10 ou 12 pour le draft.
+Les trois premiers appels par forme servent d'échauffement. Une forme
+évincée peut être recapturée. Le cache LRU garde au plus
+`--graph-cache-size 6` formes par carte pour le tronc et autant pour le
+draft sur la seconde carte. Les compteurs resident, captures et evictions
+distinguent les graphes résidents, les captures cumulées et les entrées
+évincées, y compris les formes encore en échauffement.
+
+Avec neuf couches d'attention dont celle du draft, les caches de 528 octets
+par position et par couche occupent au total 297/594 Mio à 32k pour 2/4
+places et 1188/2376 Mio à 128k. C'est la capacité configurée du serveur
+qui fixe ces réservations. Le champ memory de /health est actualisé quand
+le worker redevient inactif. Les valeurs sont par carte en octets, les
+pics PyTorch sont cumulés depuis le démarrage. Comparer reserved, free
+et hot après capture. Les graphes, les poids MTP et les états GDP sont
+en supplément. La fraction froide mesurée à 8k avec 414 experts chauds
+ne se transpose pas directement à un autre budget.
+
+### p9 · Placement mixte et comparaison du draft via ai-gateway
+
+Le classement `--placement-phase all` additionne les activations prefill et
+decode de chaque expert. Les deux phases sont donc pondérées par leurs
+volumes dans l'apprentissage. Le serveur conserve le début du classement
+de chaque couche après allocation du draft et des caches. Le budget
+est calculé par carte. Les 14 premières couches MoE résident sur GPU 0.
+
+Sur la même paire d'instantanés cumulés, comparer les deux classements
+avec les valeurs hot de /health, ici estimées pour 4 places à 128k.
+Utiliser les instantanés bruts, avant soustraction du trafic initial.
+
+```sh
+for phase in decode all; do
+  python -m kaillm_nano.placement /bench/train.json /bench/test.json \
+    --before /bench/before.json --phase "$phase" --hot-per-gpu 386 305 \
+    | jq '{phase,hot_per_gpu,by_phase,layer18:.layers["18"].by_phase,layer20:.layers["20"].by_phase}'
+done
+```
+
+Comparer by_phase des deux essais à budget identique. baseline_by_phase
+représente le placement réellement observé sur test. Le fichier fit.json
+de p8 reste utilisable avec les deux classements. À 90k, constituer aussi
+un jeu de prompts représentatif du trafic agent. Les huit prompts courts
+ne suffisent pas à prédire la latence des contextes longs.
+
+**Serveur.** Même image et même budget dans les deux passes. Fixer la
+phase avant de commencer. Définir les chemins GGUF1, GGUF2, TEKKEN et
+MTP_GGUF sur le PVC. Lancer à tour de rôle en réglant DRAFT sur off puis on.
+Le graphe cible reste activé dans les deux cas.
+
+```bash
+extra=()
+if [[ "$DRAFT" == on ]]; then extra+=(--draft-graph); fi
+kaillm serve --host 0.0.0.0 --port 8000 --gguf "$GGUF1" "$GGUF2" \
+  --tokenizer "$TEKKEN" --served-model-name nemochonk-nano \
+  --ctx 131072 --places 4 --chunk 64 --linears q8_0 --kv mxfp4 \
+  --mtp 2 --mtp-gguf "$MTP_GGUF" --placement /bench/fit.json \
+  --placement-phase all --profile-routes --timing-window 64 \
+  --reserve-gib 2.5 --host-gib 24 "${extra[@]}"
+```
+
+**Client.** NANO_URL est la racine HTTP du pod Nano testé, sans /v1.
+GATEWAY_COMPLETIONS est l'URL complète de la route texte /v1/completions.
+GATEWAY_MODEL est le nom qui route vers ce pod unique. Le jeton éventuel
+est lu dans AI_GATEWAY_API_KEY. Seuls les POST de génération et leur SSE
+traversent la gateway. Les GET /health et /v1/timings vont directement à
+Nano. Vérifier que la gateway accepte les prompts en IDs, conserve le
+streaming, les compteurs d'usage et la limite de sortie. Aucun basculement
+automatique sur un autre backend. Le script ne prend pas en charge une
+gateway qui expose uniquement le chat.
+
+```bash
+bench=(python -m kaillm_nano.concurrency /bench/{a,b,c,d}.json
+       --url "$NANO_URL" --generation-url "$GATEWAY_COMPLETIONS"
+       --model "$GATEWAY_MODEL" --timeout 7200)
+if [[ -n "${AI_GATEWAY_API_KEY:-}" ]]; then bench+=(--api-key-env AI_GATEWAY_API_KEY); fi
+"${bench[@]}" --contexts 8192 --batches 2 4 --output 128 --stagger 17
+"${bench[@]}" --contexts 32768 --batches 2 4 --output 256 | tee "/bench/$DRAFT-32k.jsonl"
+# Après correction du délai de la gateway
+"${bench[@]}" --contexts 131072 --batches 2 4 --output 256 | tee "/bench/$DRAFT-128k.jsonl"
+```
+
+Le délai client ne prolonge pas les 90 s de la gateway. Si la limite
+s'applique avant le premier événement, 4 × 32512 jetons demandent déjà
+plus de 1445 jetons/s agrégés pour tenir dans 90 s, hors captures.
+Un 504 invalide la mesure. Attendre la fin du trafic avant de relancer.
+Pour un témoin direct distinct, si le protocole du banc l'autorise, omettre
+--generation-url et --api-key-env et employer --model nemochonk-nano.
+
+Les deux contextes et les deux lots représentent 979968 jetons de prompt
+par passe, hors échauffement. Diviser par le débit de prefill agrégé
+mesuré, puis ajouter la génération et le démarrage. Contrôler hot,
+full_batch_steps, draft_graphs.replays, les empreintes des textes greedy,
+les fins de requête, le rapport accepted/proposed, prefill.cold_fraction,
+cold.cold_fraction, TTFT et débit. Les captures sont comptabilisées dans
+le temps de la première génération de chaque forme. Répéter les mêmes
+commandes à chaud pour les isoler.

@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from .draft import q8_experts
 from .gdp import GDP
-from .graphs import DecodeGraphs, context_bound, verification_indices
+from .graphs import DecodeGraphs, DraftGraphs, context_bound, verification_indices
 from .timings import DecodeTimings
 from .moe import SplitExperts
 from .paged import forward
@@ -181,7 +181,8 @@ class Engine:
         for layer in self.blocks:
             layer.timings = self.timings
         self.stages = [[layer for layer in self.blocks if layer.device==d] for d in self.devices]
-        self.graphs = DecodeGraphs(not args.no_graph)
+        self.graphs = DecodeGraphs(not args.no_graph,args.graph_cache_size)
+        self.draft_graphs = DraftGraphs(bool(args.mtp and args.draft_graph and not args.no_graph),args.graph_cache_size)
         self.draft = None
         if args.mtp:
             _,_,draft = read([args.mtp_gguf])
@@ -238,11 +239,23 @@ class Engine:
                                 if x.device == d) for d in self.devices]
         self.stats = dict(
             placement_phase=args.placement_phase if args.placement else None,
+            draft_graphs=self.draft_graphs.stats,
             graphs=self.graphs.stats,q8_gemv=args.linears=="q8_0" and not args.no_q8_gemv,
             moe_blocks=moe_ids,timing_window=args.timing_window,profile_routes=args.profile_routes,
             prefix_snapshot_bytes=checkpoint_bytes,linears=args.linears,q8_saved_bytes=saved,
             hot=[n for n,_ in plans],pinned_bytes=needed,
             allocated=[torch.cuda.memory_allocated(d) for d in self.devices])
+
+        self.refresh_memory()
+
+    def refresh_memory(self):
+        # Worker thread only, outside capture. Include allocator reservation
+        # and driver-visible free space, not just live PyTorch tensors.
+        self.stats["memory"] = [
+            dict(allocated=torch.cuda.memory_allocated(d),reserved=torch.cuda.memory_reserved(d),
+                 peak_allocated=torch.cuda.max_memory_allocated(d),
+                 peak_reserved=torch.cuda.max_memory_reserved(d),free=torch.cuda.mem_get_info(d)[0])
+            for d in self.devices]
 
     def batch(self,rank,places,starts,t):
         device = self.devices[rank]
@@ -311,9 +324,11 @@ class Engine:
                 return self.head.linear(h).float()
             return F.linear(h.to(self.head.dtype),self.head).float()
 
-    def predict(self,places,starts,tokens,hidden):
+    def predict(self,places,starts,tokens,hidden,*,proposal=False):
         b,t = tokens.shape
         embed = self.embed[tokens.to(self.devices[0])].reshape(-1,3072).to(self.devices[1])
         with torch.cuda.device(self.devices[1]), self.timings.span("mtp_draft",self.devices[1]):
+            if proposal and t==1 and self.draft_graphs.stats["enabled"]:
+                return self.draft_graphs.run(self,places,starts,embed,hidden)
             return self.draft.draft(embed,hidden.reshape(-1,3072),
                                     self.batch(1,places,starts,t)).view(b,t,3072)

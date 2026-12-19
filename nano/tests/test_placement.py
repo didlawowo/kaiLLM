@@ -68,3 +68,13 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(parse(args).placement_phase,"decode")
         with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
             parse(args+["--profile","p"])
+
+    def test_mix_at_asymmetric_budget(self):
+        train,test = snapshot("a",[0,10]),snapshot("b",[0,10])
+        mixed = score(train,test,"all",[1,2])
+        self.assertEqual(mixed["layers"]["13"]["hot_experts"],1)
+        self.assertEqual(mixed["layers"]["14"]["hot_experts"],2)
+        self.assertEqual(mixed["by_phase"],dict(prefill=.85,decode=.85))
+        self.assertEqual(mixed["baseline_by_phase"],dict(prefill=.9,decode=1.))
+        with self.assertRaises(ValueError):
+            score(train,test,"all",[513,1])
