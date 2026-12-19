@@ -43,6 +43,7 @@ class Stage:
     def run(self,fn,timings,stats):
         import torch
         if self.warm < 3:
+            timings.warming = True
             # Real steps only. Running artificial warmup inputs would advance
             # GDP state and double-count the routing histograms.
             with self.side():
@@ -52,6 +53,7 @@ class Stage:
             self.warm += 1
             return out
         if self.graph is None:
+            timings.new_graph = True
             graph = torch.cuda.CUDAGraph()
             with timings.capture(self.events), torch.cuda.graph(
                     graph,stream=self.stream,capture_error_mode="thread_local"):

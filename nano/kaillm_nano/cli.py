@@ -23,6 +23,10 @@ def parse(argv=None):
     p.add_argument("--mtp",type=int,choices=range(4),default=0)
     p.add_argument("--mtp-gguf",type=Path)
     p.add_argument("--chunk",type=int,default=64)
+    p.add_argument("--pipeline-prefill",action="store_true",
+                   help="overlap up to four full prompt chunks (MTP off)")
+    p.add_argument("--prefill-window",type=int,default=0,metavar="N",
+                   help="time the last N prefill chunks and count distinct cold experts")
     p.add_argument("--timing-window",type=int,default=0,metavar="N",
                    help="average CUDA timings over the last N decode steps (0 disables)")
     p.add_argument("--profile-routes",action="store_true",
@@ -39,10 +43,12 @@ def parse(argv=None):
     a = p.parse_args(argv)
     if not 1<=a.graph_cache_size<=32:
         p.error("graph cache size must be in [1,32]")
+    if not 0<=a.prefill_window<=4096:
+        p.error("prefill window must be in [0,4096]")
     if not 0<=a.timing_window<=4096:
         p.error("timing window must be in [0,4096]")
-    if a.ctx%64 or not 64<=a.ctx<=131072 or not 1<=a.chunk<=512:
-        p.error("ctx must be a multiple of 64 in [64,131072], chunk in [1,512]")
+    if a.ctx%64 or not 64<=a.ctx<=131072 or not 1<=a.chunk<=2048:
+        p.error("ctx must be a multiple of 64 in [64,131072], chunk in [1,2048]")
     if bool(a.mtp)!=bool(a.mtp_gguf):
         p.error("provide --mtp-gguf exactly when --mtp is nonzero")
     if not 0<=a.hot<=512 or not 0<=a.host_gib<=256 or not 0<a.reserve_gib<24:

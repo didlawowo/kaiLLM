@@ -36,6 +36,7 @@ class SplitExperts:
         if count < 1 or not hot <= set(range(count)):
             raise ValueError("invalid expert placement")
         self.count = count
+        self.cold_ids = sorted(set(range(count))-hot)
         self.pinned = []
         self.groups = []
         locations = {}
@@ -54,6 +55,7 @@ class SplitExperts:
             packed = repack(*tensors)
             if not seen:
                 per = sum(t[0].numel() * t.element_size() for t in packed)
+                self.bytes_per_expert = per
                 if (count - len(hot)) * per > host_limit_bytes:
                     raise MemoryError("pinned expert budget exceeded")
                 if len(hot) * per > torch.cuda.mem_get_info()[0]:

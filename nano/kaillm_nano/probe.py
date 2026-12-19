@@ -137,7 +137,7 @@ def cpu(args):
 
 def parse(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("test",choices=["attention","marlin","paged","q8","cpu"])
+    p.add_argument("test",choices=["attention","marlin","paged","q8","q8-prefill","cpu"])
     p.add_argument("--context",type=int,choices=[4096,32768,131072],default=4096)
     p.add_argument("--batch",type=int,choices=[1,2,4,6],default=4)
     p.add_argument("--width",type=int,choices=[1,2,3,4],default=1,help="attention target window")
@@ -188,7 +188,7 @@ def main():
         torch.manual_seed(42)
         torch.backends.cuda.matmul.allow_tf32 = False
         with torch.inference_mode():
-            if args.test == "q8":
+            if args.test in ("q8","q8-prefill"):
                 from .q8_probe import check
                 result.update(check(args,timed))
             elif args.test == "paged":

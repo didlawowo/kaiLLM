@@ -6,6 +6,8 @@ import threading
 import time
 import torch
 
+from contextlib import nullcontext
+from .scheduling import pipeline_size, pipeline
 from .prefix import PrefixPool
 from .scheduling import prefill_groups,depth,verified,cache_repair,advance_draft
 
@@ -49,7 +51,7 @@ class Worker:
         self.active = []
         self.free = list(range(self.args.places))
         self.failed = threading.Event()
-        self.counters = dict(decode_by_shape={},idle_generated=0,prompt_tokens=0,generated=0,proposed=0,accepted=0)
+        self.counters = dict(decode_by_shape={},pipelined_chunks=0,idle_generated=0,prompt_tokens=0,generated=0,proposed=0,accepted=0)
         self.pool = PrefixPool(engine,self.counters)
         self.thread = threading.Thread(target=self.loop,daemon=True,name="nano-worker")
 
@@ -70,6 +72,39 @@ class Worker:
         return self.choose(hidden,jobs).cpu().tolist()
 
     def prefill(self,group,t):
+        timings = self.engine.timings
+        timings.begin_prefill(len(group),t,max(j.pos for j in group)+t)
+        with timings.span("step",self.engine.devices[1]):
+            self._prefill(group,t)
+        timings.finish()
+
+    def pipeline_prefill(self,group,t,count):
+        e = self.engine
+        slots = [j.slot for j in group]
+        starts = [[j.pos+i*t for j in group] for i in range(count)]
+        e.timings.begin_prefill(len(group),t,max(starts[0])+t)
+        batches = []
+        ids = []
+
+        def produce(i):
+            if not i:
+                # Blocking host metadata copies would otherwise drain the
+                # destination stream before its peer could start computing.
+                for row in starts:
+                    batches.append([e.batch(r,slots,row,t) for r in (0,1)])
+                    ids.append(torch.tensor([j.prompt[p:p+t] for j,p in zip(group,row)],
+                                            device=e.devices[0]))
+            else:
+                e.timings.begin_prefill(len(group),t,max(starts[i])+t)
+            return e.pipeline_stage(0,ids[i],batches[i][0])
+
+        with e.routes.lock if e.routes is not None else nullcontext():
+            pipeline(count,produce,lambda x:x.to(e.devices[1],non_blocking=True),
+                     lambda i,x:e.pipeline_stage(1,x,batches[i][1]),
+                     e.timings,e.devices[1],lambda h:self.complete_prefill(group,t*count,h))
+        self.counters["pipelined_chunks"] += count
+
+    def _prefill(self,group,t):
         slots = [j.slot for j in group]
         starts = [j.pos for j in group]
         ids = torch.tensor([j.prompt[j.pos:j.pos+t] for j in group])
@@ -84,6 +119,9 @@ class Worker:
                 paired = torch.tensor([group[r].prompt[starts[r]+1:starts[r]+length+1] for r in rows])
                 self.engine.predict([slots[r] for r in rows],[starts[r] for r in rows],
                                     paired,h[rows,:length])
+        self.complete_prefill(group,t,h)
+
+    def complete_prefill(self,group,t,h):
         ready = []
         for r,j in enumerate(group):
             j.pos += t
@@ -105,9 +143,12 @@ class Worker:
 
     def decode(self,group):
         timings = self.engine.timings
-        timings.begin(len(group))
+        timings.begin(len(group),1+depth(group,self.args.mtp,self.args.ctx))
+        if timings.window and self.engine.routes is not None:
+            timings.track_routes(self.engine)
         with timings.span("step",self.engine.devices[1]):
             results,h = self._decode(group)
+        timings.end_routes()
         timings.finish()
         for r,(job,tokens) in enumerate(zip(group,results,strict=True)):
             job.pos += len(tokens)
@@ -192,7 +233,11 @@ class Worker:
                 if decoding:
                     self.decode(decoding)
                 for t,group in prefill_groups(self.active,self.args.chunk):
-                    self.prefill(group,t)
+                    count = pipeline_size(self.active,group,t,self.args)
+                    if count>1:
+                        self.pipeline_prefill(group,t,count)
+                    else:
+                        self.prefill(group,t)
         except Exception:
             LOG.exception("Nano inference failed")
             self.failed.set()

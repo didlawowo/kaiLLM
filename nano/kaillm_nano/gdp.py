@@ -1,4 +1,5 @@
 """NemoChonk's three sequential delta updates, in GGUF update-major order."""
+from contextlib import nullcontext
 import torch
 import torch.nn.functional as F
 import triton
@@ -36,6 +37,7 @@ def _recurrence(Q, K, V, B, D, State, Out, Slots, History, T,
 
 class GDP:
     def __init__(self, places, device, mtp=0):
+        self.timings = None
         self.conv = torch.zeros(places,3,16896,device=device,dtype=torch.bfloat16)
         self.state = torch.zeros(places,24,64,128,device=device,dtype=torch.float32)
         # Commit happens before the next target invocation. All verification
@@ -70,8 +72,11 @@ class GDP:
             linear(x,"ssm_alpha").float()+w["ssm_dt.bias"])).exp().contiguous()
         out = torch.empty(b*t,24,64,dtype=torch.float32,device=x.device)
         history = self.history if snapshot else self.state
-        _recurrence[(b,24,8)](q,k,v.contiguous(),beta,decay,self.state,out,slots,
-                              history,t,snapshot,num_warps=2)
+        v = v.contiguous()
+        with (self.timings.prefill_span("gdp_recurrence",x.device)
+              if self.timings is not None else nullcontext()):
+            _recurrence[(b,24,8)](q,k,v,beta,decay,self.state,out,slots,
+                                  history,t,snapshot,num_warps=2)
         out *= F.silu(linear(x,"attn_gate").float()).view_as(out)
         out *= torch.rsqrt(out.square().mean(-1,keepdim=True)+eps)
         return linear((out.flatten(1)*w["ssm_norm"]).bfloat16(),"attn_output")

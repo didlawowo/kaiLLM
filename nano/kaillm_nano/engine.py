@@ -79,6 +79,9 @@ class Block:
     def linear(self, x, name):
         w = self.w[name]
         if isinstance(w,Q8):
+            if self.timings is not None and self.timings.chunk is not None:
+                with self.timings.span("q8_linear",self.device):
+                    return w.linear(x)
             return w.linear(x)
         return F.linear(x.to(w.dtype),w).bfloat16()
 
@@ -102,6 +105,8 @@ class Block:
             return self.linear(activation(self.linear(x,"ffn_up")),"ffn_down")
         score = F.linear(shortcut.float(),self.w["ffn_gate_inp"]).sigmoid()
         ids = (score+self.w["exp_probs_b.bias"]).topk(10).indices
+        if self.timings is not None and self.timings.chunk is not None:
+            self.timings.chunk.observe(self.experts,ids)
         if self.route_counter is not None:
             pre,dec,one = self.route_counter
             flat = ids.reshape(-1)
@@ -179,7 +184,7 @@ class Engine:
         settings = (self.eps,float(fields["nemochonk.attention.layer_norm_epsilon"]),
                     float(fields.get("nemochonk.expert_weights_scale",3.16)))
         self.args = args
-        self.timings = DecodeTimings(args.timing_window)
+        self.timings = DecodeTimings(args.timing_window,args.prefill_window)
         self.devices = [torch.device("cuda",r) for r in range(2)]
         self.tables = [torch.arange(args.places*(args.ctx//64),dtype=torch.int32,
                                     device=d).view(args.places,-1) for d in self.devices]
@@ -190,6 +195,8 @@ class Engine:
         self.blocks = [Block(layers[i],self.devices[r],args,settings) for i,r in enumerate(ranks)]
         for layer in self.blocks:
             layer.timings = self.timings
+            if layer.gdp:
+                layer.gdp.timings = self.timings
         self.stages = [[layer for layer in self.blocks if layer.device==d] for d in self.devices]
         self.graphs = DecodeGraphs(not args.no_graph,args.graph_cache_size)
         self.draft_graphs = DraftGraphs(bool(args.mtp and args.draft_graph and not args.no_graph),args.graph_cache_size)
@@ -240,6 +247,7 @@ class Engine:
                 order = profile.get(str(i),list(range(512)))
                 placement_ids[i] = order[:count]
                 block.experts = SplitExperts(placement_ids[i],512,expert_batches(block.pair,block.device),budget//14)
+                block.experts.layer = i
                 block.pair.clear()
                 LOG.info("Marlin block %d ready on %s",i,block.device)
         self.routes = Routes(self.blocks,placement_ids) if args.profile_routes else None
@@ -255,7 +263,8 @@ class Engine:
                                 if x.device == d) for d in self.devices]
         self.stats = dict(
             mtp_info=mtp_info,free_before_placement=free_before_placement,
-            placement_phase=args.placement_phase if args.placement else None,
+            pipeline_prefill=args.pipeline_prefill and not args.mtp,
+            prefill_window=args.prefill_window,placement_phase=args.placement_phase if args.placement else None,
             draft_graphs=self.draft_graphs.stats,
             graphs=self.graphs.stats,q8_gemv=args.linears=="q8_0" and not args.no_q8_gemv,
             moe_blocks=moe_ids,timing_window=args.timing_window,profile_routes=args.profile_routes,
@@ -313,8 +322,29 @@ class Engine:
         for rank,device in enumerate(self.devices):
             with torch.cuda.device(device):
                 batch = self.batch(rank,places,starts,tokens.shape[1])
-                data = self.stage(rank,data.to(device),batch,snapshot,decode)
+                if self.timings.chunk is None:
+                    data = self.stage(rank,data.to(device),batch,snapshot,decode)
+                else:
+                    if rank==1:
+                        with self.timings.span("handoff",device):
+                            data = data.to(device)
+                    else:
+                        data = data.to(device)
+                    with self.timings.span(f"stage{rank}",device):
+                        data = self.stage(rank,data,batch,snapshot,decode)
+                    with self.timings.span("histogram",device):
+                        self.timings.chunk.flush(device)
         return data
+
+    def pipeline_stage(self,rank,data,batch):
+        device = self.devices[rank]
+        with torch.cuda.device(device):
+            with self.timings.prefill_span(f"stage{rank}",device):
+                out = self.stage(rank,data,batch,False,False)
+            if self.timings.chunk is not None:
+                with self.timings.span("histogram",device):
+                    self.timings.chunk.flush(device)
+            return out
 
     def stage(self,rank,data,batch,snapshot,decode):
         streams = (self.embed[data].reshape(-1,1,3072).float().expand(-1,3,-1)

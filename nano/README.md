@@ -722,3 +722,89 @@ les sorties greedy, les taux d'acceptation et les relectures après
 échauffement. Les octets libres avant placement sont mesurés après
 libération du cache de l'allocateur. La réserve et --hot s'appliquent
 encore à chaque carte.
+
+## p11 · Diagnostic du prefill
+
+Ajouter `--prefill-window 256` au lancement du serveur pour les 256
+derniers morceaux, indépendamment de `--timing-window` qui mesure le
+décodage. La collecte est désactivée par défaut. À placement, prompts et
+concurrence fixes, essayer `--chunk 64`, puis 256 et 512. Commencer sans
+MTP. Mesurer aussi le TTFT sans instrumentation. Pour isoler le premier
+passage à froid, utiliser des requêtes sans préfixe réutilisé et séparer
+la compilation initiale des temps de régime.
+
+```sh
+curl -fsS "$NANO_URL/v1/timings" | jq '.prefill | del(.series,.layers,.last)'
+python -m kaillm_nano.probe q8-prefill --batch 1 --steps 20
+python -m kaillm_nano.probe q8-prefill --batch 4 --steps 20
+```
+
+Lire pending à zéro. La fenêtre est glissante, toutes requêtes confondues.
+series donne le contexte maximal et les volumes pour chaque morceau,
+layers les moyennes par couche et last le dernier morceau. Les compteurs
+sont produits par un histogramme GPU par carte suivi d'une copie asynchrone.
+L'unicité porte sur le couple couche et expert dans tout le lot du morceau.
+uva_payload_bytes suppose une lecture des poids Marlin par couple distinct.
+Le trafic PCIe physique dépend du cache et des relectures des tuiles.
+
+Les moyennes en ms de stage0 et stage1 incluent les sous-catégories du tronc.
+handoff mesure sur le flux destinataire la copie inter-GPU et l'attente de
+la source pendant cette copie. Ce champ peut recouvrir stage0. q8_linear
+recouvre les projections Q8 du tronc dans attention, gdp et ffn_other.
+gdp_recurrence isole la boucle des trois mises à jour par jeton dans gdp.
+histogram donne le coût de la collecte des routes. Ne pas additionner ces
+durées imbriquées. step encadre le morceau sur le flux GPU1, y compris
+le draft éventuel et le choix du premier jeton sur le dernier morceau.
+tokens_per_second est un débit de service sur cette fenêtre, distinct
+du TTFT client qui inclut attente, encodage et réseau.
+
+La sonde q8-prefill compare les mêmes poids pour M = batch × chunk,
+chunk dans 64, 128, 256, 512. bf16_ms suppose les poids déjà déquantifiés.
+expand_bf16_ms inclut la déquantification de chaque appel dans un tampon
+BF16 réutilisé, puis F.linear. Comparer ce total à q8_ms, le noyau W8A16
+actuel. Vérifier relative_l2 et temporary_bytes avant tout changement.
+
+### p11 · Recouvrement expérimental sur deux cartes
+
+Reprendre la configuration p9, sans MTP, sans réutilisation de préfixe,
+avec `--ctx 32768 --places 4 --chunk 512 --placement-phase all`.
+Comparer deux démarrages à paramètres identiques, le second avec
+`--pipeline-prefill`. Ajouter aux deux `--prefill-window 64 --timing-window 64
+--profile-routes` pour le diagnostic. Confirmer les débits sans ces trois
+options, après préchauffage de chaque forme. Contrôler les empreintes greedy
+à prompts, tailles de lots et longueurs identiques.
+
+Le moteur prépare les métadonnées des deux cartes, lance le transfert k,
+puis soumet le morceau k+1 sur GPU0 avant le calcul k sur GPU1. Chaque
+carte conserve son flux et l'ordre des écritures GDP/KV. Une fenêtre
+contient deux à quatre morceaux complets, ce qui borne le délai avant
+réexamen des annulations et admissions. Retour au chemin séquentiel avec
+MTP, en présence de décodage, pour les tailles disparates ou le dernier
+morceau isolé. Dans /health, pipeline_prefill indique si le mode est actif
+et pipelined_chunks compte les morceaux traités dans ces fenêtres.
+
+Dans le pipeline, step mesure sur GPU1 le temps de service par sortie,
+remplissage inclus sur le premier morceau. Le stage0 d'un morceau peut
+avoir commencé pendant le step précédent. Comparer les fenêtres entières.
+La somme stage0 + stage1 peut dépasser step en cas de recouvrement.
+La fenêtre glissante de décodage exclut désormais les pas de chauffe et
+de capture des graphes, comptés depuis le démarrage dans excluded_steps.
+by_shape regroupe ces pas de régime par lot × largeur de vérification.
+Avec --profile-routes et --timing-window, mean_per_step mesure l'union
+des experts froids du lot par couche à partir des écarts de compteurs.
+Les copies de diagnostic autour du pas peuvent ralentir le débit client.
+
+Avec la variable bench de la section p9, lancer séparément les lots 1,
+2 puis 4. Relever les compteurs entre les essais. Au-delà du délai de la
+gateway utiliser le pod directement si le banc le permet.
+
+```bash
+"${bench[@]}" --contexts 16384 --batches 2 --output 256
+curl -fsS "$NANO_URL/health" | jq '{pipeline_prefill,pipelined_chunks,memory,graphs}'
+curl -fsS "$NANO_URL/v1/timings" | jq '{by_shape,excluded_steps,prefill:(.prefill|del(.layers,.last))}'
+```
+
+La limite de --chunk passe à 2048 par conversation. Tester 1024 puis
+2048 à une place avant de monter en concurrence. Le pic des temporaires
+GDP et MoE dépend du produit lot × morceau. Aucune réduction automatique
+en cas de dépassement de VRAM.

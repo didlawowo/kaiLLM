@@ -55,3 +55,128 @@ class Timings(unittest.TestCase):
             pass
         t.finish()
         self.assertFalse(t.report()["enabled"])
+
+    def test_prefill_distinct_payload_and_delay(self):
+        import numpy as np
+        clock = SimpleNamespace(now=0,ready=False)
+        cuda = SimpleNamespace(current_stream=lambda d:SimpleNamespace(cuda_stream=d),
+                               Event=lambda enable_timing:Event(clock))
+        t = DecodeTimings(1,2)
+        # Repeated cold visits count once per layer, including across requests.
+        layers = [SimpleNamespace(cold_ids=ids,bytes_per_expert=3342336,layer=i)
+                  for i,ids in [(3,[1,2]),(4,[1]),(5,[])]]
+        host = SimpleNamespace(numpy=lambda:np.array([[10,7,3],[8,12,0],[0,20,0]]))
+        with patch.dict("sys.modules",torch=SimpleNamespace(cuda=cuda)):
+            for batch,width in [(1,64),(2,256),(1,512)]:
+                t.begin_prefill(batch,width,4096)
+                with t.span("step",1):
+                    with t.span("stage0",0),t.span("ffn_total",0):
+                        with t.span("moe_cold_uva",0):
+                            clock.now += 4
+                        clock.now += 6
+                    with t.span("handoff",1):
+                        clock.now += 2
+                    with t.span("stage1",1):
+                        clock.now += 8
+                    t.chunk.copies.append((layers,host))
+                t.finish()
+                if width==64:
+                    self.assertEqual(t.report()["prefill"]["pending"],1)
+                    clock.ready=True
+            t.begin(1)
+            with t.span("step",1):
+                clock.now += 99
+            t.finish()
+        data = t.report()
+        self.assertEqual(data["mean_ms"]["step"],99)
+        r = data["prefill"]
+        self.assertEqual((r["chunks"],r["tokens"]),(2,1024))
+        self.assertEqual(r["tokens_per_second"],25600)
+        self.assertEqual(r["mean_ms"]["handoff"],2)
+        self.assertEqual(r["mean_ms"]["ffn_other"],6)
+        self.assertEqual(r["mean_per_chunk"],dict(unique_cold=3,cold_routes=22,
+                                                 uva_payload_bytes=3*3342336))
+        self.assertEqual(r["last"]["width"],512)
+        self.assertEqual(r["layers"]["5"]["unique_cold"],0)
+
+    def test_prefill_only(self):
+        t = DecodeTimings(0,4)
+        t.begin_prefill(1,64,64)
+        t.finish()
+        self.assertFalse(t.report()["enabled"])
+        self.assertEqual(t.report()["prefill"]["chunks"],1)
+
+    def test_graph_setup_and_decode_shapes(self):
+        import numpy as np
+        from kaillm_nano.prefill_stats import Chunk
+        t = DecodeTimings(4)
+        for width,phase in [(1,"warmup"),(1,"capture"),(1,"live"),(3,"live")]:
+            t.begin(2,width)
+            t.new_graph = phase=="capture"
+            t.warming = phase=="warmup"
+            t.route_sample = Chunk(0,0,0)
+            expert = SimpleNamespace(layer=3,cold_ids=[1,2],bytes_per_expert=100)
+            host = SimpleNamespace(numpy=lambda:np.array([[9,2,1]]))
+            t.route_sample.copies.append(([expert],host))
+            t.finish()
+        r = t.report()
+        self.assertEqual(r["excluded_steps"],{"warmup":1,"capture":1})
+        self.assertEqual(r["steps"],2)
+        self.assertEqual(set(r["by_shape"]),{"2x1","2x3"})
+        self.assertEqual(r["by_shape"]["2x1"]["mean_per_step"],
+                         dict(unique_cold=2,cold_routes=3,uva_payload_bytes=200))
+
+    def test_prefill_pipeline_order_and_event_ownership(self):
+        from kaillm_nano.scheduling import pipeline
+        for window in (0,4):
+            t = DecodeTimings(0,window)
+            clock = SimpleNamespace(now=0,ready=True)
+            cuda = SimpleNamespace(current_stream=lambda d:SimpleNamespace(cuda_stream=d),
+                                   Event=lambda enable_timing:Event(clock))
+            ops = []
+            def produce(i):
+                if i:
+                    t.begin_prefill(2,512,512*(i+1))
+                with t.prefill_span("stage0",0):
+                    clock.now += i+1
+                    ops.append(("gpu0",i))
+                return i
+            def transfer(i):
+                ops.append(("copy",i))
+                return i+10
+            def consume(i,data):
+                self.assertEqual(data,i+10)
+                with t.prefill_span("stage1",1):
+                    clock.now += 4
+                    ops.append(("gpu1",i))
+                return data*2
+            with patch.dict("sys.modules",torch=SimpleNamespace(cuda=cuda)):
+                t.begin_prefill(2,512,512)
+                pipeline(3,produce,transfer,consume,t,1,lambda h:ops.append(("done",h)))
+            self.assertEqual(ops,[("gpu0",0),("copy",0),("gpu0",1),("gpu1",0),
+                                  ("copy",1),("gpu0",2),("gpu1",1),("copy",2),
+                                  ("gpu1",2),("done",24)])
+            report = t.report()["prefill"]
+            self.assertEqual(report["chunks"],3 if window else 0)
+            if window:
+                self.assertEqual(report["mean_ms"]["stage0"],2)
+                self.assertEqual(report["last"]["ms"]["stage0"],3)
+                self.assertEqual(report["tokens"],3072)
+                self.assertEqual(sum(r["step_ms"] for r in report["series"]),clock.now)
+
+    def test_prefill_pipeline_bounds(self):
+        from kaillm_nano.scheduling import pipeline_size
+        from kaillm_nano.cli import parse
+        a = parse(["serve","--gguf","g","--tokenizer","t","--pipeline-prefill","--chunk","2048"])
+        jobs = [SimpleNamespace(prompt=range(n),pos=100,output=[]) for n in (9000,7000)]
+        size = lambda: pipeline_size(jobs,jobs,a.chunk,a)
+        self.assertEqual(size(),3)
+        self.assertEqual(pipeline_size(jobs,jobs[:1],a.chunk,a),1)
+        self.assertEqual(pipeline_size(jobs,jobs,256,a),1)
+        jobs.pop()
+        self.assertEqual(size(),4)
+        a.mtp = 2
+        self.assertEqual(size(),1)
+        a.mtp = 0
+        a.pipeline_prefill = False
+        self.assertEqual(size(),1)

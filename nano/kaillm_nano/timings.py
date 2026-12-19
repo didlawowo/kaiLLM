@@ -1,14 +1,20 @@
-"""Decode-only CUDA event pairs on each operation's device and stream."""
+"""Decode and opt-in prefill CUDA event pairs on each operation's device and stream."""
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from threading import Lock
+from .prefill_stats import Chunk, summary
 
 
 CATEGORIES = ("step","attention","gdp","moe_hot","moe_cold_uva","lm_head","sampling","mtp_draft","mtp_verify","ffn_other")
 
 
+PREFILL = ("stage0","stage1","handoff","gdp_recurrence","q8_linear","histogram")
+
+
 class DecodeTimings:
-    def __init__(self,window):
+    def __init__(self,window,prefill_window=0):
+        self.prefill = deque(maxlen=prefill_window)
+        self.chunk = None
         self.window = window
         self.history = deque(maxlen=window)
         self.pending = deque()
@@ -17,6 +23,11 @@ class DecodeTimings:
         self.pool = {}
         self.capturing = None
         self.graph_events = []
+        self.before = []
+        self.route_sample = None
+        self.setup = {"warmup":0,"capture":0}
+        self.width = 1
+        self.new_graph = self.warming = False
 
     @contextmanager
     def capture(self,events):
@@ -29,9 +40,36 @@ class DecodeTimings:
     def replayed(self,events):
         self.graph_events.extend(events)
 
-    def begin(self,batch):
+    def track_routes(self,engine):
+        self.route_sample = Chunk(0,0,0)
+        for device,layers,counts in engine.routes.buffers:
+            modules = [engine.blocks[i].experts for i in layers]
+            self.before.append((device,modules,counts,counts[:,1].clone()))
+
+    def end_routes(self):
+        if not self.before:
+            return
+        import torch
+        for device,modules,counts,old in self.before:
+            with self.span("route_copy",device):
+                host = torch.empty_like(old,device="cpu",pin_memory=True)
+                host.copy_(counts[:,1]-old,non_blocking=True)
+                self.route_sample.copies.append((modules,host))
+        self.before.clear()
+
+    def begin(self,batch,width=1):
+        self.width = width
+        self.new_graph = self.warming = False
         if self.window:
             self.current = (batch,[])
+
+    def begin_prefill(self,batch,width,context):
+        if self.prefill.maxlen:
+            self.chunk = Chunk(batch,width,context)
+            self.current = (batch,[])
+
+    def prefill_span(self,name,device):
+        return nullcontext() if self.chunk is None else self.span(name,device)
 
     def span(self,name,device):
         return nullcontext() if self.current is None else self._events(name,device)
@@ -71,7 +109,13 @@ class DecodeTimings:
             for name,start,end in self.graph_events:
                 totals[name] += start.elapsed_time(end)
             self.graph_events.clear()
-            self.pending.append((*self.current,totals))
+            if self.chunk is not None:
+                totals.update(dict.fromkeys(PREFILL,0.0))
+            totals["route_copy"] = 0.
+            phase = "capture" if self.new_graph else "warmup" if self.warming else None
+            self.pending.append((*self.current,totals,self.width,phase,self.route_sample,self.chunk))
+            self.route_sample = None
+            self.chunk = None
             self.current = None
             self._drain()
 
@@ -79,7 +123,7 @@ class DecodeTimings:
         # Only the final event on each stream must be queried. No synchronize
         # per layer. Inference already reads selected token IDs back to CPU.
         while self.pending:
-            batch,events,ms = self.pending[0]
+            batch,events,ms,width,phase,sample,chunk = self.pending[0]
             last = {key:end for _,key,_,end in events}
             if not all(event.query() for event in last.values()):
                 break
@@ -87,15 +131,36 @@ class DecodeTimings:
                 ms[name] += start.elapsed_time(end)
                 self.pool[key].append((start,end))
             ms["ffn_other"] = max(0.,ms.pop("ffn_total")-ms["moe_hot"]-ms["moe_cold_uva"])
-            self.history.append((batch,ms))
+            if chunk is None:
+                if phase:
+                    self.setup[phase] += 1
+                else:
+                    routes = {}
+                    if sample:
+                        layers = sample.result(ms)["layers"]
+                        routes = {k:sum(l[k] for l in layers.values())
+                                  for k in ("cold_routes","unique_cold","uva_payload_bytes")}
+                    self.history.append((batch,ms,f"{batch}x{width}",routes))
+            else:
+                self.prefill.append(chunk.result(ms))
             self.pending.popleft()
 
     def report(self):
         with self.lock:
             self._drain()
             rows = list(self.history)
-            pending = len(self.pending)
+            excluded = self.setup.copy()
+            chunks = list(self.prefill)
+            outstanding = sum(item[-1] is not None for item in self.pending)
+            pending = len(self.pending)-outstanding
         n = len(rows)
-        return dict(enabled=bool(self.window),window=self.window,steps=n,pending=pending,
-                    mean_batch=sum(b for b,_ in rows)/n if n else None,
-                    mean_ms={k:sum(m[k] for _,m in rows)/n for k in CATEGORIES} if n else {})
+        shapes = {}
+        for shape in sorted({r[2] for r in rows}):
+            group = [r for r in rows if r[2]==shape]
+            shapes[shape] = dict(steps=len(group),
+                mean_ms={k:sum(r[1][k] for r in group)/len(group) for k in CATEGORIES},
+                mean_per_step={k:sum(r[3][k] for r in group)/len(group) for k in group[0][3]})
+        return dict(by_shape=shapes,excluded_steps=excluded,prefill=summary(chunks,self.prefill.maxlen,outstanding),
+                    enabled=bool(self.window),window=self.window,steps=n,pending=pending,
+                    mean_batch=sum(r[0] for r in rows)/n if n else None,
+                    mean_ms={k:sum(r[1][k] for r in rows)/n for k in CATEGORIES} if n else {})
