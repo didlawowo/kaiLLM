@@ -41,7 +41,7 @@ class SplitExperts:
         for cold, group in enumerate((sorted(hot), sorted(set(range(count)) - hot))):
             if not group:
                 continue
-            mapping = torch.full((count,), -1, dtype=torch.int32)
+            mapping = torch.full((count,), -1, dtype=torch.int32, device="cpu")
             for i, expert in enumerate(group):
                 mapping[expert] = i
                 locations[expert] = (len(self.groups), i)

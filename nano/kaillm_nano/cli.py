@@ -1,0 +1,43 @@
+import argparse
+import logging
+from pathlib import Path
+
+
+def parse(argv=None):
+    p = argparse.ArgumentParser(prog="kaillm")
+    p.add_argument("command",choices=["serve"])
+    p.add_argument("--gguf",type=Path,nargs="+",required=True)
+    p.add_argument("--tokenizer",type=Path,required=True)
+    p.add_argument("--served-model-name",default="nemochonk-nano")
+    p.add_argument("--ctx",type=int,default=131072)
+    p.add_argument("--places",type=int,choices=range(1,9),default=4)
+    p.add_argument("--kv",choices=["mxfp4"],default="mxfp4")
+    p.add_argument("--mtp",type=int,choices=range(4),default=0)
+    p.add_argument("--mtp-gguf",type=Path)
+    p.add_argument("--chunk",type=int,default=64)
+    p.add_argument("--profile",type=Path)
+    p.add_argument("--hot",type=int,default=512)
+    p.add_argument("--reserve-gib",type=float,default=2.5)
+    p.add_argument("--host-gib",type=float,default=24)
+    p.add_argument("--host",default="127.0.0.1")
+    p.add_argument("--port",type=int,default=8000)
+    a = p.parse_args(argv)
+    if a.ctx%64 or not 64<=a.ctx<=131072 or not 1<=a.chunk<=512:
+        p.error("ctx must be a multiple of 64 in [64,131072], chunk in [1,512]")
+    if bool(a.mtp)!=bool(a.mtp_gguf):
+        p.error("provide --mtp-gguf exactly when --mtp is nonzero")
+    if not 0<=a.hot<=512 or not 0<=a.host_gib<=256 or not 0<a.reserve_gib<24:
+        p.error("invalid placement budget")
+    return a
+
+
+def main():
+    args = parse()
+    import uvicorn
+    from .server import build
+    logging.basicConfig(level=logging.INFO)
+    uvicorn.run(build(args),host=args.host,port=args.port,workers=1)
+
+
+if __name__=="__main__":
+    main()

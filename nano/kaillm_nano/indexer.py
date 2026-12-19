@@ -6,7 +6,7 @@ import triton.language as tl
 
 @triton.jit
 def _score(Q, W, K, Table, Requests, Positions, Scores, NP, NR, TS, BS, RS,
-           PAGE: tl.constexpr, N: tl.constexpr, TILE: tl.constexpr):
+           PAGE: tl.constexpr, N, TILE: tl.constexpr):
     t = tl.program_id(0)
     s = tl.program_id(1) * TILE + tl.arange(0, TILE)
     r = tl.load(Requests + t).to(tl.int64)

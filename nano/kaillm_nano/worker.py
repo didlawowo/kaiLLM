@@ -1,0 +1,150 @@
+"""Single-owner execution of two CUDA devices with chunked continuous batching."""
+from dataclasses import dataclass,field
+import logging
+import queue
+import threading
+import time
+import torch
+
+from .scheduling import prefill_groups,depth,verified,cache_repair
+
+LOG = logging.getLogger("nano")
+
+
+@dataclass(eq=False)
+class Job:
+    prompt: list
+    limit: int
+    temperature: float
+    eos: int
+    events: queue.Queue = field(default_factory=queue.Queue)
+    cancel: threading.Event = field(default_factory=threading.Event)
+    pos: int = 0
+    slot: int = -1
+    hidden: object = None
+    output: list = field(default_factory=list)
+    done: bool = False
+    started: float = field(default_factory=time.monotonic)
+
+    def emit(self,tokens):
+        for token in tokens:
+            self.output.append(token)
+            self.done = token==self.eos or len(self.output)>=self.limit
+            reason = ("stop" if token==self.eos else "length") if self.done else None
+            self.events.put((token,reason))
+            if self.done:
+                break
+
+
+class Worker:
+    def __init__(self,engine,eos):
+        self.engine,self.eos = engine,eos
+        self.args = engine.args
+        self.incoming = queue.Queue(maxsize=2*self.args.places)
+        self.active = []
+        self.free = list(range(self.args.places))
+        self.failed = threading.Event()
+        self.counters = dict(prompt_tokens=0,generated=0,proposed=0,accepted=0)
+        self.thread = threading.Thread(target=self.loop,daemon=True,name="nano-worker")
+
+    def sample(self,hidden,jobs):
+        logits = self.engine.project(hidden)
+        if all(j.temperature==0 for j in jobs):
+            return logits.argmax(-1).cpu().tolist()
+        return [int(row.argmax()) if not job.temperature else
+                int(torch.multinomial((row/job.temperature).softmax(-1),1))
+                for row,job in zip(logits,jobs,strict=True)]
+
+    def prefill(self,group,t):
+        slots = [j.slot for j in group]
+        starts = [j.pos for j in group]
+        ids = torch.tensor([j.prompt[j.pos:j.pos+t] for j in group])
+        h = self.engine.trunk(slots,starts,ids)
+        if self.args.mtp:
+            # Draft position i pairs target hidden i with token i+1.
+            # Group rows with a final prompt chunk separately.
+            for length in {min(t,len(j.prompt)-j.pos-1) for j in group}:
+                if length<=0:
+                    continue
+                rows = [r for r,j in enumerate(group) if min(t,len(j.prompt)-j.pos-1)==length]
+                paired = torch.tensor([group[r].prompt[starts[r]+1:starts[r]+length+1] for r in rows])
+                self.engine.predict([slots[r] for r in rows],[starts[r] for r in rows],
+                                    paired,h[rows,:length])
+        ready = []
+        for r,j in enumerate(group):
+            j.pos += t
+            self.counters["prompt_tokens"] += t
+            if j.pos==len(j.prompt):
+                j.hidden = h[r,-1].clone()
+                ready.append(j)
+        if ready:
+            first = self.sample(torch.stack([j.hidden for j in ready]),ready)
+            for j,token in zip(ready,first,strict=True):
+                j.emit([token])
+                self.counters["generated"] += 1
+                LOG.info("slot=%d prompt=%d ttft_ms=%.2f",j.slot,j.pos,1000*(time.monotonic()-j.started))
+
+    def decode(self,group):
+        slots = [j.slot for j in group]
+        starts = [j.pos for j in group]
+        k = depth(group,self.args.mtp,self.args.ctx)
+        ids = torch.tensor([[j.output[-1]] for j in group],device=self.engine.devices[1])
+        hidden = torch.stack([j.hidden for j in group])[:,None]
+        for offset in range(k):
+            hidden = self.engine.predict(slots,[p-1+offset for p in starts],ids[:,-1:],hidden)
+            proposal = self.engine.project(hidden[:,0]).argmax(-1,keepdim=True)
+            ids = torch.cat((ids,proposal),dim=1)
+        h = self.engine.trunk(slots,starts,ids,snapshot=bool(k))
+        if k:
+            target = self.engine.project(h).argmax(-1).cpu().tolist()
+            candidates = ids[:,1:].cpu().tolist()
+            results = [verified(a,b) for a,b in zip(candidates,target,strict=True)]
+            lengths = list(map(len,results))
+            self.engine.commit(lengths)
+            self.counters["proposed"] += k*len(group)
+            self.counters["accepted"] += sum(lengths)-len(group)
+            for n in set(lengths):
+                size = cache_repair(n)
+                if size:
+                    rows = [r for r,l in enumerate(lengths) if l==n]
+                    self.engine.predict([slots[r] for r in rows],[starts[r] for r in rows],
+                                        ids[rows,1:n],h[rows,:size])
+        else:
+            results = [[token] for token in self.sample(h[:,0],group)]
+        for r,(job,tokens) in enumerate(zip(group,results,strict=True)):
+            job.pos += len(tokens)
+            job.hidden = h[r,len(tokens)-1].clone()
+            before = len(job.output)
+            job.emit(tokens)
+            self.counters["generated"] += len(job.output)-before
+
+    @torch.inference_mode()
+    def loop(self):
+        try:
+            while True:
+                for j in list(self.active):
+                    if j.done or j.cancel.is_set():
+                        self.free.append(j.slot)
+                        self.active.remove(j)
+                while self.free:
+                    try:
+                        job = self.incoming.get(block=not self.active)
+                    except queue.Empty:
+                        break
+                    if job.cancel.is_set():
+                        continue
+                    job.slot = self.free.pop()
+                    self.active.append(job)
+                    self.engine.reset(job.slot)
+                decoding = [j for j in self.active if j.output]
+                if decoding:
+                    self.decode(decoding)
+                for t,group in prefill_groups(self.active,self.args.chunk):
+                    self.prefill(group,t)
+        except Exception:
+            LOG.exception("Nano inference failed")
+            self.failed.set()
+            for j in self.active:
+                j.events.put((None,"error"))
+            while not self.incoming.empty():
+                self.incoming.get_nowait().events.put((None,"error"))

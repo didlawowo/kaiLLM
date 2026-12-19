@@ -39,7 +39,12 @@ def forward(rows, table, slots, requests, positions, q, k, v, iq, ik, weights, c
         with torch.cuda.device(rows.device):
             _store_keys[(n,)](ik,slots,index,ik.stride(0),*index.stride()[:2],
                               len(index),index.shape[1])
-    ids = select(iq,weights,index,table,requests,positions,context)
+    if context <= 2048:
+        # Short contexts attend every causal position, without a redundant sort.
+        cols = torch.arange(context, dtype=torch.int32, device=q.device)[None, :]
+        ids = torch.where(cols <= positions[:, None], cols, -1).contiguous()
+    else:
+        ids = select(iq,weights,index,table,requests,positions,context)
     return attend(q,kv,table,requests,ids), ids
 
 

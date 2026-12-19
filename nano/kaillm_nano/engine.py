@@ -1,0 +1,224 @@
+"""Eager two-stage Nano engine using the layout of the GGUF trunk directly."""
+import json
+import logging
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from .draft import q8_experts
+from .gdp import GDP
+from .moe import SplitExperts
+from .paged import forward
+from .weights import dense, expert_batches, layout, placement, read
+
+LOG = logging.getLogger("nano")
+EXPERT = ("ffn_up_exps","ffn_down_exps")
+GIB = 1 << 30
+
+
+def rms(x, weight, eps):
+    x = x.float()
+    return (x*torch.rsqrt(x.square().mean(-1,keepdim=True)+eps)*weight).bfloat16()
+
+
+def activation(x):
+    return (16*torch.tanh(x.float()/16)).bfloat16().relu().square()
+
+
+class Block:
+    def __init__(self, tensors, device, args, settings, draft=False):
+        self.device = device
+        self.eps, self.norm_eps, self.scale = settings
+        self.w = {k:dense(v,device) for k,v in tensors.items() if k not in EXPERT}
+        self.pair = {k:tensors[k] for k in EXPERT if k in tensors}
+        self.experts = None
+        if self.pair and len(self.pair)!=2:
+            raise ValueError("unpaired routed matrices")
+        if draft:
+            for name in EXPERT:
+                t = self.pair[name]
+                expected = (768,4096,512) if name==EXPERT[0] else (4096,768,512)
+                if t.tensor_type.name!="Q8_0" or tuple(t.shape)!=expected:
+                    raise ValueError(f"expected Nano Q8_0 MTP experts, got {t.name} {t.shape} {t.tensor_type}")
+                self.w[name] = torch.from_numpy(t.data.view(np.int8)).to(device).contiguous()
+            self.pair.clear()
+        if "ssm_a" in self.w:
+            self.gdp = GDP(args.places,device)
+        else:
+            self.gdp = None
+            self.rows = torch.empty(args.places*(args.ctx//64),64,528,dtype=torch.uint8,device=device)
+
+    def linear(self, x, name):
+        w = self.w[name]
+        return F.linear(x.to(w.dtype),w).bfloat16()
+
+    def mixer(self, x, batch, snapshot=False):
+        slots, t, table, req, pos, addresses, context = batch
+        if self.gdp:
+            return self.gdp(x,slots,t,self.w,self.linear,self.eps,snapshot)
+        def norm(y,key):
+            return F.layer_norm(y.float(),(y.shape[-1],),self.w[key].float(),
+                                self.w[key+".bias"].float(),self.norm_eps).bfloat16()
+        iq = self.linear(norm(x,"indexer.q_norm"),"indexer.attn_q_b").view(-1,4,128)
+        ik = norm(self.linear(x,"indexer.attn_k"),"indexer.k_norm")
+        weights = F.linear(x.float(),self.w["indexer.proj"].float())*(512**-.5)
+        q,k,v = [self.linear(x,"attn_"+p) for p in "qkv"]
+        result,_ = forward(self.rows,table,addresses,req,pos,q.view(-1,16,256),k,v,
+                           iq,ik,weights,context)
+        return self.linear(result.flatten(1),"attn_output")
+
+    def ffn(self,x,shortcut=None):
+        if shortcut is None:
+            return self.linear(activation(self.linear(x,"ffn_up")),"ffn_down")
+        score = F.linear(shortcut.float(),self.w["ffn_gate_inp"].float()).sigmoid()
+        ids = (score+self.w["exp_probs_b.bias"]).topk(10).indices
+        weights = score.gather(1,ids)
+        weights = weights * (self.scale / weights.sum(-1,keepdim=True).clamp_min(1e-20))
+        latent = self.linear(shortcut,"ffn_latent_down")
+        if self.experts is None:
+            y = q8_experts(latent,self.w,weights,ids.int())
+        else:
+            y = self.experts(latent,weights,ids.int())
+        y = self.linear(rms(y,self.w["ffn_routed_norm"],self.eps),"ffn_latent_up")
+        shared = self.linear(activation(self.linear(x,"ffn_up_shexp")),"ffn_down_shexp")
+        return y+shared
+
+    def __call__(self,streams,batch,snapshot):
+        def read_stream(branch,norm):
+            weights = self.w["hc_"+branch+"_read"].view(1,3,1)
+            return rms((streams*weights).sum(1),self.w[norm],self.eps)
+        def update(branch,delta):
+            mix = self.w["hc_"+branch+"_mix"].float().view(3,3)
+            return mix @ streams + self.w["hc_"+branch+"_write"].view(1,3,1)*delta[:,None,:].float()
+        shortcut = read_stream("moe","ffn_pre_exp_norm") if self.experts is not None else None
+        streams = update("attn",self.mixer(read_stream("attn","attn_norm"),batch,snapshot))
+        if "ffn_norm" in self.w:
+            streams = update("ffn",self.ffn(read_stream("ffn","ffn_norm"),shortcut))
+        return streams
+
+    def draft(self,embed,hidden,batch):
+        def norm(x,name):
+            return rms(x,self.w[name],self.eps)
+        eh = torch.cat((norm(embed,"nextn.enorm"),norm(hidden,"nextn.hnorm")),dim=-1)
+        x = self.linear(eh,"nextn.eh_proj")
+        residual = x + self.mixer(norm(x,"attn_norm"),batch)
+        cur = norm(residual,"ffn_norm")
+        shortcut = norm(x,"ffn_pre_exp_norm") if "ffn_pre_exp_norm" in self.w else cur
+        return norm(residual+self.ffn(cur,shortcut),"nextn.shared_head_norm")
+
+
+def check_host(needed):
+    limits = []
+    root = Path("/sys/fs/cgroup")
+    if (root/"memory.max").exists():
+        limit = (root/"memory.max").read_text().strip()
+        if limit!="max":
+            limits.append(int(limit)-int((root/"memory.current").read_text()))
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            limits.append(int(line.split()[1])*1024)
+    if not limits or min(limits)<needed+2*GIB:
+        raise MemoryError(f"insufficient host headroom for {needed/GIB:.2f} GiB pinned")
+
+
+class Engine:
+    @torch.inference_mode()
+    def __init__(self,args):
+        if torch.cuda.device_count()!=2:
+            raise RuntimeError("expose exactly two authorized GPUs")
+        torch.backends.cuda.matmul.allow_tf32=False
+        fields,root,layers = read(args.gguf)
+        if fields.get("general.architecture")!="nemochonk":
+            raise ValueError("expected nemochonk GGUF")
+        if fields.get("nemochonk.router_bias_space","score")!="score":
+            raise ValueError("only score-space router bias is supported")
+        ranks = layout(layers)
+        self.eps = float(fields["nemochonk.attention.layer_norm_rms_epsilon"])
+        settings = (self.eps,float(fields["nemochonk.attention.layer_norm_epsilon"]),
+                    float(fields.get("nemochonk.expert_weights_scale",3.16)))
+        self.args = args
+        self.devices = [torch.device("cuda",r) for r in range(2)]
+        self.tables = [torch.arange(args.places*(args.ctx//64),dtype=torch.int32,
+                                    device=d).view(args.places,-1) for d in self.devices]
+        self.embed = dense(root["token_embd"],self.devices[0])
+        self.head = dense(root["output"],self.devices[1])
+        self.final = dense(root["hc_head_read"],self.devices[1]).float().view(1,3,1)
+        self.norm = dense(root["output_norm"],self.devices[1])
+        self.blocks = [Block(layers[i],self.devices[r],args,settings) for i,r in enumerate(ranks)]
+        self.draft = None
+        if args.mtp:
+            _,_,draft = read([args.mtp_gguf])
+            if len(draft)!=1:
+                raise ValueError("expected a single separate MTP layer")
+            self.draft = Block(next(iter(draft.values())),self.devices[1],args,settings,True)
+        profile = json.loads(Path(args.profile).read_text()) if args.profile else {}
+        plans = []
+        for d in self.devices:
+            with torch.cuda.device(d):
+                torch.cuda.empty_cache()
+                free = torch.cuda.mem_get_info()[0]
+                plans.append(placement(free,int(args.reserve_gib*GIB),14,args.hot))
+        needed = sum(n for _,n in plans)
+        if needed>args.host_gib*GIB:
+            raise MemoryError(f"need {needed/GIB:.2f} GiB pinned, limit {args.host_gib}")
+        check_host(needed)
+        LOG.info("placement %s, pinned %.2f GiB",plans,needed/GIB)
+        for i,block in enumerate(self.blocks):
+            if not block.pair:
+                continue
+            with torch.cuda.device(block.device):
+                count,budget = plans[ranks[i]]
+                order = profile.get(str(i),list(range(512)))
+                if sorted(order)!=list(range(512)):
+                    raise ValueError(f"bad expert profile in block {i}")
+                block.experts = SplitExperts(order[:count],512,expert_batches(block.pair,block.device),budget//14)
+                block.pair.clear()
+                LOG.info("Marlin block %d ready on %s",i,block.device)
+        self.stats = dict(hot=[n for n,_ in plans],pinned_bytes=needed,
+                          allocated=[torch.cuda.memory_allocated(d) for d in self.devices])
+
+    def batch(self,rank,places,starts,t):
+        device = self.devices[rank]
+        slots = torch.tensor(places,device=device,dtype=torch.long)
+        req = slots.repeat_interleave(t)
+        pos = (torch.tensor(starts,device=device)[:,None]+torch.arange(t,device=device)).flatten()
+        # Bound Triton variants and the number of short-lived allocation sizes.
+        length = max(starts)+t
+        context = min(self.args.ctx, max(64, 1 << (length-1).bit_length()))
+        return slots,t,self.tables[rank],req,pos,req*self.args.ctx+pos,context
+
+    def reset(self,place):
+        for layer in self.blocks:
+            if layer.gdp:
+                layer.gdp.state[place].zero_()
+                layer.gdp.conv[place].zero_()
+
+    def trunk(self,places,starts,tokens,snapshot=False):
+        b,t = tokens.shape
+        streams = self.embed[tokens.to(self.devices[0])].reshape(-1,1,3072).float().expand(-1,3,-1)
+        prev = None
+        for layer in self.blocks:
+            if layer.device!=prev:
+                prev = layer.device
+                streams = streams.to(prev)
+                batch = self.batch(prev.index,places,starts,t)
+            with torch.cuda.device(prev):
+                streams = layer(streams,batch,snapshot)
+        return rms((streams*self.final).sum(1),self.norm,self.eps).view(b,t,3072)
+
+    def commit(self,lengths):
+        local = [torch.tensor(lengths,device=d) for d in self.devices]
+        for layer in self.blocks:
+            if layer.gdp:
+                layer.gdp.commit(local[layer.device.index])
+
+    def project(self,h):
+        return F.linear(h.to(self.head.dtype),self.head).float()
+
+    def predict(self,places,starts,tokens,hidden):
+        b,t = tokens.shape
+        embed = self.embed[tokens.to(self.devices[0])].reshape(-1,3072).to(self.devices[1])
+        with torch.cuda.device(self.devices[1]):
+            return self.draft.draft(embed,hidden.reshape(-1,3072),
+                                    self.batch(1,places,starts,t)).view(b,t,3072)

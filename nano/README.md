@@ -1,12 +1,105 @@
-# Nano sur SM86 • validation des noyaux
+# kaiLLM Nano sur deux RTX 3090
 
-Cette image de développement teste des composants isolés sur des données synthétiques.
-Elle ne démarre aucun serveur. Elle ne modifie ni Qwen4 ni le vLLM installé.
-Les interfaces Marlin sont celles du [commit ca8a384c](https://github.com/vllm-project/vllm/tree/ca8a384c54e9f6dd680e9c79d8026667dd28de05).
-Utiliser une image CUDA avec ce vLLM, Torch, Triton, NumPy et Python.
-La lecture des poids réels via formats.iter_experts exige aussi le paquet gguf avec MXFP4.
+Version expérimentale pour le banc. L'image garde les sondes par défaut.
+La commande `kaillm serve` lance le moteur texte indépendant qui utilise les
+opérateurs Marlin de vLLM. Elle ne modifie pas le registre de `vllm serve`.
+Les tests CPU couvrent le format, la planification et l'API sur moteur simulé.
+Le chargement réel, les noyaux GPU, la justesse du texte et le débit restent
+à valider sur l'image.
 
-## Reproduction depuis la racine du fork
+## Lancement du serveur
+
+Base visée `vllm/vllm-openai:nightly-9192bb291ca9f67c264152a46458a9dbf97daf48`.
+Construire avec le répertoire nano comme contexte. Exposer uniquement les
+deux GPU réservés au banc. Monter en lecture seule sous les noms suivants
+les deux morceaux UD-Q4_K_XL (révision Unsloth 165c61b8), le tokenizer officiel
+Mistral et, si activé, le fichier MTP Q8_0 séparé.
+
+| Chemin dans le conteneur | Contenu |
+|---|---|
+| /models/nano/part1.gguf | Premier morceau |
+| /models/nano/part2.gguf | Second morceau |
+| /models/nano/tekken.json | Tokenizer officiel |
+| /models/nano/mtp.gguf | Draft séparé |
+
+Commande exacte dans le conteneur, depuis /opt/kaillm-nano, pour le premier essai.
+
+```bash
+kaillm serve --gguf /models/nano/part1.gguf /models/nano/part2.gguf \
+  --tokenizer /models/nano/tekken.json --served-model-name nemochonk-nano \
+  --host 0.0.0.0 --port 8000 --ctx 8192 --places 1 --chunk 64 --kv mxfp4 --mtp 0
+```
+
+Pour Kubernetes, remplacer l'ENTRYPOINT par
+`command: ["/opt/kaillm-nano/kaillm"]` et commencer les arguments par
+`serve`. Autre forme équivalente si le runner ne copie que le paquet Python,
+`python -m kaillm_nano.cli serve`. L'API est sans authentification et destinée
+au réseau isolé du banc.
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/v1/models
+curl -fsSN http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"nemochonk-nano","messages":[{"role":"user","content":"Combien font 17 + 25 ? Réponds uniquement par le nombre."}],"temperature":0,"max_tokens":32,"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+Attendre une génération cohérente, puis comparer les premiers tokens à
+Strata en greedy avec les mêmes IDs via POST /v1/completions, champ
+`prompt` sous forme de liste d'entiers. Le premier appel inclut le JIT Triton.
+Après échauffement, lancer la matrice avec MTP désactivée puis avec la commande suivante.
+
+```bash
+kaillm serve --gguf /models/nano/part1.gguf /models/nano/part2.gguf \
+  --tokenizer /models/nano/tekken.json --served-model-name nemochonk-nano \
+  --host 0.0.0.0 --port 8000 --ctx 131072 --places 4 --chunk 64 --kv mxfp4 \
+  --mtp 2 --mtp-gguf /models/nano/mtp.gguf --host-gib 24 --reserve-gib 2.5
+```
+
+Pour désactiver la MTP, remplacer `--mtp 2 --mtp-gguf /models/nano/mtp.gguf`
+par `--mtp 0`. La limite de contexte inclut la sortie. À 128k réserver par
+exemple 512 tokens de génération sur 131072. Pour le même placement des
+experts à toutes les longueurs, conserver le serveur à 131072 et varier la
+longueur des prompts. À 32k et 128k, lancer 2 puis 4 requêtes simultanées.
+Renvoyer le SHA, le digest, le pilote, les sorties /health avant et après,
+la mémoire par GPU, le TTFT, les tokens/s de prefill et de génération
+(total et par conversation), la latence inter-token p95 et les erreurs.
+Contrôler le taux d'acceptation par différence des compteurs accepted/proposed.
+Un essai à 6 places est possible après ces validations.
+
+## Architecture et limites connues
+
+- Les 40 blocs GGUF sont répartis en deux groupes successifs, avec 14 MoE
+  par GPU. Le résidu traverse le PCIe une fois par passage du tronc.
+  Les deux étages s'exécutent en série. Pas de TP2 ni de NCCL dans ce chemin.
+  Les essais n'évaluent donc pas le scheduler vLLM ni ses graphes CUDA.
+- Conversion des poids Q8_0 ordinaires en BF16 au chargement, tenseurs F32
+  conservés, experts du tronc MXFP4 reconditionnés en lots de huit avant
+  placement statique Marlin/UVA. Le cache unique de 528 octets comprend
+  K/V MXFP4 et la clé BF16. Chaque couche réside sur une seule carte.
+  Les états GDP restent FP32, avec trois mises à jour par token.
+- `--places` réserve de 1 à 8 conversations indépendantes. `--ctx` est un
+  multiple de 64 jusqu'à 131072. `--chunk` borne le prefill par conversation.
+  Les prompts sont réévalués à chaque requête, sans réutilisation de préfixe.
+- `--hot` fixe le maximum d'experts chauds par couche (512 par défaut).
+  Le moteur réduit ce nombre selon la mémoire libre après chargement des
+  autres poids et allocation des caches. `--reserve-gib` est la marge GPU
+  par carte. `--host-gib` plafonne les seuls poids épinglés cumulés.
+  Prévoir davantage de RAM pour le processus, les pages fichiers et les
+  temporaires. `--profile` accepte un objet JSON dont chaque clé est un
+  numéro de bloc et chaque valeur une permutation des 512 IDs par fréquence
+  décroissante. Sans profil, le classement suit l'ordre numérique.
+- MTP 1 à 3 en greedy seulement. Le draft exige des experts Q8_0 et le
+  même format d'attention que le tronc. Vérification par le modèle cible,
+  restauration des états GDP et réécriture des lignes du draft après
+  acceptation. Aucun bénéfice de performance présumé. En échantillonnage
+  le moteur décode sans spéculation.
+- Endpoints de texte et chat simples, streaming SSE, un candidat, température
+  par défaut 0. Pas de fonctions, d'images, de logprobs ni de stop personnalisé.
+  Un échec du worker fait passer /health à 503. Conserver la première trace
+  avant de poursuivre. Pas de compilation nvcc au lancement.
+
+## Sondes indépendantes • reproduction depuis la racine du fork
 
 ```bash
 (cd nano && python -m unittest discover -s tests -v)
@@ -55,8 +148,7 @@ Si Marlin local échoue, traiter ce problème avant UVA.
 
 Les timings CUDA sont par couche après trois échauffements. L'attention est comparée
 au calcul dense sur les poids KV décompressés, pas à une mesure de qualité de génération.
-Les tests ne couvrent pas encore le chargeur complet ML5, la réservation du cache hybride
-vLLM, GDP, le routeur, NCCL, les graphes, la MTP ni le service de conversations.
+Ces sondes isolées ne couvrent pas le chargement complet, GDP, le routeur, la MTP ni le service de conversations.
 Un succès sur cette image ne garantit donc pas que le modèle entier tient sur deux cartes.
 
 ## Parcours paginé et contrôle des poids
