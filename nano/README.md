@@ -89,7 +89,7 @@ Un essai à 6 places est possible après ces validations.
   temporaires. `--profile` accepte un objet JSON dont chaque clé est un
   numéro de bloc et chaque valeur une permutation des 512 IDs par fréquence
   décroissante. Sans profil, le classement suit l'ordre numérique.
-- MTP 1 à 3 en greedy seulement. Le draft exige des experts Q8_0 et le
+- MTP 1 à 3 en greedy seulement. Le draft accepte des experts MXFP4 ou Q8_0 et le
   même format d'attention que le tronc. Vérification par le modèle cible,
   restauration des états GDP et réécriture des lignes du draft après
   acceptation. Aucun bénéfice de performance présumé. En échantillonnage
@@ -256,7 +256,7 @@ froides divisée par celle des routes, avec null si aucune route. Les mêmes
 champs existent pour chaque phase et chaque bloc dans layers. Le placement
 effectif des IDs est utilisé, y compris si un profil est chargé. Les compteurs
 couvrent le tronc, y compris les tokens spéculatifs vérifiés puis rejetés.
-Le draft en Q8_0 et les experts partagés ne sont pas déportés par ce mécanisme.
+Les experts du draft et les experts partagés ne sont pas déportés par ce mécanisme.
 Les préfixes réutilisés ne sont pas recomptés.
 
 Les relevés synchronisent les deux cartes entre deux passages. Éviter les
@@ -685,3 +685,40 @@ les fins de requête, le rapport accepted/proposed, prefill.cold_fraction,
 cold.cold_fraction, TTFT et débit. Les captures sont comptabilisées dans
 le temps de la première génération de chaque forme. Répéter les mêmes
 commandes à chaud pour les isoler.
+
+## p10 · Tête MTP mixte sur SM86
+
+Vérifier le GGUF du PVC avant de réserver deux cartes. L'inventaire CPU
+lit l'en-tête et les vues mémoire sans charger les poids sur GPU.
+
+```sh
+python -m kaillm_nano.mtp "$MTP_GGUF" | tee /bench/mtp-inventory.json
+```
+
+Le rapport liste les noms, types GGML, dimensions logiques et octets du
+bloc, ainsi que les tenseurs racine. Le moteur réutilise les embeddings
+et la tête de sortie du tronc. Le suffixe du fichier ne détermine aucun
+type. La paire ffn_up_exps et ffn_down_exps doit être homogène. Pour
+MXFP4, les 512 experts du draft sont reconditionnés par groupes de huit
+et conservés en W4A16 Marlin sur cuda:1. Q8_0 conserve son chemin Triton.
+Les deux matrices MXFP4 occupent 1 632 Mio dans le fichier, contre
+3 264 Mio en Q8_0. Le tronc est placé après cette allocation. Les essais
+de placement hors ligne doivent utiliser les nouvelles valeurs hot.
+
+Reprendre la commande p9 avec MTP 2. Contrôler d'abord sans --draft-graph,
+puis avec ce drapeau. Le reconditionnement a lieu une fois avant les
+captures. Les relectures LRU réutilisent les mêmes poids. Le temps du
+Marlin draft est inclus dans mtp_draft sans ajouter de mesure moe_hot
+au tronc. Les histogrammes de placement restent ceux des 28 blocs cibles.
+
+```sh
+curl -fsS "$NANO_URL/health" | jq '{hot,free_before_placement,memory,
+  mtp_info:(.mtp_info | del(.tensors,.root)),draft_graphs,proposed,accepted}'
+```
+
+Vérifier backend=marlin_mxfp4, expert_gpu_bytes (poids reconditionnés),
+allocated_bytes (delta PyTorch du draft complet, cache compris),
+les sorties greedy, les taux d'acceptation et les relectures après
+échauffement. Les octets libres avant placement sont mesurés après
+libération du cache de l'allocateur. La réserve et --hot s'appliquent
+encore à chaque carte.

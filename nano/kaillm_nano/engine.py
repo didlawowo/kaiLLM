@@ -3,6 +3,7 @@ import json
 import logging
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -11,6 +12,7 @@ from .gdp import GDP
 from .graphs import DecodeGraphs, DraftGraphs, context_bound, verification_indices
 from .timings import DecodeTimings
 from .moe import SplitExperts
+from .mtp import EXPERT, load as load_mtp
 from .paged import forward
 from .placement import orders
 from .q8 import Q8
@@ -18,7 +20,6 @@ from .routes import Routes, validate_order
 from .weights import dense, load_matrix, expert_batches, layout, placement, read
 
 LOG = logging.getLogger("nano")
-EXPERT = ("ffn_up_exps","ffn_down_exps")
 GIB = 1 << 30
 
 
@@ -53,16 +54,21 @@ class Block:
                 self.w[key] = self.w[key].float()
         self.pair = {k:tensors[k] for k in EXPERT if k in tensors}
         self.experts = None
+        self.timings = None  # draft timing surrounds each proposal outside graph replay
         self.route_counter = None
         if self.pair and len(self.pair)!=2:
             raise ValueError("unpaired routed matrices")
         if draft:
-            for name in EXPERT:
-                t = self.pair[name]
-                expected = (768,4096,512) if name==EXPERT[0] else (4096,768,512)
-                if t.tensor_type.name!="Q8_0" or tuple(t.shape)!=expected:
-                    raise ValueError(f"expected Nano Q8_0 MTP experts, got {t.name} {t.shape} {t.tensor_type}")
-                self.w[name] = torch.from_numpy(t.data.view(np.int8)).to(device).contiguous()
+            # Validated by load_mtp before allocating either model. Use the
+            # same lossless repack and Marlin activation as the trunk. The
+            # draft stays entirely on GPU1 with no UVA or routing remap.
+            if self.pair[EXPERT[0]].tensor_type.name=="MXFP4":
+                with torch.cuda.device(device):
+                    self.experts = SplitExperts(range(512),512,
+                                                expert_batches(self.pair,device),0)
+            else:
+                for name,t in self.pair.items():
+                    self.w[name] = torch.from_numpy(t.data.view(np.int8)).to(device).contiguous()
             self.pair.clear()
         if "ssm_a" in self.w:
             self.gdp = GDP(args.places,device,0 if draft else args.mtp)
@@ -159,6 +165,10 @@ class Engine:
         if torch.cuda.device_count()!=2:
             raise RuntimeError("expose exactly two authorized GPUs")
         torch.backends.cuda.matmul.allow_tf32=False
+        mtp_info = None
+        if args.mtp:
+            draft_tensors,mtp_info = load_mtp(args.mtp_gguf)
+            LOG.info("MTP inventory %s",json.dumps(mtp_info,sort_keys=True))
         fields,root,layers = read(args.gguf)
         if fields.get("general.architecture")!="nemochonk":
             raise ValueError("expected nemochonk GGUF")
@@ -185,10 +195,14 @@ class Engine:
         self.draft_graphs = DraftGraphs(bool(args.mtp and args.draft_graph and not args.no_graph),args.graph_cache_size)
         self.draft = None
         if args.mtp:
-            _,_,draft = read([args.mtp_gguf])
-            if len(draft)!=1:
-                raise ValueError("expected a single separate MTP layer")
-            self.draft = Block(next(iter(draft.values())),self.devices[1],args,settings,True)
+            device = self.devices[1]
+            before = torch.cuda.memory_allocated(device)
+            self.draft = Block(draft_tensors,device,args,settings,True)
+            del draft_tensors
+            mtp_info["allocated_bytes"] = torch.cuda.memory_allocated(device)-before
+            mtp_info["expert_gpu_bytes"] = (
+                self.draft.experts.storage_bytes if self.draft.experts is not None
+                else sum(self.draft.w[k].numel() for k in EXPERT))
         # Account for the prompt checkpoint before sizing the hot expert pool.
         self.snapshots = []
         if args.prefix_cache:
@@ -206,10 +220,12 @@ class Engine:
             validate_order(order)
         placement_ids = {}
         plans = []
+        free_before_placement = []
         for d in self.devices:
             with torch.cuda.device(d):
                 torch.cuda.empty_cache()
                 free = torch.cuda.mem_get_info()[0]
+                free_before_placement.append(free)
                 plans.append(placement(free,int(args.reserve_gib*GIB),14,args.hot))
         needed = sum(n for _,n in plans)
         if needed>args.host_gib*GIB:
@@ -238,6 +254,7 @@ class Engine:
         checkpoint_bytes = [sum(x.numel()*x.element_size() for _,x in self.snapshots
                                 if x.device == d) for d in self.devices]
         self.stats = dict(
+            mtp_info=mtp_info,free_before_placement=free_before_placement,
             placement_phase=args.placement_phase if args.placement else None,
             draft_graphs=self.draft_graphs.stats,
             graphs=self.graphs.stats,q8_gemv=args.linears=="q8_0" and not args.no_q8_gemv,

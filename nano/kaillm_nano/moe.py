@@ -77,6 +77,10 @@ class SplitExperts:
                 self.pinned.extend(storage)
                 storage[:] = [get_accelerator_view_from_cpu_tensor(t) for t in storage]
 
+    @property
+    def storage_bytes(self):
+        return sum(t.numel()*t.element_size() for _,_,_,storage in self.groups for t in storage)
+
     def __call__(self, x, weights, ids, timings=None):
         result = None
         for cold, n, mapping, storage in self.groups:

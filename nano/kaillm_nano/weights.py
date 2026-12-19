@@ -1,7 +1,7 @@
 """GGUF checkpoint access. Materialize only a bounded group of routed experts."""
 import re
 import numpy as np
-from .formats import ggml_mxfp4_to_ocp, logical_tensor, q8_0
+from .formats import ggml_mxfp4_to_ocp, logical_tensor, q8_0, unpack
 
 
 def read(paths):
@@ -30,6 +30,14 @@ def array(tensor):
     kind = tensor.tensor_type.name
     if kind == "Q8_0":
         return q8_0(tensor.data.view(np.uint8))
+    if kind=="MXFP4":
+        # Ordinary projections only. Routed experts never enter dense().
+        packed,scales = ggml_mxfp4_to_ocp(tensor.data.view(np.uint8))
+        return unpack(np.concatenate((packed,scales),axis=-1))
+    if kind=="BF16":
+        # GGUF BF16 may be exposed as raw bytes. Preserve the FP32 high bits.
+        raw = tensor.data.view("<u2").reshape(tuple(map(int,tensor.shape[::-1])))
+        return (raw.astype("<u4") << 16).view("<f4")
     if kind in ("F32","F16"):
         return tensor.data
     raise ValueError(f"unsupported {tensor.name}: {kind}")
@@ -38,7 +46,7 @@ def array(tensor):
 def dense(tensor,device):
     import torch
     # Chunk the vocabulary matrices to bound peak host allocations.
-    dtype = torch.bfloat16 if tensor.tensor_type.name=="Q8_0" else torch.float32
+    dtype = torch.bfloat16 if tensor.tensor_type.name in ("Q8_0","MXFP4") else torch.float32
     shape = tuple(int(i) for i in tensor.shape[::-1])
     if len(shape)==2 and shape[0] > 16384 and tensor.tensor_type.name=="Q8_0":
         out = torch.empty(shape,device=device,dtype=dtype)
