@@ -1,4 +1,5 @@
 """Little-endian GGUF conversions and the Nano MXFP4 cache reference."""
+from types import SimpleNamespace
 import numpy as np
 
 E2M1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6], np.float32)
@@ -72,6 +73,26 @@ def expert_shard(raw, projection, rank, tp=2):
     return ggml_mxfp4_to_ocp(raw[:, rank*width:(rank+1)*width])
 
 
+def logical_tensor(tensor):
+    """Strip GGML trailing padding and only its mirrored NumPy axes.
+
+    The final data axis contains packed bytes for quantized tensors, so it
+    must never be reconstructed from the logical number of columns.
+    """
+    shape = tuple(map(int, tensor.shape))
+    rank = len(shape)
+    while rank > 1 and shape[rank - 1] == 1:
+        rank -= 1
+    padding = len(shape) - rank
+    if not padding:
+        return tensor
+    data = tensor.data
+    if data.ndim != len(shape) or data.shape[:padding] != (1,) * padding:
+        raise ValueError(f"inconsistent GGUF padding for {tensor.name}: {shape}, {data.shape}")
+    return SimpleNamespace(name=tensor.name, tensor_type=tensor.tensor_type,
+                           shape=shape[:rank], data=data.squeeze(axis=tuple(range(padding))))
+
+
 def iter_experts(paths, rank, tp=2):
     """Yield (GGUF block number, expert id, projection, codes, scales)."""
     import gguf
@@ -83,6 +104,7 @@ def iter_experts(paths, rank, tp=2):
             m = re.fullmatch(r"blk\.(\d+)\.ffn_(up|down)_exps(?:\.weight)?", t.name)
             if not m:
                 continue
+            t = logical_tensor(t)
             block = int(m[1])
             proj = "w1" if m[2] == "up" else "w2"
             shape = (768, 4096, 512) if proj == "w1" else (4096, 768, 512)

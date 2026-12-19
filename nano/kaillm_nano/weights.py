@@ -1,7 +1,7 @@
 """GGUF checkpoint access. Materialize only a bounded group of routed experts."""
 import re
 import numpy as np
-from .formats import ggml_mxfp4_to_ocp, q8_0
+from .formats import ggml_mxfp4_to_ocp, logical_tensor, q8_0
 
 
 def read(paths):
@@ -22,7 +22,7 @@ def read(paths):
                 name = match[2]
             if name in dest:
                 raise ValueError(f"duplicate GGUF tensor {tensor.name}")
-            dest[name] = tensor
+            dest[name] = logical_tensor(tensor)
     return fields,root,layers
 
 

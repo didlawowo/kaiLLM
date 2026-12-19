@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import numpy as np
-from .formats import expert_shard
+from .formats import expert_shard, logical_tensor
 
 
 def inspect(paths, expert=17, block=3, official=None, sublayer=None):
@@ -23,6 +23,7 @@ def inspect(paths, expert=17, block=3, official=None, sublayer=None):
             m = re.fullmatch(r"blk\.(\d+)\.ffn_(up|down)_exps(?:\.weight)?", t.name)
             if not m:
                 continue
+            t = logical_tensor(t)
             layer = int(m[1])
             proj = "w1" if m[2] == "up" else "w2"
             shape = (768,4096,512) if proj == "w1" else (4096,768,512)
