@@ -30,7 +30,10 @@ def attention(args):
     page = 64
     pages = n // page
     table = torch.randperm(b * pages, device=device, dtype=torch.int32).reshape(b, pages)
-    cache = torch.empty((b*pages, page, 272), device=device, dtype=torch.uint8)
+    from .paged import views
+    from .tiles import splits
+    storage = torch.empty((b*pages,page,528),device=device,dtype=torch.uint8)
+    cache,keys = views(storage)
     # Stream test data in bounded chunks. Compare each selected row on CPU below.
     for offset in range(0, b*n, 4096):
         slots = torch.arange(offset, min(offset+4096, b*n), device=device)
@@ -49,12 +52,12 @@ def attention(args):
     rows = b*width
     slots = torch.arange(b,device=device)
     ends = n-1-slots
-    if n==4096 and b>1:
+    if n==4096 and b>1 and width<=64:
         ends[0] = 63
     req = slots.repeat_interleave(width)
     pos = (ends[:,None]-width+1+torch.arange(width,device=device)).flatten()
     idx = torch.randn(rows,4,128,device=device,dtype=torch.bfloat16)
-    keys = torch.randn(b*pages,page,128,device=device,dtype=torch.bfloat16)
+    keys.normal_()
     weights = torch.randn(rows, 4, device=device)
     def select_ids():
         return select(idx, weights, keys, table, req, pos, n)
@@ -63,7 +66,11 @@ def attention(args):
     def decode():
         return attend(q, cache, table, req, ids)
     out = decode()
-    for r in range(rows):
+    def tiled():
+        return attend(q,cache,table,req,ids,tiled=True)
+    fast = tiled()
+    torch.testing.assert_close(fast.float(),out.float(),atol=.002,rtol=.01)
+    for r in sorted({i*width+j for i in range(b) for j in (0,width//2,width-1)}):
         slot = r//width
         valid = ids[r][ids[r] >= 0].long()
         length = int(pos[r]) + 1
@@ -77,9 +84,13 @@ def attention(args):
         kv = torch.from_numpy(unpack(raw)).cuda()
         ref = (q[r].float() @ kv[:, :256].T / 16).softmax(-1) @ kv[:, 256:]
         torch.testing.assert_close(out[r].float(), ref, atol=.002, rtol=.01)
+        torch.testing.assert_close(fast[r].float(),ref,atol=.002,rtol=.01)
+    assert not attend(q,cache,table,req,torch.full_like(ids,-1),tiled=True).count_nonzero().item()
     assert not attend(q, cache, table, req, torch.full_like(ids,-1)).count_nonzero().item()
     return dict(cache_bytes=cache.numel(),heads=q.shape[1],query_rows=rows, attention_ms=timed(decode, args.steps),
-                index_ms=timed(select_ids, args.steps))
+                row_bytes=cache.stride(1), splits=splits(rows,ids.shape[1]),
+                max_abs=float((fast.float()-out.float()).abs().max()),
+                tiled_ms=timed(tiled,args.steps),index_ms=timed(select_ids, args.steps))
 
 
 def marlin(args):
@@ -138,9 +149,9 @@ def cpu(args):
 def parse(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("test",choices=["attention","marlin","paged","q8","q8-prefill","cpu"])
-    p.add_argument("--context",type=int,choices=[4096,32768,131072],default=4096)
+    p.add_argument("--context",type=int,choices=[4096,16384,32768,131072],default=4096)
     p.add_argument("--batch",type=int,choices=[1,2,4,6],default=4)
-    p.add_argument("--width",type=int,choices=[1,2,3,4],default=1,help="attention target window")
+    p.add_argument("--width",type=int,choices=[1,2,3,4,64,512],default=1,help="attention target window")
     p.add_argument("--steps",type=int,choices=range(1,101),default=10)
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--routes",type=int,default=53)

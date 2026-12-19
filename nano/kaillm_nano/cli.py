@@ -22,6 +22,8 @@ def parse(argv=None):
     p.add_argument("--no-q8-gemv",action="store_true",help="use the original Q8 tiled kernel")
     p.add_argument("--mtp",type=int,choices=range(4),default=0)
     p.add_argument("--mtp-gguf",type=Path)
+    p.add_argument("--tiled-attention",action="store_true",
+                   help="experimental 16-head sparse MQA with split KV for small batches")
     p.add_argument("--chunk",type=int,default=64)
     p.add_argument("--pipeline-prefill",action="store_true",
                    help="overlap up to four full prompt chunks (MTP off)")

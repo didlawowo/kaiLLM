@@ -35,6 +35,7 @@ def activation(x):
 class Block:
     def __init__(self, tensors, device, args, settings, draft=False):
         self.device = device
+        self.tiled = args.tiled_attention
         self.eps, self.norm_eps, self.scale = settings
         # Router and index scores use FP32 linear algebra. Keep their reference path.
         self.w = {
@@ -97,7 +98,7 @@ class Block:
         weights = F.linear(x.float(),self.w["indexer.proj"])*(512**-.5)
         q,k,v = [self.linear(x,"attn_"+p) for p in "qkv"]
         result,_ = forward(self.rows,table,addresses,req,pos,q.view(-1,16,256),k,v,
-                           iq,ik,weights,context)
+                           iq,ik,weights,context,tiled=self.tiled,timings=self.timings)
         return self.linear(result.flatten(1),"attn_output")
 
     def ffn(self,x,shortcut=None,decode=False):
@@ -263,6 +264,8 @@ class Engine:
                                 if x.device == d) for d in self.devices]
         self.stats = dict(
             mtp_info=mtp_info,free_before_placement=free_before_placement,
+            tiled_attention=args.tiled_attention,
+            attention_blocks=[i for i,b in enumerate(self.blocks) if b.gdp is None],
             pipeline_prefill=args.pipeline_prefill and not args.mtp,
             prefill_window=args.prefill_window,placement_phase=args.placement_phase if args.placement else None,
             draft_graphs=self.draft_graphs.stats,

@@ -100,7 +100,7 @@ def write(k, v, cache, slots):
                                      *cache.stride()[:2], cache.shape[1], len(cache), num_warps=1)
 
 
-def attend(q, cache, table, requests, ids, scale=1/16):
+def attend(q, cache, table, requests, ids, scale=1/16, tiled=False):
     """Fused gather, unpack and online softmax. IDs are causal request-relative positions."""
     _check(cache, q, table, requests, ids)
     if (q.ndim != 3 or q.shape[-1] != 256 or ids.ndim != 2 or not ids.is_contiguous()
@@ -112,7 +112,88 @@ def attend(q, cache, table, requests, ids, scale=1/16):
     out = torch.empty_like(q, memory_format=torch.contiguous_format)
     if len(q):
         with torch.cuda.device(cache.device):
+            if tiled:
+                if q.dtype != torch.bfloat16 or q.shape[1]!=16:
+                    raise ValueError("tiled attention requires 16 BF16 query heads")
+                return grouped(q,cache,table,requests,ids,out,scale)
             _attend[(len(q), q.shape[1])](q, cache, table, requests, ids, out, scale,
                 *cache.stride()[:2], table.stride(0), *q.stride()[:2], len(cache),
                 *table.shape, cache.shape[1], ids.shape[1], q.shape[1], 16, num_warps=4)
+    return out
+
+
+@triton.jit
+def _grouped(Q, Cache, Table, Req, Ids, Out, Part, Max, Sum,
+             SCALE, BS, RS, TS, QS, HS, NP, NR, NC,
+             PAGE:tl.constexpr, TOP:tl.constexpr, S:tl.constexpr, TILE:tl.constexpr):
+    # All sixteen MQA heads share both the sparse selection and KV.
+    t = tl.program_id(0)
+    split = tl.program_id(1)
+    r = tl.load(Req + t).to(tl.int64)
+    h = tl.arange(0, 16)
+    d = tl.arange(0, 256)
+    q = tl.load(Q + t * QS + h[:, None] * HS + d[None, :])
+    acc = tl.zeros((16, 256), tl.float32)
+    m = tl.full((16,), -float("inf"), tl.float32)
+    denom = tl.zeros((16,), tl.float32)
+    for j in range(0, tl.cdiv(TOP, S*TILE)):
+        i = (split * tl.cdiv(TOP, S*TILE) + j) * TILE + tl.arange(0, TILE)
+        pos = tl.load(Ids + t * TOP + i, i < TOP, -1)
+        ok = (pos >= 0) & (pos // PAGE < NC) & (r >= 0) & (r < NR)
+        page = tl.load(Table + r * TS + pos // PAGE, ok, -1).to(tl.int64)
+        valid = ok & (page >= 0) & (page < NP)
+        base = page * BS + (pos % PAGE) * RS
+        k = _decode(Cache, base, valid, d, 0).to(tl.bfloat16)
+        scores = tl.dot(q, tl.trans(k)) * SCALE
+        scores = tl.where(valid[None, :], scores, -float("inf"))
+        new_m = tl.maximum(m, tl.max(scores, 1))
+        safe = tl.where(new_m == -float("inf"), 0., new_m)
+        alpha = tl.exp(m - safe)
+        p = tl.exp(scores - safe[:, None])
+        denom = denom * alpha + tl.sum(p, 1)
+        v = _decode(Cache, base, valid, d, 1).to(tl.bfloat16)
+        # Keep the low part of p for accuracy. MXFP4 values are exactly
+        # representable in BF16 over the model's normal exponent range.
+        hi = p.to(tl.bfloat16)
+        lo = (p - hi.to(tl.float32)).to(tl.bfloat16)
+        acc = tl.dot(hi, v, acc * alpha[:, None])
+        acc = tl.dot(lo, v, acc)
+        m = new_m
+    if S == 1:
+        tl.store(Out + (t*16+h[:, None])*256 + d[None, :],
+                 acc / tl.maximum(denom[:, None], 1.))
+    else:
+        row = (t*16+h)*S + split
+        tl.store(Part + row[:, None]*256 + d[None, :], acc)
+        tl.store(Max + row, m)
+        tl.store(Sum + row, denom)
+
+
+@triton.jit
+def _merge(Part, Max, Sum, Out, S:tl.constexpr):
+    row = tl.program_id(0)
+    s = row*S + tl.arange(0,S)
+    d = 64*tl.program_id(1) + tl.arange(0,64)
+    m = tl.load(Max+s)
+    peak = tl.max(m,0)
+    weights = tl.exp(m - tl.where(peak == -float("inf"),0.,peak))
+    denom = tl.sum(weights * tl.load(Sum+s),0)
+    acc = tl.load(Part+s[:,None]*256+d[None,:])
+    tl.store(Out+row*256+d,tl.sum(weights[:,None]*acc,0)/tl.maximum(denom,1.))
+
+
+def grouped(q,cache,table,requests,ids,out,scale):
+    from .tiles import splits
+    n,top = ids.shape
+    count = splits(n,top)
+    part = peak = denom = out  # unused when the output fits one program
+    if count>1:
+        peak = torch.empty((n,16,count),device=q.device,dtype=torch.float32)
+        denom = torch.empty_like(peak)
+        part = torch.empty((*peak.shape,256),device=q.device,dtype=torch.float32)
+    _grouped[(n,count)](q,cache,table,requests,ids,out,part,peak,denom,scale,
+        *cache.stride()[:2],table.stride(0),*q.stride()[:2],len(cache),*table.shape,
+        cache.shape[1],top,count,16,num_warps=4,num_stages=1)
+    if count>1:
+        _merge[(n*16,4)](part,peak,denom,out,count,num_warps=4)
     return out

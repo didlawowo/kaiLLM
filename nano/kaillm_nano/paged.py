@@ -1,4 +1,5 @@
 """One physical page table for Nano K/V and BF16 lightning-indexer keys."""
+from contextlib import nullcontext
 import torch
 import triton
 import triton.language as tl
@@ -24,7 +25,7 @@ def views(rows):
     return rows[..., :272], rows[..., 272:].view(torch.bfloat16)
 
 
-def forward(rows, table, slots, requests, positions, q, k, v, iq, ik, weights, context):
+def forward(rows, table, slots, requests, positions, q, k, v, iq, ik, weights, context, *, tiled=False, timings=None):
     """Attention for projected tensors. All writes precede causal selection.
     Caller supplies normalized indexer keys, scaled weights and unique live slots.
     """
@@ -34,18 +35,23 @@ def forward(rows, table, slots, requests, positions, q, k, v, iq, ik, weights, c
             or ik.device != rows.device or len(q) != n or len(iq) != n
             or requests.shape != (n,) or positions.shape != (n,)):
         raise ValueError("inconsistent Nano token batch")
-    write(k,v,kv,slots)
-    if n:
-        with torch.cuda.device(rows.device):
-            _store_keys[(n,)](ik,slots,index,ik.stride(0),*index.stride()[:2],
-                              len(index),index.shape[1])
-    if context <= 2048:
-        # Short contexts attend every causal position, without a redundant sort.
-        cols = torch.arange(context, dtype=torch.int32, device=q.device)[None, :]
-        ids = torch.where(cols <= positions[:, None], cols, -1).contiguous()
-    else:
-        ids = select(iq,weights,index,table,requests,positions,context)
-    return attend(q,kv,table,requests,ids), ids
+    def span(name):
+        return timings.span(name,q.device) if timings is not None else nullcontext()
+    with span("kv_write"):
+        write(k,v,kv,slots)
+        if n:
+            with torch.cuda.device(rows.device):
+                _store_keys[(n,)](ik,slots,index,ik.stride(0),*index.stride()[:2],
+                                  len(index),index.shape[1])
+    with span("dsa_select"):
+        if context <= 2048:
+            # Short contexts attend every causal position, without a redundant sort.
+            cols = torch.arange(context, dtype=torch.int32, device=q.device)[None, :]
+            ids = torch.where(cols <= positions[:, None], cols, -1).contiguous()
+        else:
+            ids = select(iq,weights,index,table,requests,positions,context)
+    with span("sparse_mqa"):
+        return attend(q,kv,table,requests,ids,tiled=tiled), ids
 
 
 def from_ml5_metadata(cache, metadata, positions, q, k, v, iq, ik, weights, context):

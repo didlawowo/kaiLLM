@@ -920,3 +920,42 @@ Dans cette révision, la couche de sparse_mqa.py choisit explicitement son
 backend. Il faut prendre en charge le chemin de prefill et la disposition
 Nano (272 octets KV MXFP4 et 256 octets d'index BF16) sans réinterpréter
 les 528 octets comme une ligne KV FP8 ou allouer deux fois l'index.
+
+## p12 · Attention sparse MQA sur Ampere
+
+Conserver le chemin de référence par défaut. Ajouter `--tiled-attention`
+pour tester la lecture commune des K/V MXFP4 par les 16 têtes BF16.
+Le noyau décompresse une tuile de 16 positions sur place et utilise des
+produits matriciels BF16 avec accumulation FP32. Sur les petites formes,
+il répartit les positions sélectionnées entre plusieurs blocs CUDA
+puis combine les maxima, sommes et numérateurs de softmax en FP32.
+À 512 requêtes aplaties, il écrit le résultat sans étape de fusion.
+Le format du cache et la sélection DSA restent identiques. Les réductions
+changent d'ordre, une identité bit à bit des logits n'est pas garantie.
+
+Avant le serveur, sur une seule carte visible, comparer les noyaux
+dans le même processus, avec les mêmes pages permutées de stride 528.
+La sonde vérifie toutes les sorties contre le noyau précédent, puis
+échantillonne des lignes par conversation pour une référence dense sur
+les KV sélectionnés. Elle vérifie aussi le cas entièrement masqué.
+
+```bash
+for b in 1 2 4; do
+  python -m kaillm_nano.probe attention --context 16384 --batch "$b" --steps 20
+done
+python -m kaillm_nano.probe attention --context 131072 --batch 2 --steps 20
+python -m kaillm_nano.probe attention --context 32768 --batch 1 --width 512 --steps 5
+```
+
+Comparer attention_ms (référence), tiled_ms, index_ms, splits et max_abs.
+La durée d'indexation est extérieure aux deux mesures de sparse MQA.
+En cas de succès, rejouer dans la même image le test A p11 à chaud,
+puis ajouter uniquement --tiled-attention. Vérifier tiled_attention
+et attention_blocks dans /health. Utiliser --prefill-window 64 et
+--timing-window 64, --mtp 0, --chunk 512, les mêmes jetons de prompt
+et le même placement. Comparer les empreintes greedy et les mesures
+trial_profile de concurrency, à 16k puis 32k. Faire ensuite varier
+--pipeline-prefill séparément. Les sous-mesures kv_write, dsa_select
+(scores et top-k ou masque court) et sparse_mqa (fusion incluse)
+sont incluses dans attention, qui comprend aussi les projections et
+normalisations. Les étapes sur deux cartes peuvent se recouvrir.
