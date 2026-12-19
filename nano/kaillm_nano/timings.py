@@ -48,6 +48,7 @@ class DecodeTimings:
         self.chunk = None
         self.window = window
         self.history = deque(maxlen=window)
+        self._totals = {"prefill":{}, "decode":{}}
         self.pending = deque()
         self.lock = Lock()
         self.current = None
@@ -150,6 +151,26 @@ class DecodeTimings:
             self.current = None
             self._drain()
 
+    def totals(self):
+        # Rows are replaced, never modified. Scrapers need neither the CUDA
+        # event lock nor a synchronization with the worker.
+        return {phase:rows.copy() for phase,rows in self._totals.items()}
+
+    def _accumulate(self,phase,shape,ms,layers):
+        rows = self._totals[phase]
+        previous = rows.get(shape,{})
+        elapsed = previous.get("ms",{})
+        counts = previous.get("experts",{}).copy()
+        if layers and phase=="decode":
+            for key,value in zip(ROUTE_FIELDS,map(sum,zip(*layers.values())),strict=True):
+                counts[key] = counts.get(key,0)+int(value)
+        elif layers:
+            for key in ("cold_routes","unique_cold","uva_payload_bytes"):
+                counts[key] = counts.get(key,0)+sum(row[key] for row in layers.values())
+        rows[shape] = dict(steps=previous.get("steps",0)+1,
+                           ms={k:elapsed.get(k,0)+v for k,v in ms.items() if k!="route_copy"},
+                           experts=counts)
+
     def _drain(self):
         # Only the final event on each stream must be queried. No synchronize
         # per layer. Inference already reads selected token IDs back to CPU.
@@ -167,14 +188,20 @@ class DecodeTimings:
                     self.setup[phase] += 1
                 else:
                     routes = decode_routes(sample) if sample else {}
-                    self.history.append((batch,ms,f"{batch}x{width}",routes))
+                    shape = f"{batch}x{width}"
+                    self._accumulate("decode",shape,ms,routes)
+                    self.history.append((batch,ms,shape,routes))
             else:
-                self.prefill.append(chunk.result(ms))
+                row = chunk.result(ms)
+                # The last chunk can have any width. Keep label cardinality bounded.
+                self._accumulate("prefill",str(batch),row["ms"],row["layers"])
+                self.prefill.append(row)
             self.pending.popleft()
 
     def report(self):
         with self.lock:
             self._drain()
+            cumulative = self.totals()
             rows = list(self.history)
             excluded = self.setup.copy()
             chunks = list(self.prefill)
@@ -190,7 +217,7 @@ class DecodeTimings:
                 mean_ms={k:sum(r[1][k] for r in group)/len(group) for k in CATEGORIES},
                 mean_per_step={k:totals[k] for k in
                                ("cold_routes","unique_cold","uva_payload_bytes") if k in totals})
-        return dict(by_shape=shapes,excluded_steps=excluded,prefill=summary(chunks,self.prefill.maxlen,outstanding),
+        return dict(totals=cumulative,by_shape=shapes,excluded_steps=excluded,prefill=summary(chunks,self.prefill.maxlen,outstanding),
                     enabled=bool(self.window),window=self.window,steps=n,pending=pending,
                     mean_batch=sum(r[0] for r in rows)/n if n else None,
                     mean_ms={k:sum(r[1][k] for r in rows)/n for k in CATEGORIES} if n else {})

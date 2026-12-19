@@ -8,6 +8,7 @@ import torch
 
 from contextlib import nullcontext
 from .scheduling import pipeline_size, pipeline
+from .metrics import NanoMetrics
 from .prefix import PrefixPool
 from .scheduling import prefill_groups,depth,verified,cache_repair,advance_draft
 
@@ -52,6 +53,7 @@ class Worker:
         self.free = list(range(self.args.places))
         self.failed = threading.Event()
         self.counters = dict(decode_by_shape={},pipelined_chunks=0,idle_generated=0,prompt_tokens=0,generated=0,proposed=0,accepted=0)
+        self.metrics = NanoMetrics(self)
         self.pool = PrefixPool(engine,self.counters)
         self.thread = threading.Thread(target=self.loop,daemon=True,name="nano-worker")
 
@@ -136,10 +138,12 @@ class Worker:
             for job in ready:
                 self.pool.save_prompt(job)
             first = self.sample(torch.stack([j.hidden for j in ready]),ready)
+            sampled = time.monotonic()
             for j,token in zip(ready,first,strict=True):
+                self.metrics.ttft.observe(sampled-j.started)
                 j.emit([token])
                 self.counters["generated"] += 1
-                LOG.info("slot=%d prompt=%d cached=%d ttft_ms=%.2f",j.slot,j.pos,j.cached,1000*(time.monotonic()-j.started))
+                LOG.info("slot=%d prompt=%d cached=%d ttft_ms=%.2f",j.slot,j.pos,j.cached,1000*(sampled-j.started))
 
     def decode(self,group):
         timings = self.engine.timings
@@ -226,6 +230,7 @@ class Worker:
                         break
                     if job.cancel.is_set():
                         continue
+                    self.metrics.queue.observe(time.monotonic()-job.started)
                     self.active.append(job)
                     self.admit(job)
                 decoding = [j for j in self.active if j.output and not j.done]

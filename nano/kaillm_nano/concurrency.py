@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 from threading import Barrier
@@ -15,6 +16,7 @@ def stream(req,timeout,barrier):
     barrier.wait(timeout=timeout)
     started = time.perf_counter()
     first = usage = finish = None
+    text_times = []
     digest = sha256()
     done = False
     with urlopen(req,timeout=timeout) as response:
@@ -29,8 +31,11 @@ def stream(req,timeout,barrier):
                 raise RuntimeError(event["error"])
             if event["choices"]:
                 choice = event["choices"][0]
+                now = time.perf_counter()
                 if first is None:
-                    first = time.perf_counter()
+                    first = now
+                if choice["text"]:
+                    text_times.append(now)
                 digest.update(choice["text"].encode())
                 finish = choice["finish_reason"]
             if event.get("usage"):
@@ -39,7 +44,10 @@ def stream(req,timeout,barrier):
     if not done or first is None or not usage or finish not in ("length","stop"):
         raise ValueError("incomplete generation")
     count = usage["completion_tokens"]
+    gaps = sorted(1000*(b-a) for a,b in zip(text_times,text_times[1:]))
     return dict(prompt=usage["prompt_tokens"],generated=count,finish=finish,
+                first_text_ms=1000*(text_times[0]-started) if text_times else None,
+                p95_text_gap_ms=gaps[math.ceil(.95*len(gaps))-1] if gaps else None,
                 ttft_ms=1000*(first-started),text_sha256=digest.hexdigest(),
                 decode_tps=(count-1)/(end-first) if end>first else None,
                 first=first,end=end)
@@ -47,6 +55,34 @@ def stream(req,timeout,barrier):
 
 def delta(old,new,keys):
     return {k:new.get(k,0)-old.get(k,0) for k in keys}
+
+
+def profile_delta(before,after):
+    """Exclude earlier trials even if their steps are still in rolling windows."""
+    result = {}
+    for phase,shapes in after.items():
+        result[phase] = {}
+        for shape,row in shapes.items():
+            previous = before.get(phase,{}).get(shape,{})
+            steps = row["steps"]-previous.get("steps",0)
+            if steps<0:
+                raise RuntimeError("profiling counters reset during trial")
+            if steps:
+                def means(key):
+                    values = delta(previous.get(key,{}),row[key],row[key])
+                    return {k:v/steps for k,v in values.items()}
+                result[phase][shape] = dict(steps=steps,mean_ms=means("ms"),
+                                             mean_per_step=means("experts"))
+    return result
+
+
+def settled_timings(get):
+    for _ in range(101):
+        timings = get("/v1/timings")
+        if not timings.get("pending") and not timings.get("prefill",{}).get("pending"):
+            return timings
+        time.sleep(.01)
+    raise RuntimeError("profiling samples still pending at trial boundary")
 
 
 def trial(args,inputs,context):
@@ -79,6 +115,7 @@ def trial(args,inputs,context):
         if key_env:
             req.add_unredirected_header("Authorization","Bearer "+os.environ[key_env])
         requests.append(req)
+    before_profile = settled_timings(get).get("totals",{})
     barrier = Barrier(batch)
     with ThreadPoolExecutor(max_workers=batch) as pool:
         rows = list(pool.map(lambda req:stream(req,args.timeout,barrier),requests))
@@ -114,6 +151,7 @@ def trial(args,inputs,context):
         return counts
     shapes = after.get("decode_by_shape",{})
     steps = delta(before.get("decode_by_shape",{}),shapes,shapes)
+    timings = settled_timings(get)
     return dict(context=context,batch=batch,mtp=after["mtp"],hot=after["hot"],
                 decode_by_shape=steps,full_batch_steps=sum(
                     n for k,n in steps.items() if k.startswith(f"{batch}x")) if shapes else None,
@@ -121,7 +159,8 @@ def trial(args,inputs,context):
                 aggregate_decode_tps=(emitted-batch)/(end-start) if end>start else None,
                 counters=counts,cold=routes("decode"),prefill=routes("prefill"),
                 memory=after.get("memory"),**graph,
-                timings=get("/v1/timings"))
+                trial_profile=profile_delta(before_profile,timings.get("totals",{})),
+                timings=timings)
 
 
 def main():

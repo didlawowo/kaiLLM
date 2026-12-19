@@ -832,3 +832,91 @@ les moyennes des couches en gardant les identités d'experts propres à
 chaque couche. À 2x1 sur les 28 couches du tronc, routes doit valoir 560.
 Le volume UVA reste une estimation logique. Ces compteurs ne mesurent pas
 les transactions mémoire du noyau Marlin.
+
+## Mesures Prometheus et comparaison des essais
+
+Conserver la référence p11 à `31f58268` pour terminer les essais A/B/C.
+Sur l'image suivante, garder le placement, les prompts, la température,
+la taille de morceau et le nombre de conversations identiques pour mesurer
+le coût de l'instrumentation. Utiliser le SHA comme label de cible du
+collecteur et conserver le digest de l'image avec les résultats.
+
+Le serveur expose `GET /metrics` sur le port HTTP existant du pod.
+Le client Prometheus est déjà une dépendance de l'image vLLM. Le point
+de collecte lit les compteurs en mémoire CPU, même si le worker est en
+échec. Il ne consulte ni les événements CUDA en attente ni les routes GPU.
+Utiliser le réseau interne du banc. Aucun prompt, identifiant de requête
+ou nom d'agent dans les labels. Configurer la collecte de chaque pod
+séparément avec le chemin /metrics, par exemple toutes les 10 secondes.
+La publication ne configure aucun collecteur dans le cluster.
+
+```bash
+curl -fsS "$NANO_URL/metrics" | grep '^kaillm_' | head -40
+```
+
+- kaillm_worker_up, kaillm_waiting et kaillm_running indiquent la santé,
+  la file et le nombre de demandes actives, prefill compris.
+- kaillm_requests_total distingue stop, length, cancelled, error et
+  queue_full après validation. Les refus de validation HTTP sont exclus.
+- kaillm_queue_seconds mesure l'attente avant admission. Le délai
+  kaillm_engine_ttft_seconds part de la mise en file et finit au premier
+  jeton échantillonné, même invisible, hors tokenisation et réseau.
+  kaillm_request_seconds couvre le traitement API jusqu'à la lecture du
+  dernier jeton des requêtes réussies.
+- kaillm_generated_total et kaillm_prompt_tokens_total mesurent les
+  jetons générés et ceux réellement traités au prefill.
+  kaillm_prefix_reused_tokens_total compte les jetons restaurés.
+  kaillm_last_memory_bytes est un relevé au démarrage ou au retour au
+  repos. Pour l'activité instantanée des cartes, utiliser la télémétrie GPU.
+- Les séries kaillm_profile_* exigent --timing-window pour le décodage,
+  --prefill-window pour le prefill. Ajouter --profile-routes pour les
+  experts du décodage. Seuls les pas terminés et dépouillés sont inclus.
+  Le label shape donne le lot au prefill et lot × largeur au décodage.
+  Les temps imbriqués ne doivent pas être additionnés. Les compteurs
+  d'octets UVA représentent un volume logique.
+
+Exemples pour une cible isolée dans VictoriaMetrics ou Prometheus,
+sur une durée comprenant plusieurs collectes.
+
+```promql
+rate(kaillm_generated_total[2m])
+histogram_quantile(0.95, rate(kaillm_engine_ttft_seconds_bucket[10m]))
+1000 * rate(kaillm_profile_seconds_total{phase="decode",operation="step"}[2m])
+  / ignoring(operation) rate(kaillm_profile_steps_total{phase="decode"}[2m])
+```
+
+Le JSON de `python -m kaillm_nano.concurrency` inclut trial_profile
+pour chaque essai isolé. Ce champ calcule les moyennes par différence
+des compteurs de /v1/timings avant et après génération, même si la
+fenêtre glissante couvre plusieurs essais. Les moyennes de timings.by_shape
+et timings.prefill restent glissantes. À la gateway, comparer ttft_ms
+(premier événement avec choix), first_text_ms (premier texte non vide)
+et p95_text_gap_ms (écart entre fragments de texte non vides, nul au sens
+JSON si moins de deux). Un fragment SSE peut contenir plusieurs jetons.
+
+### Première vérification de l'intégration vLLM native
+
+Dans un processus séparé de l'image 9192bb29, sans poids ni carte réservée,
+exécuter la sonde suivante et conserver son code retour et sa dernière
+ligne JSON. Cette commande est indépendante du démarrage du serveur.
+
+```bash
+python -m kaillm_nano.native_probe
+```
+
+La sonde vérifie que CacheConfig accepte un type de cache personnalisé
+uint8 et appelle le mécanisme de plafonnement du prefill de vLLM avec deux
+étages et une file simulée. Pour 1537 jetons non calculés et un minimum de
+512, le plafond attendu vaut 769. Il est désactivé si le scheduler impose
+l'alignement hybride ou un découpage par multiples de 64. Ces cas simulés
+ne déterminent pas les drapeaux effectifs de Nano. La sonde analyse
+également la source du backend Mistral 5 installé. Un résultat ok avec
+sm86=false signifie que les interfaces testées fonctionnent et que le
+backend d'origine exclut encore Ampere.
+
+La prochaine vérification native doit comparer les sorties sur des pages
+non contiguës et un lot mixte prefill/décodage avec les métadonnées vLLM.
+Dans cette révision, la couche de sparse_mqa.py choisit explicitement son
+backend. Il faut prendre en charge le chemin de prefill et la disposition
+Nano (272 octets KV MXFP4 et 256 octets d'index BF16) sans réinterpréter
+les 528 octets comme une ligne KV FP8 ou allouer deux fois l'index.

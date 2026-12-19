@@ -5,7 +5,9 @@ import queue
 import time
 import uuid
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST
+from .metrics import NanoMetrics
 from .chat import Markers, Reply, effort
 
 
@@ -34,8 +36,9 @@ def build(args):
             return prompt
         raise ValueError("one text prompt or one list of token ids required")
 
+    app = api(args,worker,Job,encode,tokenizer.decode,markers)
     worker.thread.start()
-    return api(args,worker,Job,encode,tokenizer.decode,markers)
+    return app
 
 
 def api(args,worker,job_type,encode,decode,markers=None):
@@ -43,6 +46,11 @@ def api(args,worker,job_type,encode,decode,markers=None):
     name = args.served_model_name
 
     requests_seen = 0
+    metrics = getattr(worker,"metrics",None) or NanoMetrics(worker)
+
+    @app.get("/metrics")
+    def scrape():
+        return Response(metrics.render(),headers={"Content-Type":CONTENT_TYPE_LATEST})
 
     def ready():
         if worker.failed.is_set():
@@ -83,6 +91,7 @@ def api(args,worker,job_type,encode,decode,markers=None):
     @app.post("/v1/chat/completions")
     async def generate(request:Request):
         nonlocal requests_seen
+        entered = time.monotonic()
         ready()
         chat = "/chat/" in request.url.path
         body = await request.json()
@@ -112,9 +121,11 @@ def api(args,worker,job_type,encode,decode,markers=None):
         reply = Reply(decode,markers if chat else None,
                       bool(chat and markers and tokens[-1]==markers.begin))
         try:
+            job.started = time.monotonic()
             worker.incoming.put_nowait(job)
             requests_seen += 1
         except queue.Full:
+            metrics.results.labels("queue_full").inc()
             raise HTTPException(429,"queue full")
         base = dict(id=("chatcmpl-" if chat else "cmpl-")+uuid.uuid4().hex,
                     model=name,created=int(time.time()))
@@ -130,6 +141,7 @@ def api(args,worker,job_type,encode,decode,markers=None):
             return info
 
         async def events():
+            recorded = False
             try:
                 while True:
                     try:
@@ -143,10 +155,21 @@ def api(args,worker,job_type,encode,decode,markers=None):
                     if reason=="error":
                         raise RuntimeError("inference failed, see worker log")
                     output.append(token)
-                    yield reason,reply.push(token,reason)
+                    delta = reply.push(token,reason)
+                    if reason:
+                        metrics.results.labels(reason).inc()
+                        metrics.duration.observe(time.monotonic()-entered)
+                        recorded = True
+                    yield reason,delta
                     if reason:
                         return
+            except Exception:
+                metrics.results.labels("error").inc()
+                recorded = True
+                raise
             finally:
+                if not recorded:
+                    metrics.results.labels("cancelled").inc()
                 job.cancel.set()
 
         if not body.get("stream"):
