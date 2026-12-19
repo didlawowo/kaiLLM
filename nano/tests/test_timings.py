@@ -180,3 +180,30 @@ class Timings(unittest.TestCase):
         a.mtp = 0
         a.pipeline_prefill = False
         self.assertEqual(size(),1)
+
+    def test_layer_reuse_is_per_step_and_shape(self):
+        import numpy as np
+        import json
+        from kaillm_nano.prefill_stats import Chunk
+        t = DecodeTimings(3)
+        modules = [SimpleNamespace(layer=i,cold_ids=cold,bytes_per_expert=100)
+                   for i,cold in [(3,[1]),(20,[])]]
+        for batch,width,row in [(1,1,[1,1,1]),(2,1,[2,2,0]),
+                                (1,3,[3,0,1]),(2,1,[1,1,2])]:
+            t.begin(batch,width)
+            t.route_sample = Chunk(0,0,0)
+            for module in modules:
+                host = SimpleNamespace(numpy=lambda:np.array([row]))
+                t.route_sample.copies.append(([module],host))
+            t.finish()
+        shapes = json.loads(json.dumps(t.report()))["by_shape"]
+        self.assertEqual(set(shapes),{"2x1","1x3"})
+        pair = shapes["2x1"]
+        self.assertEqual(pair["steps"],2)
+        self.assertEqual(pair["layers"]["3"],dict(routes=4,cold_routes=1.5,
+            unique_total=2.5,unique_hot=1.5,unique_cold=1,repeated_total=1.5,
+            repeated_hot=1,repeated_cold=.5,uva_payload_bytes=100))
+        self.assertEqual(pair["layers"]["20"]["unique_cold"],0)
+        self.assertEqual(pair["expert_totals"]["unique_total"],5)
+        self.assertEqual(pair["expert_totals"]["repeated_hot"],2.5)
+        self.assertEqual(shapes["1x3"]["layers"]["3"]["repeated_total"],1)

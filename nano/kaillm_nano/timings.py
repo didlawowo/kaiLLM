@@ -2,6 +2,7 @@
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from threading import Lock
+import numpy as np
 from .prefill_stats import Chunk, summary
 
 
@@ -9,6 +10,36 @@ CATEGORIES = ("step","attention","gdp","moe_hot","moe_cold_uva","lm_head","sampl
 
 
 PREFILL = ("stage0","stage1","handoff","gdp_recurrence","q8_linear","histogram")
+
+
+ROUTE_FIELDS = ("routes","cold_routes","unique_total","unique_hot","unique_cold",
+                "repeated_total","repeated_hot","repeated_cold","uva_payload_bytes")
+
+
+def decode_routes(sample):
+    """Reduce completed counter deltas on CPU before recycling pinned memory."""
+    result = {}
+    for modules,host in sample.copies:
+        for expert,row in zip(modules,host.numpy(),strict=True):
+            cold = row[expert.cold_ids]
+            unique = np.count_nonzero(row)
+            unique_cold = np.count_nonzero(cold)
+            repeated = np.count_nonzero(row>1)
+            repeated_cold = np.count_nonzero(cold>1)
+            result[str(expert.layer)] = (int(row.sum()),int(cold.sum()),unique,
+                unique-unique_cold,unique_cold,repeated,repeated-repeated_cold,
+                repeated_cold,unique_cold*expert.bytes_per_expert)
+    return result
+
+
+def route_means(group):
+    if not group[0][3]:
+        return {}
+    layers = {}
+    for layer in group[0][3]:
+        means = np.mean([r[3][layer] for r in group],axis=0).tolist()
+        layers[layer] = dict(zip(ROUTE_FIELDS,means,strict=True))
+    return layers
 
 
 class DecodeTimings:
@@ -135,11 +166,7 @@ class DecodeTimings:
                 if phase:
                     self.setup[phase] += 1
                 else:
-                    routes = {}
-                    if sample:
-                        layers = sample.result(ms)["layers"]
-                        routes = {k:sum(l[k] for l in layers.values())
-                                  for k in ("cold_routes","unique_cold","uva_payload_bytes")}
+                    routes = decode_routes(sample) if sample else {}
                     self.history.append((batch,ms,f"{batch}x{width}",routes))
             else:
                 self.prefill.append(chunk.result(ms))
@@ -157,9 +184,12 @@ class DecodeTimings:
         shapes = {}
         for shape in sorted({r[2] for r in rows}):
             group = [r for r in rows if r[2]==shape]
-            shapes[shape] = dict(steps=len(group),
+            layers = route_means(group)
+            totals = {k:sum(layer[k] for layer in layers.values()) for k in ROUTE_FIELDS} if layers else {}
+            shapes[shape] = dict(steps=len(group),layers=layers,expert_totals=totals,
                 mean_ms={k:sum(r[1][k] for r in group)/len(group) for k in CATEGORIES},
-                mean_per_step={k:sum(r[3][k] for r in group)/len(group) for k in group[0][3]})
+                mean_per_step={k:totals[k] for k in
+                               ("cold_routes","unique_cold","uva_payload_bytes") if k in totals})
         return dict(by_shape=shapes,excluded_steps=excluded,prefill=summary(chunks,self.prefill.maxlen,outstanding),
                     enabled=bool(self.window),window=self.window,steps=n,pending=pending,
                     mean_batch=sum(r[0] for r in rows)/n if n else None,

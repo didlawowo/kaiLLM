@@ -808,3 +808,27 @@ La limite de --chunk passe à 2048 par conversation. Tester 1024 puis
 2048 à une place avant de monter en concurrence. Le pic des temporaires
 GDP et MoE dépend du produit lot × morceau. Aucune réduction automatique
 en cas de dépassement de VRAM.
+
+### Diagnostic des experts au décodage après p11
+
+Avec `--profile-routes --timing-window 64`, relever les données après
+chaque essai à contexte égal. La fenêtre porte sur les 64 derniers pas
+de régime toutes formes confondues. Un essai plus long peut donc évincer
+entièrement la forme précédente.
+
+```bash
+curl -fsS "$NANO_URL/v1/timings" | jq '.by_shape["2x1"] | {steps,mean_ms,expert_totals,layers}'
+```
+
+Chaque couche donne des moyennes par pas. unique_total compte les experts
+distincts touchés sur le pas, repeated_total ceux utilisés par au moins
+deux positions. Les suffixes hot et cold distinguent les deux placements.
+Pour 2x1, repeated_total est exactement la taille de l'intersection des
+deux top-10, donc unique_total + repeated_total vaut 20 par couche.
+Pour 4x1, un expert utilisé quatre fois compte une seule fois dans
+repeated_total. Avec plusieurs positions par conversation, les répétitions
+peuvent aussi provenir d'une seule conversation. expert_totals additionne
+les moyennes des couches en gardant les identités d'experts propres à
+chaque couche. À 2x1 sur les 28 couches du tronc, routes doit valoir 560.
+Le volume UVA reste une estimation logique. Ces compteurs ne mesurent pas
+les transactions mémoire du noyau Marlin.
