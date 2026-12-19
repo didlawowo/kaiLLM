@@ -120,7 +120,7 @@ def marlin(args):
 def main():
     global torch
     p = argparse.ArgumentParser()
-    p.add_argument("test",choices=["attention","marlin"])
+    p.add_argument("test",choices=["attention","marlin","paged"])
     p.add_argument("--context",type=int,choices=[4096,32768,131072],default=4096)
     p.add_argument("--batch",type=int,choices=[1,4,6],default=4)
     p.add_argument("--steps",type=int,choices=range(1,101),default=10)
@@ -134,12 +134,16 @@ def main():
         result.update(gpu=torch.cuda.get_device_name(), sm=torch.cuda.get_device_capability(),
                       torch=torch.__version__,cuda=torch.version.cuda,
                       triton=importlib.metadata.version("triton"))
-        if args.test == "marlin":
+        if args.test in ("marlin","paged"):
             result["vllm"] = importlib.metadata.version("vllm")
         torch.manual_seed(42)
         torch.backends.cuda.matmul.allow_tf32 = False
         with torch.inference_mode():
-            result.update((attention if args.test == "attention" else marlin)(args))
+            if args.test == "paged":
+                from .integration import check
+                result.update(check(args))
+            else:
+                result.update((attention if args.test == "attention" else marlin)(args))
         torch.cuda.synchronize()
         result.update(ok=True, peak_bytes=torch.cuda.max_memory_allocated())
     except Exception:

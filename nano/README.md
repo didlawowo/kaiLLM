@@ -18,6 +18,7 @@ Dans un conteneur où une seule carte autorisée est visible, depuis /opt/kaillm
 
 ```bash
 python -m kaillm_nano.probe attention --context 4096 --batch 4
+python -m kaillm_nano.probe paged
 python -m kaillm_nano.probe marlin --batch 4
 python -m kaillm_nano.probe marlin --batch 4 --uva
 python -m kaillm_nano.probe attention --context 131072 --batch 4
@@ -25,7 +26,7 @@ python -m kaillm_nano.probe attention --context 131072 --batch 6
 ```
 
 Avec l'ENTRYPOINT du Dockerfile, fournir uniquement les arguments à partir de
-`attention` ou `marlin`. Aucune carte n'est choisie par le code.
+`attention`, `paged` ou `marlin`. Aucune carte n'est choisie par le code.
 Retour attendu pour chaque essai, dernière ligne JSON, code de sortie, SHA du fork,
 digest de la base et pilote. Garder la trace complète en cas d'échec.
 Si Marlin local échoue, traiter ce problème avant UVA.
@@ -57,3 +58,29 @@ au calcul dense sur les poids KV décompressés, pas à une mesure de qualité d
 Les tests ne couvrent pas encore le chargeur complet ML5, la réservation du cache hybride
 vLLM, GDP, le routeur, NCCL, les graphes, la MTP ni le service de conversations.
 Un succès sur cette image ne garantit donc pas que le modèle entier tient sur deux cartes.
+
+## Parcours paginé et contrôle des poids
+
+La sonde `paged` utilise SparseMQAMetadata de vLLM, avec deux requêtes,
+des pages physiques permutées, une zone sentinelle par page et trois appels
+successifs de 63, 2 et 1 tokens par requête. Elle compare la sortie à une
+attention causale dense sur les valeurs décompressées. Le stockage de cette
+sonde regroupe les 272 octets de KV et 256 octets de clé d'indexeur BF16 dans
+la même ligne. Son contenu est incompatible avec fp8_ds_mla. Le gestionnaire
+vLLM doit encore réserver ce format dédié sans créer un second indexeur.
+
+Pour contrôler les poids sans GPU, monter les deux morceaux GGUF en lecture seule
+et exécuter depuis nano avec un paquet gguf connaissant le type MXFP4.
+
+```bash
+python -m kaillm_nano.checkpoint "$GGUF_1" "$GGUF_2" --block 3 --expert 17
+python -m kaillm_nano.checkpoint "$GGUF_1" "$GGUF_2" --block 3 --expert 17 \
+  --official "$MISTRAL_INDEX" --sublayer 6
+```
+
+La sous-couche 6 correspond au E immédiatement après l'étoile à la position 5
+du motif M-M-M*E (indices à partir de zéro). Vérifier ce motif sur la révision
+montée. Le second appel exige l'index JSON et ses morceaux safetensors locaux.
+Il compare les octets des deux projections et des deux jeux d'échelles
+pour cet expert uniquement. Le premier vérifie les formes des 56 tenseurs,
+leur taille totale et imprime les empreintes des données converties.
