@@ -1,6 +1,7 @@
 """Small OpenAI-compatible text API for the Nano bench."""
 import asyncio
 import json
+import logging
 import queue
 import time
 import uuid
@@ -9,6 +10,25 @@ from fastapi.responses import Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST
 from .metrics import NanoMetrics
 from .chat import Markers, Reply, effort
+
+
+PING_SECONDS = 15.
+LOG = logging.getLogger("nano")
+
+
+class JobStream(StreamingResponse):
+    """Cover disconnects during the initial flush, before events() resumes."""
+    def __init__(self,content,job):
+        super().__init__(content,media_type="text/event-stream",
+                         headers={"Cache-Control":"no-cache, no-transform",
+                                  "X-Accel-Buffering":"no"})
+        self.job = job
+
+    async def __call__(self,scope,receive,send):
+        try:
+            await super().__call__(scope,receive,send)
+        finally:
+            self.job.cancel.set()
 
 
 def build(args):
@@ -143,6 +163,11 @@ def api(args,worker,job_type,encode,decode,markers=None):
         async def events():
             recorded = False
             try:
+                streaming = bool(body.get("stream"))
+                if streaming:
+                    # Force a body write even if the ASGI server buffers headers.
+                    yield None,None
+                    next_ping = time.monotonic()+PING_SECONDS
                 while True:
                     try:
                         token,reason = await asyncio.to_thread(job.events.get,True,.25)
@@ -151,6 +176,9 @@ def api(args,worker,job_type,encode,decode,markers=None):
                             raise RuntimeError("inference worker stopped")
                         if await request.is_disconnected():
                             return
+                        if streaming and not output and time.monotonic()>=next_ping:
+                            yield None,None
+                            next_ping = time.monotonic()+PING_SECONDS
                         continue
                     if reason=="error":
                         raise RuntimeError("inference failed, see worker log")
@@ -188,6 +216,9 @@ def api(args,worker,job_type,encode,decode,markers=None):
             first = True
             try:
                 async for reason,delta in events():
+                    if delta is None:
+                        yield ": ping\n\n"
+                        continue
                     if not reason and not delta:
                         continue
                     if chat and first:
@@ -197,9 +228,13 @@ def api(args,worker,job_type,encode,decode,markers=None):
                     yield frame(choices=[dict(index=0,finish_reason=reason,**choice)])
                 if (body.get("stream_options") or {}).get("include_usage"):
                     yield frame(choices=[],usage=usage())
-            except RuntimeError as exc:
-                yield "data: "+json.dumps({"error":{"message":str(exc)}})+"\n\n"
+            except Exception:
+                LOG.exception("Nano streaming generation failed")
+                error = dict(message="Nano inference failed",type="server_error",
+                             code="inference_error",param=None)
+                yield "event: error\ndata: "+json.dumps({"error":error})+"\n\n"
+                return
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(stream(),media_type="text/event-stream")
+        return JobStream(stream(),job)
     return app
