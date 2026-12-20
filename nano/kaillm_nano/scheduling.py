@@ -2,7 +2,18 @@
 from collections import defaultdict
 
 
-def prefill_groups(active, chunk):
+def prefill_groups(active, chunk, mixed_budget=0):
+    # Re-evaluate after decode and exact prefix hits. A finished request
+    # no longer needs protection. One rectangular batch bounds total work
+    # even with different prompt lengths and leaves no pending row behind.
+    if mixed_budget and any(j.output and not j.done for j in active):
+        pending = [j for j in active if not j.output and j.pos<len(j.prompt)]
+        if pending:
+            width = min(chunk,mixed_budget//len(pending),
+                        min(len(j.prompt)-j.pos for j in pending))
+            if width<1:
+                raise ValueError("mixed budget smaller than pending batch")
+            return [(width,pending)]
     groups = defaultdict(list)
     for job in active:
         left = len(job.prompt) - job.pos

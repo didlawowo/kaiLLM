@@ -62,6 +62,12 @@ def attention(args):
     def select_ids():
         return select(idx, weights, keys, table, req, pos, n)
     ids = select_ids()
+    def grouped_ids():
+        return select(idx,weights,keys,table,req,pos,n,query_width=width)
+    alt = grouped_ids() if width>=16 else ids
+    if width>=16:
+        assert not (alt>pos[:,None]).any().item()
+        assert torch.equal((alt>=0).sum(1),(pos+1).clamp_max(2048))
     q = torch.randn(rows,16,256,device=device,dtype=torch.bfloat16)
     def decode():
         return attend(q, cache, table, req, ids)
@@ -80,6 +86,9 @@ def attention(args):
         score = (all_keys @ idx[r].float().T).relu() @ weights[r]
         torch.testing.assert_close(score[valid], score.topk(len(valid)).values,
                                    rtol=2e-4, atol=2e-4)
+        selected = alt[r][alt[r]>=0].long()
+        torch.testing.assert_close(score[selected],score.topk(len(valid)).values,
+                                   rtol=2e-4,atol=2e-4)
         raw = cache[table[slot, valid // page].long(), valid % page].cpu().numpy()
         kv = torch.from_numpy(unpack(raw)).cuda()
         ref = (q[r].float() @ kv[:, :256].T / 16).softmax(-1) @ kv[:, 256:]
@@ -90,6 +99,8 @@ def attention(args):
     return dict(cache_bytes=cache.numel(),heads=q.shape[1],query_rows=rows, attention_ms=timed(decode, args.steps),
                 row_bytes=cache.stride(1), splits=splits(rows,ids.shape[1]),
                 max_abs=float((fast.float()-out.float()).abs().max()),
+                index_tiled_ms=timed(grouped_ids,args.steps) if width>=16 else None,
+                index_changed_rows=int((ids.sort().values!=alt.sort().values).any(1).sum()),
                 tiled_ms=timed(tiled,args.steps),index_ms=timed(select_ids, args.steps))
 
 

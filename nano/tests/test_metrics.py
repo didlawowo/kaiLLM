@@ -114,3 +114,4 @@ class Metrics(unittest.TestCase):
         self.assertEqual(data["ttft_ms"],1000)
         self.assertEqual(data["first_text_ms"],3000)
         self.assertEqual(data["p95_text_gap_ms"],500)
+        self.assertEqual(data["max_text_gap_ms"],500)

@@ -24,6 +24,10 @@ def parse(argv=None):
     p.add_argument("--mtp-gguf",type=Path)
     p.add_argument("--tiled-attention",action="store_true",
                    help="experimental 16-head sparse MQA with split KV for small batches")
+    p.add_argument("--mixed-prefill-tokens",type=int,default=0,
+                   help="total prompt tokens per iteration during decode (0 disables)")
+    p.add_argument("--tiled-indexer",action="store_true",
+                   help="share DSA keys across aligned prefill rows")
     p.add_argument("--chunk",type=int,default=64)
     p.add_argument("--pipeline-prefill",action="store_true",
                    help="overlap up to four full prompt chunks (MTP off)")
@@ -49,6 +53,8 @@ def parse(argv=None):
     a = p.parse_args(argv)
     if not 1<=a.graph_cache_size<=32:
         p.error("graph cache size must be in [1,32]")
+    if a.mixed_prefill_tokens and not a.places<=a.mixed_prefill_tokens<=2048:
+        p.error("mixed prefill budget must be zero or between places and 2048")
     if not 0<=a.prefill_join_ms<=1000:
         p.error("prefill join must be in [0,1000] ms")
     if a.pipeline_streams and (not a.pipeline_prefill or a.mtp):

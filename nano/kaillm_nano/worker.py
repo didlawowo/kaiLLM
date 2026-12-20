@@ -255,7 +255,7 @@ class Worker:
                 self.first_tokens([j for j in self.active if not j.output and j.pos==len(j.prompt)])
                 if decoding:
                     self.decode(decoding)
-                groups = prefill_groups(self.active,self.args.chunk)
+                groups = prefill_groups(self.active,self.args.chunk,self.args.mixed_prefill_tokens)
                 if groups and decoding:
                     self.counters["mixed_decode_steps"] += 1
                 for t,group in groups:

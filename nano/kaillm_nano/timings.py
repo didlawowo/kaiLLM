@@ -7,7 +7,7 @@ import numpy as np
 from .prefill_stats import Chunk, summary
 
 
-CATEGORIES = ("step","attention","kv_write","dsa_select","sparse_mqa","gdp","moe_hot","moe_cold_uva","lm_head","sampling","mtp_draft","mtp_verify","ffn_other")
+CATEGORIES = ("step","attention","kv_write","dsa_select","dsa_scores","dsa_topk","sparse_mqa","gdp","moe_hot","moe_cold_uva","lm_head","sampling","mtp_draft","mtp_verify","ffn_other")
 
 
 PREFILL = ("stage0","stage1","handoff","gdp_recurrence","q8_linear","histogram")

@@ -997,3 +997,75 @@ Les durées CUDA incluent les trous de soumission et les attentes du flux.
 La baisse de handoff seule ne démontre aucun gain de débit. Comparer le
 TTFT du dernier agent et les deux first_text_ms. Confirmer tout gain sans
 profilage avant de changer les valeurs par défaut.
+
+### Plafond de prefill pendant la génération
+
+Avec `--chunk 512 --mixed-prefill-tokens 256`, une itération qui comporte
+encore des décodeurs après échantillonnage traite au maximum 256 nouveaux
+jetons de prompt au total. Les prompts restants avancent de la même largeur,
+limitée par le plus court reste. Dès que les décodeurs ont terminé, le budget
+habituel par conversation revient. Zéro conserve le comportement précédent.
+C'est une borne en jetons, sans garantie de temps. Comparer un agent déjà
+en génération et un second qui arrive ensuite avec un long prompt. Relever
+mixed_decode_steps, p95_text_gap_ms du premier et first_text_ms du second.
+Une paire de prompts simultanés qui terminent ensemble ne teste pas ce cas.
+
+### Indexeur DSA expérimental
+
+`--tiled-indexer` mutualise la lecture des clés BF16 pour 16 positions
+d'une même conversation, sur des largeurs multiples de 16. Le décodage
+ordinaire conserve le noyau précédent. Le top-k reste inchangé. Comparer
+dsa_scores et dsa_topk (inclus dans dsa_select). Tester d'abord
+`python -m kaillm_nano.probe attention --context 32768 --batch 2 --width 512 --steps 5`.
+Comparer index_ms, index_tiled_ms et index_changed_rows. Ce dernier compte
+les lignes dont l'ensemble sélectionné diffère même après tri des indices.
+Contrôler les réponses greedy car l'ordre des réductions BF16 × BF16 avec
+accumulation FP32 peut modifier le classement de scores voisins.
+
+### Rejeu hors ligne à jetons imposés
+
+Dans un Job avec deux GPU libres, charger une fois la cible et utiliser
+deux places isolées. Les passes A et B sont séquentielles, en eager, avec
+le même placement GPU. Ne pas lancer à côté d'un serveur chargé.
+Fournir le tableau JSON des IDs exacts du prompt après template. Exemple
+avec les options GGUF et tokenizer du serveur dans le tableau Bash model.
+
+```bash
+python -m kaillm_nano.teacher "${model[@]}" --ctx 32768 --places 4 \
+  --linears q8_0 --placement /bench/fit.json --placement-phase all \
+  --prompt-ids /bench/q1.json --steps 500 --no-thinking \
+  --chunk 512 --variant chunk --candidate-chunk 1024
+```
+
+Utiliser --variant same pour le contrôle, ou --variant attention ou
+--variant indexer sans --candidate-chunk pour inverser une seule option.
+Par défaut les deux chemins consomment les choix greedy du premier.
+--force-ids accepte une liste JSON de jetons de continuation à imposer
+jusqu'à EOS ou la limite demandée. --no-thinking reproduit le blocage des
+deux marqueurs et suppose un prompt déjà correctement encodé. first_change
+indique le premier désaccord de top-1 (offset de sortie à partir de zéro),
+les marges top-1/top-2 et les logits des deux gagnants dans chaque passe.
+--trace écrit un nouveau JSONL par position dans un fichier inexistant.
+Ce diagnostic ne teste ni les graphes CUDA ni l'ordonnancement concurrent.
+
+### p15 · Essais sur la base de p13 B
+
+Garder --tiled-attention, --chunk 512, --mtp 0, --places 4, le placement
+en phase all et les mêmes entrées. L'indexeur tuilé est indépendant du
+noyau d'attention. Les deux options de p15 sont inactives par défaut.
+Le module teacher se lance en processus séparé, jamais au démarrage.
+
+- Sur une carte, exécuter la sonde attention à --batch 2, d'abord avec
+  --context 4096 --width 64 (masquage et pages), puis avec --context 32768
+  --width 512 (coût du prefill). Comparer les ensembles d'indices et les
+  temps d'indexation sur les mêmes données.
+- Sur deux cartes, mesurer 1 × 16k, 2 × 16k, 1 × 32k puis 2 × 32k à
+  chaud avec et sans --tiled-indexer. Garder les réglages p14 inchangés.
+  Relever trial_profile.prefill par taille de lot, notamment dsa_scores,
+  dsa_topk, dsa_select, sparse_mqa et moe_cold_uva. Les deux premiers
+  temps sont inclus dans dsa_select. Comparer les empreintes des réponses.
+- Isoler ensuite --mixed-prefill-tokens 256. Attendre le premier texte
+  d'une génération longue avant de soumettre un second prompt de 16k.
+  Mesurer aussi la plus longue interruption de la première génération,
+  (max_text_gap_ms), car le p95 peut masquer quelques pauses longues. Relever les différences
+  de mixed_decode_steps sur /health et le délai du second agent.

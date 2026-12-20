@@ -25,7 +25,7 @@ def views(rows):
     return rows[..., :272], rows[..., 272:].view(torch.bfloat16)
 
 
-def forward(rows, table, slots, requests, positions, q, k, v, iq, ik, weights, context, *, tiled=False, timings=None):
+def forward(rows, table, slots, requests, positions, q, k, v, iq, ik, weights, context, *, tiled=False, timings=None, query_width=1):
     """Attention for projected tensors. All writes precede causal selection.
     Caller supplies normalized indexer keys, scaled weights and unique live slots.
     """
@@ -49,7 +49,8 @@ def forward(rows, table, slots, requests, positions, q, k, v, iq, ik, weights, c
             cols = torch.arange(context, dtype=torch.int32, device=q.device)[None, :]
             ids = torch.where(cols <= positions[:, None], cols, -1).contiguous()
         else:
-            ids = select(iq,weights,index,table,requests,positions,context)
+            ids = select(iq,weights,index,table,requests,positions,context,
+                         query_width=query_width,timings=timings)
     with span("sparse_mqa"):
         return attend(q,kv,table,requests,ids,tiled=tiled), ids
 

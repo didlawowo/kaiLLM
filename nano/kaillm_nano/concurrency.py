@@ -48,6 +48,7 @@ def stream(req,timeout,barrier):
     return dict(prompt=usage["prompt_tokens"],generated=count,finish=finish,
                 first_text_ms=1000*(text_times[0]-started) if text_times else None,
                 p95_text_gap_ms=gaps[math.ceil(.95*len(gaps))-1] if gaps else None,
+                max_text_gap_ms=gaps[-1] if gaps else None,
                 ttft_ms=1000*(first-started),text_sha256=digest.hexdigest(),
                 decode_tps=(count-1)/(end-first) if end>first else None,
                 first=first,end=end)
