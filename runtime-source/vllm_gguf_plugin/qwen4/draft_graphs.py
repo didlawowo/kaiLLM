@@ -93,6 +93,6 @@ def module_has_host_experts(model) -> bool:
     for name, param in model.named_parameters():
         if getattr(param, "_kaillm_cpu_offload", False):
             return True
-        if name.endswith(("w13_qweight", "w2_qweight")) and param.device.type == "cpu":
+        if name.endswith(("w13_qweight", "w3_qweight", "w2_qweight")) and param.device.type == "cpu":
             return True
     return False

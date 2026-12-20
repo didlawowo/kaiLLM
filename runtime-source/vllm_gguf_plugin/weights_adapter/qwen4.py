@@ -44,6 +44,53 @@ from .qwen35 import qwen35_v_head_permutations
 
 logger = init_logger(__name__)
 
+
+def _mixed_expert_gate_up_layers(
+    tensor_meta: dict[str, dict], num_hidden_layers: int
+) -> list[int]:
+    """Decoder layers whose GGUF gate and up experts use different quant types."""
+    layers = []
+    for layer in range(num_hidden_layers):
+        gate = tensor_meta.get(f"blk.{layer}.ffn_gate_exps.weight")
+        up = tensor_meta.get(f"blk.{layer}.ffn_up_exps.weight")
+        if gate is not None and up is not None and gate["tensor_type"] != up["tensor_type"]:
+            layers.append(layer)
+    return layers
+
+
+def _split_mixed_gate_up_experts(decoder_layers, layer_ids: list[int]) -> None:
+    """Give each listed decoder layer separate gate and up GGUF expert storage.
+
+    Layers whose gate and up experts share a quant type keep the fused w13.
+    """
+    from ..quantization.fused_moe import enable_mixed_gguf_gate_up
+
+    split = []
+    for layer_idx in layer_ids:
+        layer = decoder_layers[layer_idx] if layer_idx < len(decoder_layers) else None
+        routed = (
+            next((m for m in layer.modules() if "w13_qweight" in m._parameters), None)
+            if layer is not None
+            else None
+        )
+        if routed is None:
+            print(
+                f"kaiLLM qwen4: layer {layer_idx} mixes GGUF gate/up expert quant types "
+                "but has no GGUF routed experts to split",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+        enable_mixed_gguf_gate_up(routed)
+        split.append(layer_idx)
+    if split:
+        print(
+            f"kaiLLM qwen4: split GGUF gate/up expert storage for mixed-quant layers {split}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 _QSA_LAYER_TYPES = frozenset(("indexed_attention", "qwen_sparse_attention", "full_attention"))
 
 # All 13 GemmaRMSNorm weight classes in Qwen4-Exp (llama.cpp adds +1.0 on export).
@@ -502,6 +549,11 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                     f"{getattr(text_config, key)!r} vs {config_dict[key]!r}"
                 )
         text_config.tie_word_embeddings = config_dict["tie_word_embeddings"]
+        self._mixed_gate_up_layers = (
+            _mixed_expert_gate_up_layers(tensor_meta, text_config.num_hidden_layers)
+            if not self.is_mtp
+            else []
+        )
 
         # Attach zero-VRAM host-mmap Engram descriptor & GGUF PLE hash buffers BEFORE initialize_model.
         if engram_info is not None and not self.is_mtp:
@@ -764,6 +816,11 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
         self._quantized_qkv_layers: set[str] = set()
         self._deferred_input_gathers: dict[str, torch.nn.Module] = {}
 
+        _split_mixed_gate_up_experts(
+            getattr(getattr(text_model, "model", None), "layers", ()),
+            getattr(self, "_mixed_gate_up_layers", []),
+        )
+
         # Share one QSA topk_indices_buffer across QSA layers (saves 9 x 134 MiB = 1.21 GiB VRAM).
         shared_topk = None
         for layer in getattr(getattr(text_model, "model", None), "layers", ()):
@@ -883,10 +940,11 @@ class Qwen4GGUFAdapter(BaseGGUFWeightsAdapter):
                 used += lbytes
                 kept_vram += 1
             else:
-                routed.w13_qweight._kaillm_cpu_offload = True
-                routed.w2_qweight._kaillm_cpu_offload = True
-                routed.w13_qweight._kaillm_cpu_pin = pin_experts
-                routed.w2_qweight._kaillm_cpu_pin = pin_experts
+                for name in ("w13_qweight", "w2_qweight", "w3_qweight"):
+                    param = getattr(routed, name, None)
+                    if param is not None:
+                        param._kaillm_cpu_offload = True
+                        param._kaillm_cpu_pin = pin_experts
                 offloaded_layers.append(idx)
         self._cpu_expert_offload_active = bool(offloaded_layers)
         if offloaded_layers:

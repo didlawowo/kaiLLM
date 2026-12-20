@@ -11,6 +11,7 @@ from openai.types.chat.chat_completion_audio import (
 )
 from openai.types.chat.chat_completion_message import Annotation as OpenAIAnnotation
 from pydantic import (
+    BeforeValidator,
     Field,
     PrivateAttr,
     SerializeAsAny,
@@ -65,6 +66,35 @@ logger = init_logger(__name__)
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
+_VALID_REASONING_EFFORT_STRINGS = frozenset(
+    ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+)
+
+
+def _validate_reasoning_effort(value: Any) -> int | str | None:
+    """Accept numeric reasoning effort in [1, 100] without string rewriting, or OpenAI effort labels."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("reasoning_effort must be an integer in [1, 100] or an effort string, not bool")
+    if isinstance(value, int):
+        if not (1 <= value <= 100):
+            raise ValueError(f"Numeric reasoning_effort must be in [1, 100], got {value}")
+        return value
+    if isinstance(value, str):
+        if value not in _VALID_REASONING_EFFORT_STRINGS:
+            raise ValueError(
+                f"Invalid reasoning_effort {value!r}; expected integer in [1, 100] or one of "
+                f"{sorted(_VALID_REASONING_EFFORT_STRINGS)}"
+            )
+        return value
+    raise ValueError(f"Invalid reasoning_effort type: {type(value).__name__}")
+
+
+ReasoningEffortParam = Annotated[
+    int | Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None,
+    BeforeValidator(_validate_reasoning_effort),
+]
 
 
 class ChatMessage(OpenAIBaseModel):
@@ -256,17 +286,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
         | ChatCompletionNamedToolChoiceParam
         | None
     ) = "none"
-    reasoning_effort: (
-        Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None
-    ) = Field(
+    reasoning_effort: ReasoningEffortParam = Field(
         default=None,
         description=(
             "Constrains effort on reasoning for reasoning models. "
-            "Currently supported values are none, minimal, low, medium, "
-            "high, xhigh, and max. Reducing reasoning effort can result in "
-            "faster responses and fewer tokens used on reasoning in a response. "
-            "Note that 'max' is specific to the DeepSeek V4 series and is not "
-            "part of the standard OpenAI API specification."
+            "Supports string levels (none, minimal, low, medium, high, xhigh, max) "
+            "as well as DeepSeek-V4.1 numeric integer effort budgets in [1, 100] "
+            "(e.g. 50 or 75), passed through verbatim without string rewriting."
         ),
     )
     thinking_token_budget: ThinkingTokenBudget = None
@@ -643,15 +669,27 @@ class ChatCompletionRequest(OpenAIBaseModel):
             add_generation_prompt=self.add_generation_prompt,
             continue_final_message=self.continue_final_message,
             documents=self.documents,
-            reasoning_effort=self.reasoning_effort,
         )
+
+        # Preserve numeric reasoning_effort (e.g. 50 or 75 for DeepSeek-V4.1) verbatim without
+        # rewriting to strings, and never overwrite an explicit chat_template_kwargs["reasoning_effort"]
+        # when top-level reasoning_effort is omitted (None).
+        user_kwargs = self.chat_template_kwargs or {}
+        if self.reasoning_effort is not None:
+            extra_kwargs["reasoning_effort"] = self.reasoning_effort
+        elif "reasoning_effort" not in user_kwargs:
+            extra_kwargs["reasoning_effort"] = None
 
         # When reasoning is requested, activate thinking for models whose
         # chat templates require explicit opt-in (e.g., Gemma4 defaults
         # enable_thinking to false). For templates that don't declare the
         # variable, resolve_chat_template_kwargs filters it out harmlessly.
-        user_kwargs = self.chat_template_kwargs or {}
-        if self.reasoning_effort is not None and "enable_thinking" not in user_kwargs:
+        if (
+            self.reasoning_effort is not None
+            and "enable_thinking" not in user_kwargs
+            and "thinking" not in user_kwargs
+            and "thinking_mode" not in user_kwargs
+        ):
             extra_kwargs["enable_thinking"] = self.reasoning_effort != "none"
 
         return ChatParams(

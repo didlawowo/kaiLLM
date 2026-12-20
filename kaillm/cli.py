@@ -143,6 +143,54 @@ def _find_qwen4_mmproj(model_path: Path, hidden_size: int | None = None) -> Path
     return None
 
 
+def _gguf_token_embd_bytes(path: Path) -> int:
+    """Return raw byte size of `token_embd.weight` from GGUF header (0 if absent)."""
+    try:
+        with open(path, "rb", buffering=1 << 18) as stream:
+            if stream.read(4) != b"GGUF" or struct.unpack("<I", stream.read(4))[0] not in (2, 3):
+                return 0
+            ntensors, nkv = struct.unpack("<QQ", stream.read(16))
+
+            def read_u64():
+                return struct.unpack("<Q", stream.read(8))[0]
+
+            for _ in range(nkv):
+                stream.seek(read_u64(), 1)
+                kind = struct.unpack("<I", stream.read(4))[0]
+                if kind == 8:
+                    stream.seek(read_u64(), 1)
+                elif kind == 9:
+                    item, length = struct.unpack("<IQ", stream.read(12))
+                    if item == 8:
+                        for _ in range(length):
+                            stream.seek(read_u64(), 1)
+                    elif item in _GGUF_SCALARS:
+                        stream.seek(length * struct.calcsize("<" + _GGUF_SCALARS[item]), 1)
+                    else:
+                        return 0
+                elif kind in _GGUF_SCALARS:
+                    stream.seek(struct.calcsize("<" + _GGUF_SCALARS[kind]), 1)
+                else:
+                    return 0
+            for _ in range(ntensors):
+                name = stream.read(read_u64()).decode("utf-8", "replace")
+                ndims = struct.unpack("<I", stream.read(4))[0]
+                dims = struct.unpack(f"<{ndims}Q", stream.read(8 * ndims))
+                qtype_id, _rel = struct.unpack("<IQ", stream.read(12))
+                if name == "token_embd.weight":
+                    # BF16=30, F16=1 -> 2 bytes/elem; F32=0 -> 4 bytes/elem
+                    elem_bytes = 2 if qtype_id in (1, 30) else (4 if qtype_id == 0 else 0)
+                    if elem_bytes:
+                        n = 1
+                        for d in dims:
+                            n *= int(d)
+                        return n * elem_bytes
+                    return 0
+    except (OSError, struct.error, ValueError):
+        return 0
+    return 0
+
+
 def _gguf_vram_weight_bytes(
     model_path: Path,
     arch: str | None,
@@ -154,9 +202,13 @@ def _gguf_vram_weight_bytes(
     for shard in _gguf_shards(model_path):
         if not shard.is_file():
             continue
-        if arch == "qwen4exp" and _is_host_engram_only_shard(shard):
+        if arch in ("qwen4exp", "deepseek41") and _is_host_engram_only_shard(shard):
             continue
-        total += shard.stat().st_size
+        shard_bytes = shard.stat().st_size
+        if arch == "deepseek41":
+            # DeepSeek-V4.1 pins original BF16 token_embd.weight on CPU (excluded from GPU VRAM).
+            shard_bytes = max(0, shard_bytes - _gguf_token_embd_bytes(shard))
+        total += shard_bytes
     if arch == "qwen4exp" and not language_model_only:
         mmproj = _find_qwen4_mmproj(model_path, hidden_size=hidden_size)
         if mmproj is not None and mmproj.is_file():
@@ -289,6 +341,24 @@ def _estimate_kv_bytes(path: Path, max_model_len: int, *, has_dspark: bool = Fal
         hkv = _first_int(md, "nanbeige.attention.head_count_kv", 8)
         hd = _first_int(md, "nanbeige.attention.key_length", 128)
         per_token = int(n_layers * 2 * hkv * hd * 2 * 1.05)
+    elif arch == "deepseek41":
+        # CSA2 shared compressed KV cache: only kv_source_layers allocate long-context compressed
+        # KV + indexer K rows (`(head_dim + index_head_dim) * 2` bytes / ratio); raw sliding window
+        # is bounded by `window_size` tokens.
+        hd = _first_int(md, "deepseek41.attention.key_length", 512)
+        idx_hd = _first_int(md, "deepseek41.attention.indexer.key_length", 128)
+        kv_srcs = md.get("deepseek41.attention.kv_source_layers")
+        ratios = md.get("deepseek41.attention.compress_ratios")
+        if isinstance(kv_srcs, list) and kv_srcs and isinstance(ratios, list):
+            comp_bytes_per_tok = sum(
+                (hd + idx_hd) * 2.0 / max(int(ratios[int(il)]), 1)
+                for il in kv_srcs
+                if 0 <= int(il) < len(ratios)
+            )
+        else:
+            comp_bytes_per_tok = 4 * (hd + idx_hd) * 2.0 / 2.0
+        per_token = max(1, int(comp_bytes_per_tok * 1.25))
+        fixed = max(fixed, 512 * _MIB)
     else:
         n_layers = _first_int(md, f"{arch}.block_count", 0)
         hkv = _first_int(md, f"{arch}.attention.head_count_kv", 0)
@@ -724,6 +794,8 @@ def prepare_serve(args, forwarded):
     environment.setdefault("OMP_NUM_THREADS", "8")
     if ple is not None:
         environment["KAILLM_QWEN4_PLE"] = ple
+        if Path(model).is_file() and _read_gguf_kv_header(Path(model)).get("general.architecture") == "deepseek41":
+            environment["KAILLM_DEEPSEEK41_ENGRAM"] = ple
     assets = root / "runtime-native-cache/native-assets.json"
     if assets.is_file():
         environment["KAILLM_NATIVE_ASSETS"] = str(assets)

@@ -160,6 +160,7 @@ def _materialize_gguf_moe_param(
     param: Parameter | UninitializedParameter,
     loaded_weight: torch.Tensor,
     shard_id: str,
+    fuse_gate_up: bool = True,
 ) -> None:
     is_uninitialized = isinstance(param, UninitializedParameter)
     if not is_uninitialized and param.data.numel() != 0:
@@ -177,7 +178,7 @@ def _materialize_gguf_moe_param(
         return
 
     shard_dim += 1
-    if shard_id in {"w1", "w3"}:
+    if fuse_gate_up and shard_id in {"w1", "w3"}:
         final_shape[1] *= 2
     final_shape[shard_dim] = (
         final_shape[shard_dim] // layer.moe_config.moe_parallel_config.tp_size
@@ -203,6 +204,33 @@ def _materialize_gguf_moe_param(
         )
 
 
+def _check_gguf_fused_gate_up_width(
+    param: Parameter | UninitializedParameter,
+    loaded_weight: torch.Tensor,
+    weight_name: str,
+    shard_id: str,
+) -> None:
+    """Refuse a gate or up shard whose packed row width differs from fused w13.
+
+    Fused w13 storage takes its byte width from the first gate/up shard loaded.
+    A shard of another quant type would otherwise be cut or fail to fit, so
+    such layers must be split with ``enable_mixed_gguf_gate_up`` first.
+    """
+    if shard_id not in ("w1", "w3") or loaded_weight.ndim < 2:
+        return
+    data = param.data
+    if data.ndim != 3 or data.dtype != loaded_weight.dtype:
+        return
+    if data.shape[-1] != loaded_weight.shape[-1]:
+        raise ValueError(
+            f"GGUF expert {shard_id} tensor {weight_name} packs "
+            f"{loaded_weight.shape[-1]} bytes per row but its fused gate/up "
+            f"storage packs {data.shape[-1]}: gate and up use different "
+            "quant types, so this layer needs split gate/up storage "
+            "(enable_mixed_gguf_gate_up) before loading"
+        )
+
+
 def _gguf_moe_weight_loader(
     layer: RoutedExperts,
     base_weight_loader,
@@ -214,6 +242,7 @@ def _gguf_moe_weight_loader(
     return_success: bool = False,
 ) -> bool | None:
     _materialize_gguf_moe_param(layer, param, loaded_weight, shard_id)
+    _check_gguf_fused_gate_up_width(param, loaded_weight, weight_name, shard_id)
     return base_weight_loader(
         param,
         loaded_weight,
@@ -222,6 +251,36 @@ def _gguf_moe_weight_loader(
         expert_id=expert_id,
         return_success=return_success,
     )
+
+
+def _gguf_mixed_gate_up_weight_loader(
+    layer: RoutedExperts,
+    param: Parameter | UninitializedParameter,
+    loaded_weight: torch.Tensor,
+    weight_name: str,
+    shard_id: str,
+    expert_id: int,
+    return_success: bool = False,
+) -> bool | None:
+    del weight_name
+    if shard_id == "w3":
+        param = layer.w3_qweight
+    elif shard_id != "w1":
+        raise ValueError(f"Expected a gate or up expert tensor, got {shard_id}")
+    local_id = layer._map_global_expert_id_to_local_expert_id(expert_id)
+    if local_id == -1:
+        return False if return_success else None
+    if loaded_weight.dtype != torch.uint8 or loaded_weight.ndim != 2:
+        raise ValueError("Mixed GGUF expert weights must use packed 2D byte storage")
+    _materialize_gguf_moe_param(layer, param, loaded_weight, shard_id, fuse_gate_up=False)
+    target = param.data[local_id]
+    if target.shape != loaded_weight.shape:
+        raise ValueError(
+            f"Mixed GGUF expert {expert_id} {shard_id} shape {loaded_weight.shape} "
+            f"does not match its packed storage {target.shape}"
+        )
+    target.copy_(loaded_weight)
+    return True if return_success else None
 
 
 def _gguf_moe_weight_type_loader(

@@ -25,6 +25,7 @@ from .. import ops
 from .params import (
     GGUFUninitializedWeightParameter,
     GGUFUninitializedWeightTypeParameter,
+    _gguf_mixed_gate_up_weight_loader,
     _gguf_moe_weight_loader,
     _gguf_moe_weight_type_loader,
 )
@@ -40,8 +41,20 @@ def _fused_moe_gguf(
     qweight_type: int,
     qweight_type2: int,
     activation: str,
+    w3: torch.Tensor | None = None,
+    qweight_type3: int = -1,
 ) -> torch.Tensor:
+    """Routed GGUF MoE: ``w2(act(w13(x)))`` weighted by ``topk_weights``.
+
+    Same-type layers pass the fused ``w13`` (gate rows then up rows) in ``w1``
+    and no ``w3``. When ``ffn_gate_exps`` and ``ffn_up_exps`` use different
+    GGUF quant types, ``w1`` holds only the gate rows (``qweight_type``) and
+    ``w3`` the up rows (``qweight_type3``): each runs its own quant-type kernel
+    and the outputs are concatenated into the ``[gate, up]`` layout that the
+    fused ``w13`` produces, so the activation and ``w2`` stages are shared.
+    """
     activation_enum = MoEActivation.from_str(activation)
+    split_gate_up = w3 is not None
 
     def act(inp: torch.Tensor):
         d = inp.shape[-1] // 2
@@ -58,6 +71,7 @@ def _fused_moe_gguf(
         w1.is_cuda
         and w1.dtype == torch.uint8
         and w2.dtype == torch.uint8
+        and (not split_gate_up or w3.dtype == torch.uint8)
         and x.dtype in (torch.bfloat16, torch.float16)
         and os.environ.get("KAILLM_GGUF_MOE_CUDA", "1") != "0"
     ):
@@ -72,13 +86,18 @@ def _fused_moe_gguf(
         )
         k1 = x.shape[-1]
         n1 = w1.shape[1]
-        k2 = n1 // 2
+        # Fused w13 stacks gate and up rows (n1 == 2 * I); split w1 is gate only.
+        k2 = n1 if split_gate_up else n1 // 2
         if (
             iq_device_ok
             and _iq_cuda.can_run_gguf_moe_cuda(qweight_type, k1)
             and _iq_cuda.can_run_gguf_moe_cuda(qweight_type2, k2)
+            and (
+                not split_gate_up
+                or _iq_cuda.can_run_gguf_moe_cuda(qweight_type3, k1)
+            )
         ):
-            if activation_enum == MoEActivation.SILU:
+            if activation_enum == MoEActivation.SILU and not split_gate_up:
                 fused_out = _iq_cuda.run_iq_moe_pair_fused(
                     x, w1, w2, topk_ids, topk_weights,
                     qweight_type, qweight_type2, k2, w2.shape[1],
@@ -89,6 +108,11 @@ def _fused_moe_gguf(
             num_tokens, _ = x.shape
             top_k = topk_ids.shape[1]
             out = _iq_cuda.run_iq_moe_cuda(x, w1, topk_ids, qweight_type, n1, k1, True).to(x.dtype)
+            if split_gate_up:
+                up = _iq_cuda.run_iq_moe_cuda(
+                    x, w3, topk_ids, qweight_type3, w3.shape[1], k1, True
+                ).to(x.dtype)
+                out = torch.cat((out, up), dim=-1)
             out = act(out)
             out = _iq_cuda.run_iq_moe_cuda(out, w2, topk_ids, qweight_type2, w2.shape[1], k2, False).to(x.dtype)
             out = out.reshape(num_tokens, top_k, w2.shape[1]).mul_(
@@ -99,6 +123,7 @@ def _fused_moe_gguf(
     if (
         qweight_type2 in MMQ_QUANT_TYPES
         and qweight_type in MMQ_QUANT_TYPES
+        and (not split_gate_up or qweight_type3 in MMQ_QUANT_TYPES)
         and x.shape[0] > 64
     ):
         num_tokens, _ = x.shape
@@ -120,6 +145,17 @@ def _fused_moe_gguf(
             top_k,
             num_tokens,
         )
+        if split_gate_up:
+            block_size3 = ops.ggml_moe_get_block_size(qweight_type3)
+            align3 = (
+                (sorted_token_ids, expert_ids, num_tokens_post_padded)
+                if block_size3 == block_size
+                else moe_align_block_size(topk_ids, block_size3, E)
+            )
+            up = ops.ggml_moe_a8(
+                x, w3, *align3, qweight_type3, w3.shape[1], top_k, num_tokens
+            )
+            out = torch.cat((out, up), dim=-1)
         out = act(out)
         out = ops.ggml_moe_a8(
             out,
@@ -136,12 +172,21 @@ def _fused_moe_gguf(
             topk_weights.view(num_tokens, top_k, 1)
         )
         ops.moe_sum(out, out_hidden_states)
-    elif qweight_type2 in MMVQ_QUANT_TYPES and qweight_type in MMVQ_QUANT_TYPES:
+    elif (
+        qweight_type2 in MMVQ_QUANT_TYPES
+        and qweight_type in MMVQ_QUANT_TYPES
+        and (not split_gate_up or qweight_type3 in MMVQ_QUANT_TYPES)
+    ):
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
 
         out = ops.ggml_moe_a8_vec(x, w1, topk_ids, top_k, qweight_type, N, num_tokens)
+        if split_gate_up:
+            up = ops.ggml_moe_a8_vec(
+                x, w3, topk_ids, top_k, qweight_type3, w3.shape[1], num_tokens
+            )
+            out = torch.cat((out, up), dim=-1)
         out = act(out)
 
         out = ops.ggml_moe_a8_vec(
@@ -164,6 +209,9 @@ def _fused_moe_gguf(
             current_hidden_state = None
             for ww, ii in zip(w, idx):
                 out = fused_mul_mat_gguf_op(inp, w1[ii], qweight_type)
+                if split_gate_up:
+                    up = fused_mul_mat_gguf_op(inp, w3[ii], qweight_type3)
+                    out = torch.cat((out, up), dim=-1)
                 out = act(out)
                 current_state = fused_mul_mat_gguf_op(out, w2[ii], qweight_type2).mul_(
                     ww
@@ -185,8 +233,11 @@ def _fused_moe_gguf_fake(
     qweight_type: int,
     qweight_type2: int,
     activation: str,
+    w3: torch.Tensor | None = None,
+    qweight_type3: int = -1,
 ) -> torch.Tensor:
     del w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, activation
+    del w3, qweight_type3
     return torch.empty_like(x)
 
 
@@ -199,6 +250,41 @@ try:
     fused_moe_gguf = torch.ops.vllm._fused_moe_gguf
 except AttributeError as error:
     raise error
+
+
+def enable_mixed_gguf_gate_up(layer: RoutedExperts) -> None:
+    """Store a layer's differently quantized gate and up experts separately.
+
+    Call before loading weights, only for layers whose ``ffn_gate_exps`` and
+    ``ffn_up_exps`` GGUF tensors use different quant types. ``w13_qweight``
+    then holds only the gate rows and the new ``w3_qweight`` the up rows, each
+    in its own packed byte width. Layers left alone keep the fused ``w13``.
+    """
+    if "w3_qweight" in layer._parameters:
+        return
+    if layer.moe_config.moe_parallel_config.tp_size != 1:
+        raise NotImplementedError(
+            "Mixed GGUF gate/up expert loading requires tensor parallel size one"
+        )
+    gate = layer.w13_qweight
+    gate.weight_loader = partial(_gguf_mixed_gate_up_weight_loader, layer)
+    up = GGUFUninitializedWeightParameter(requires_grad=False, device=gate.device)
+    up.tensor_shape = gate.tensor_shape
+    for attr in ("is_transposed", "_kaillm_cpu_offload", "_kaillm_cpu_pin"):
+        if hasattr(gate, attr):
+            setattr(up, attr, getattr(gate, attr))
+    layer.register_parameter("w3_qweight", up)
+
+
+def _split_gate_up_types(layer: RoutedExperts) -> tuple[int, int]:
+    shard_types = layer.w13_qweight_type.shard_weight_type
+    try:
+        return shard_types["w1"], shard_types["w3"]
+    except KeyError as error:
+        raise RuntimeError(
+            "Mixed GGUF gate/up experts need both gate and up quant types; "
+            f"loaded {sorted(shard_types)}"
+        ) from error
 
 
 class GGUFMoEMethod(FusedMoEMethodBase):
@@ -314,15 +400,30 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 layer, x, topk_weights, topk_ids, fused_moe_gguf_op
             )
 
+        w3 = layer._parameters.get("w3_qweight")
+        if w3 is None:
+            return fused_moe_gguf_op(
+                x,
+                layer.w13_qweight,
+                layer.w2_qweight,
+                topk_weights,
+                topk_ids,
+                layer.w13_qweight_type.weight_type,
+                layer.w2_qweight_type.weight_type,
+                layer.activation.value,
+            )
+        gate_type, up_type = _split_gate_up_types(layer)
         return fused_moe_gguf_op(
             x,
             layer.w13_qweight,
             layer.w2_qweight,
             topk_weights,
             topk_ids,
-            layer.w13_qweight_type.weight_type,
+            gate_type,
             layer.w2_qweight_type.weight_type,
             layer.activation.value,
+            w3,
+            up_type,
         )
 
 
@@ -407,7 +508,12 @@ def _apply_cpu_offloaded_gguf_moe(
     if x.shape[0] == 0:
         return torch.empty_like(x)
     dev = x.device
-    type13 = layer.w13_qweight_type.weight_type
+    w3_host = getattr(layer, "w3_qweight", None)
+    if w3_host is None:
+        type13 = layer.w13_qweight_type.weight_type
+        type3 = -1
+    else:
+        type13, type3 = _split_gate_up_types(layer)
     type2 = layer.w2_qweight_type.weight_type
     act_name = layer.activation.value
     flat_ids = topk_ids.reshape(-1)
@@ -422,8 +528,14 @@ def _apply_cpu_offloaded_gguf_moe(
     if u <= chunk_e:
         w13_sub = _stage_and_copy_experts(w13_host, unique_cpu, dev, "w13")
         w2_sub = _stage_and_copy_experts(w2_host, unique_cpu, dev, "w2")
+        if w3_host is None:
+            return fused_moe_gguf_op(
+                x, w13_sub, w2_sub, topk_weights, inv_2d, type13, type2, act_name
+            )
+        w3_sub = _stage_and_copy_experts(w3_host, unique_cpu, dev, "w3")
         return fused_moe_gguf_op(
-            x, w13_sub, w2_sub, topk_weights, inv_2d, type13, type2, act_name
+            x, w13_sub, w2_sub, topk_weights, inv_2d, type13, type2, act_name,
+            w3_sub, type3,
         )
 
     acc = torch.zeros_like(x, dtype=torch.float32)
@@ -441,8 +553,15 @@ def _apply_cpu_offloaded_gguf_moe(
         m_sub = in_chunk[tok_mask]
         w_sub = torch.where(m_sub, topk_weights[tok_mask], zeros_w[tok_mask])
         id_sub = torch.where(m_sub, inv_2d[tok_mask] - c0, zeros_id[tok_mask])
-        y_sub = fused_moe_gguf_op(
-            x[tok_mask], w13_c, w2_c, w_sub, id_sub, type13, type2, act_name
-        )
+        if w3_host is None:
+            y_sub = fused_moe_gguf_op(
+                x[tok_mask], w13_c, w2_c, w_sub, id_sub, type13, type2, act_name
+            )
+        else:
+            w3_c = _stage_and_copy_experts(w3_host, ids_c, dev, "w3")
+            y_sub = fused_moe_gguf_op(
+                x[tok_mask], w13_c, w2_c, w_sub, id_sub, type13, type2, act_name,
+                w3_c, type3,
+            )
         acc[tok_mask] += y_sub.float()
     return acc.to(x.dtype)

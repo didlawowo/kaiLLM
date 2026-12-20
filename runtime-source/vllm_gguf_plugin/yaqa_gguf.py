@@ -403,7 +403,11 @@ def check_itq_moe_components(descriptor, result):
         result["nvfp4"] = result["nvfp4"].reshape(-1)
         if result["nvfp4"].numel() != want:
             raise ValueError(f"itq-moe nvfp4 has {result['nvfp4'].numel()} bytes, {len(nv)} experts need {want}")
-    expected = {"su": (n,), "sv": (m,), "wscale": (E,)}
+    expected = {"wscale": (E,)}
+    su_shape = tuple(result["su"].shape)
+    sv_shape = tuple(result["sv"].shape)
+    expected["su"] = su_shape if su_shape in ((n,), (E, n)) else (n,)
+    expected["sv"] = sv_shape if sv_shape in ((m,), (E, m)) else (m,)
     for V in present:
         expected[f"table_v{V}"] = (1 << ITQ_TABLE_BITS[V], V)
     if "post_output_scale" in result:
@@ -470,7 +474,9 @@ def itq_moe_expert(descriptor, components, e):
     sub = {"codec": "itq", "version": 1, "shape": [m, n], "bps": bps, "V": V, "L": 16,
            "table_bits": ITQ_TABLE_BITS[V], "hash": "mul", "layout": "tile16-rowmajor-steps-lsb",
            "rotation_in": descriptor["rotation_in"], "rotation_out": descriptor["rotation_out"]}
-    comps = {"stream": stream, "su": components["su"], "sv": components["sv"],
+    su = components["su"]
+    sv = components["sv"]
+    comps = {"stream": stream, "su": su[e] if su.dim() == 2 else su, "sv": sv[e] if sv.dim() == 2 else sv,
              "wscale": components["wscale"].reshape(-1)[e:e + 1].to(torch.float32),
              "table": components[f"table_v{V}"]}
     if "post_output_scale" in components:

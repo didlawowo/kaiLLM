@@ -9,6 +9,7 @@ from .base import BaseGGUFWeightsAdapter
 def get_weights_adapter(config) -> BaseGGUFWeightsAdapter:
     """Return the adapter for *config*, falling back to the default."""
     from .default import GGUFWeightsAdapter
+    from .deepseek41 import Deepseek41GGUFAdapter
     from .gemma3 import Gemma3GGUFAdapter
     from .hy4 import Hy4GGUFAdapter
     from .inkling import InklingGGUFAdapter
@@ -17,7 +18,7 @@ def get_weights_adapter(config) -> BaseGGUFWeightsAdapter:
     from .qwen35 import Qwen35GGUFAdapter
     from .qwen4 import Qwen4GGUFAdapter
 
-    for cls in (Qwen4GGUFAdapter, Qwen35GGUFAdapter, Lfm3GGUFAdapter, NanbeigeGGUFAdapter, Hy4GGUFAdapter, InklingGGUFAdapter, Gemma3GGUFAdapter):
+    for cls in (Deepseek41GGUFAdapter, Qwen4GGUFAdapter, Qwen35GGUFAdapter, Lfm3GGUFAdapter, NanbeigeGGUFAdapter, Hy4GGUFAdapter, InklingGGUFAdapter, Gemma3GGUFAdapter):
         if cls.matches(config):
             return cls(config)
     return GGUFWeightsAdapter(config)
@@ -26,6 +27,7 @@ def get_weights_adapter(config) -> BaseGGUFWeightsAdapter:
 def __getattr__(name):
     modules = {
         "GGUFWeightsAdapter": ".default",
+        "Deepseek41GGUFAdapter": ".deepseek41",
         "Gemma3GGUFAdapter": ".gemma3",
         "NanbeigeGGUFAdapter": ".nanbeige",
         "Qwen35GGUFAdapter": ".qwen35",
@@ -43,6 +45,7 @@ def __getattr__(name):
 
 __all__ = [
     "BaseGGUFWeightsAdapter",
+    "Deepseek41GGUFAdapter",
     "DiffusionGGUFAdapter",
     "Flux2KleinDiffusionGGUFAdapter",
     "GGUFWeightsAdapter",

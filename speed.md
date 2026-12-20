@@ -4,7 +4,7 @@ Prefill and decode are aggregate tokens/s across the batch. Historical compariso
 
 [Prose source (Moby-Dick)](https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-The-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt) · [Code source (CPython)](https://raw.githubusercontent.com/python/cpython/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Lib/ast.py) · [Benchmark code](benchmarks/long_context/) · [Checkpoints](#checkpoint-files) · [Timing data](benchmarks/long_context/results.jsonl) · [Availability](#availability)
 
-[1 × GTX 1660 SUPER](#gpu-1660s-1) · [1 × RTX 2060](#gpu-2060-1) · [1 × RTX 3050](#gpu-3050-1) · [1 × RTX 3060](#gpu-3060-1) · [1 × RTX 3080](#gpu-3080-1) · [1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [1 × DGX Spark](#gpu-dgx-spark-1)
+[1 × GTX 1660 SUPER](#gpu-1660s-1) · [1 × RTX 2060](#gpu-2060-1) · [1 × RTX 3050](#gpu-3050-1) · [1 × RTX 3060](#gpu-3060-1) · [1 × RTX 3080](#gpu-3080-1) · [1 × RTX 3090](#gpu-3090-1) · [4 × RTX 3090](#gpu-3090-4) · [1 × RTX 5070 Ti](#gpu-5070-ti-1) · [1 × RTX 5080](#gpu-5080-1) · [4 × RTX 5080](#gpu-5080-4) · [1 × RTX 5090](#gpu-5090-1) · [2 × RTX 5090](#gpu-5090-2) · [1 × RTX PRO 6000](#gpu-pro-6000-1) · [4 × RTX PRO 6000](#gpu-pro-6000-4) · [1 × DGX Spark](#gpu-dgx-spark-1)
 
 Red marks a kaiLLM rate when llama.cpp was more than 10% faster on the matched workload (**not optimized**). A dash indicates a missing measurement. † marks output that differed from a plain run on the same engine with the same sampler.
 
@@ -1713,6 +1713,27 @@ Measured end-to-end over HTTP on 1× RTX PRO 6000 Blackwell (`sm_120`, `max_mode
 ⁶ Forced-length `/v1/completions` (`ignore_eos=True`) drives `mtp_mean_len=4.0` identically across exact and `--plan balanced` runs (measuring steady-state step throughput at 8k and 64k lengths); the realistic `/v1/chat/completions` table below confirms even larger end-to-end gains at natural reasoning acceptance (`mtp_mean_len=2.24–2.36`). Plain `B=1`/`B=8` decode on 3B-active MoE is weight-bandwidth-bound (roofline-limited), so activation quantization primarily accelerates compute-bound prefill (`+5%–32%`) and batched MTP verification (`+30%–55%`), while lossless MTP draft quantization lifts `B=1`/`64k` MTP decode (`+4%–11%`).
 
 ⁷ Teacher-forced `hc2` / `voxel-dev` KL@10 with exact BF16 KV. Restricting dense FP8 to smooth post-RMSNorm projections (`prenorm`: `qkv_proj`, `in_proj_qkvz`, `gate_up_proj`) eliminates `75%–80%` of dense FP8 KL error (`+0.0009` KL vs `+0.0040` for all-dense FP8) while keeping `98%` of peak prefill throughput.
+
+<a id="gpu-pro-6000-4"></a>
+
+## 4 × RTX PRO 6000
+
+<a id="gpu-pro-6000-4-model-deepseek41"></a>
+
+### DeepSeek-V4.1-Flash-1214
+
+#### Unsloth `UD-IQ1_S` TP4 serving (December 17)
+
+Measured on `4 × RTX PRO 6000 Blackwell` (`--tensor-parallel-size 4`, `393K` context, CPU-pinned BF16 `token_embd`, native shard-5 host-mmap `IQ4_NL` Engram) with **prefix caching off and `--max-num-batched-tokens 2048`** (`2f0baa6` defaults; separate from the newer `e49919c` serving defaults of `--enable-prefix-caching` and `--max-num-batched-tokens 8192`).
+
+| Workload | Concurrency | kaiLLM | llama-server | Notes |
+|---|---:|---:|---:|---|
+| Short-prompt sweep (`256`-tok cap) | `c=1` | **71.5 tok/s** | — | single-stream decode |
+| Short-prompt sweep (`256`-tok cap) | `c=16` | **358.9 agg tok/s** | — | batched decode |
+| Short-prompt sweep (`256`-tok cap) | `c=32` | **498.8 agg tok/s** | — | batched decode |
+| Short-prompt sweep (`256`-tok cap) | `c=64` | **725.3 agg tok/s** | — | batched decode |
+| Same-suite `agentic_proxy` (`34` items) | `c=32` | **214.5 tok/s** (`34,788` tok / `162.2 s`) | 117.8 tok/s (`33,895` tok / `287.8 s`) | **`1.82×` aggregate gen-tok/s** (`1.77×` wall-time speedup: `162.2 s` vs `287.8 s`) |
+| `scicode` (`20` parents / `84` subtasks) | `c=20` | **299.1 tok/s** sustained | — | `564,697` gen tok in `31m28s` (incl. grading) |
 
 <a id="gpu-dgx-spark-1"></a>
 
