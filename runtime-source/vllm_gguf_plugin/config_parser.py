@@ -55,6 +55,8 @@ class GGUFConfigParser(ConfigParserBase):
             model_type = "Lfm3ForCausalLM"
         elif config.model_type == "hy_v4_flash":
             model_type = "HYV4FlashForCausalLM"
+        elif config.model_type in ("deepseek_v41", "deepseek_v41_text"):
+            model_type = "DeepseekV41ForCausalLM"
         elif config.model_type == "inkling2_loop":
             model_type = "Inkling2LoopForCausalLM"
         elif config.model_type == "nanbeige":
@@ -122,6 +124,11 @@ class GGUFConfigParser(ConfigParserBase):
                 from .hy4_metadata import prepare_hy4_metadata
 
                 if metadata_path := prepare_hy4_metadata(model):
+                    return metadata_path
+            if arch in (None, "deepseek41"):
+                from .deepseek41_metadata import prepare_deepseek41_metadata
+
+                if metadata_path := prepare_deepseek41_metadata(model):
                     return metadata_path
             if arch in (None, "inkling2_loop", "inkling2"):
                 from .inkling_metadata import prepare_inkling_metadata
